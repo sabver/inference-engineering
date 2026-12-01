@@ -1,0 +1,552 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>第 08 章 · 量化</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../app/tutorial.css">
+</head>
+<body>
+<nav id="site-nav"></nav>
+
+<main class="chapter wrap" data-ch="08">
+
+<header class="ch-head">
+  <p class="ch-kicker">第 08 章</p>
+  <h1>量化</h1>
+  <p class="ch-question">本章回答：少用几个 bit，省的到底是显存还是时间？</p>
+</header>
+
+<section class="s-basis" id="s-basis">
+  <h2>本章依据</h2>
+  <ul>
+    <li><a href="../../papers/05-quantization/llm-int8.pdf#page=2">LLM.int8() §1（p.2）</a> —— 离群值现象的发现，以及那组「0.1% 的特征决定一切」的对照实验</li>
+    <li><a href="../../papers/05-quantization/smoothquant.pdf#page=2">SmoothQuant §2 与图 2（p.2）</a> —— 量化粒度的定义，以及「把难度从激活迁给权重」</li>
+    <li><a href="../../papers/05-quantization/awq.pdf#page=2">AWQ §1（p.2）</a> 与 <a href="../../papers/05-quantization/awq.pdf#page=4">表 1、表 3（p.4）</a> —— 按激活找重要权重，以及它为什么不用混合精度</li>
+    <li><a href="../../papers/05-quantization/gptq.pdf#page=1">GPTQ 摘要（p.1）</a> 与 <a href="../../papers/05-quantization/gptq.pdf#page=7">分组开销（p.7）</a> —— 权重量化的二阶方法，以及缩放因子到底占多少位</li>
+    <li><a href="../../papers/05-quantization/fp8-formats.pdf#page=3">FP8 Formats §3 与表 1（p.3）</a> —— E4M3 / E5M2 的位分配与可表示范围</li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fmodel-preparation%2Fllm-quantization.md&amp;sec=Quantization%20methods">Handbook · LLM 量化 §Quantization methods</a> —— AWQ / SmoothQuant / GPTQ 三种方法的工程口径对照</li>
+    <li><a href="../../books/free/Machine-Learning-Systems-Vol1.pdf#page=566">MLSysBook Vol I · 量化（p.566 起）</a> —— 教科书视角</li>
+    <li>第 2 章的屋顶线、第 3 章的显存算式 —— 本章的收益全要回到这两处去解释</li>
+  </ul>
+  <p class="basis-note">本章有 <b>3</b> 处 <code>[判断]</code>，均已标出。正文每一条关键论断后面都挂了可点开的页级出处，<b>点进去就是论文那一页</b>；所有示意图是自绘的，不是论文插图的复制。</p>
+</section>
+
+<section class="s-scene" id="s-scene">
+  <h2>一个只有一半对的说法</h2>
+  <p>"把模型量化到 4-bit，显存省四分之三。"这句话对。</p>
+  <p>但接下来这句就不一定了：<b>"所以速度也快四倍。"</b></p>
+  <p>它有时候几乎成立，有时候完全不成立，还有时候量化之后<b>反而变慢</b>。三种情况都会发生，区别在于你的工作点落在第 2 章那张图的哪一边。</p>
+  <p>这一章把"量化带来什么"拆成三件独立的事：<b>省多少显存</b>、<b>快多少</b>、<b>质量掉多少</b>。三者的大小关系由不同因素决定，不能一起谈。</p>
+</section>
+
+<section class="s-mech" id="s-mech">
+  <h2>少用几个 bit 是怎么回事</h2>
+
+  <figure class="fig" id="fig-08-1">
+  <div class="fig-scroll">
+  <svg viewBox="0 0 720 280" role="img" aria-label="几种数字格式的位分配与表示范围对比">
+    <text x="30" y="26" font-size="12.5" fill="var(--fig-muted)">同一个数，不同格式用多少位去存：</text>
+
+    <g font-size="11">
+      <text x="30" y="60" font-size="12" fill="var(--fig-ink)">FP32</text>
+      <rect x="92" y="46" width="16" height="20" fill="var(--fig-c)" opacity="0.6"/>
+      <rect x="110" y="46" width="64" height="20" fill="var(--fig-a)" opacity="0.5"/>
+      <rect x="176" y="46" width="184" height="20" fill="var(--fig-b)" opacity="0.5"/>
+      <text x="380" y="61" fill="var(--fig-muted)">4 字节　基准</text>
+
+      <text x="30" y="98" font-size="12" fill="var(--fig-ink)">FP16</text>
+      <rect x="92" y="84" width="16" height="20" fill="var(--fig-c)" opacity="0.6"/>
+      <rect x="110" y="84" width="40" height="20" fill="var(--fig-a)" opacity="0.5"/>
+      <rect x="152" y="84" width="80" height="20" fill="var(--fig-b)" opacity="0.5"/>
+      <text x="380" y="99" fill="var(--fig-muted)">2 字节　推理的常见起点</text>
+
+      <text x="30" y="136" font-size="12" fill="var(--fig-ink)">BF16</text>
+      <rect x="92" y="122" width="16" height="20" fill="var(--fig-c)" opacity="0.6"/>
+      <rect x="110" y="122" width="64" height="20" fill="var(--fig-a)" opacity="0.5"/>
+      <rect x="176" y="122" width="56" height="20" fill="var(--fig-b)" opacity="0.5"/>
+      <text x="380" y="137" fill="var(--fig-muted)">2 字节　范围同 FP32，精度更低</text>
+
+      <text x="30" y="174" font-size="12" fill="var(--fig-ink)">FP8</text>
+      <rect x="92" y="160" width="16" height="20" fill="var(--fig-c)" opacity="0.6"/>
+      <rect x="110" y="160" width="32" height="20" fill="var(--fig-a)" opacity="0.5"/>
+      <rect x="144" y="160" width="24" height="20" fill="var(--fig-b)" opacity="0.5"/>
+      <text x="380" y="175" fill="var(--fig-muted)">1 字节　需要硬件支持</text>
+
+      <text x="30" y="212" font-size="12" fill="var(--fig-ink)">INT4</text>
+      <rect x="92" y="198" width="34" height="20" fill="var(--fig-good)" opacity="0.5"/>
+      <text x="380" y="213" fill="var(--fig-muted)">0.5 字节　还要附带缩放因子</text>
+    </g>
+
+    <g font-size="10.5">
+      <rect x="520" y="40" width="14" height="12" fill="var(--fig-c)" opacity="0.6"/>
+      <text x="540" y="50" fill="var(--fig-muted)">符号</text>
+      <rect x="520" y="58" width="14" height="12" fill="var(--fig-a)" opacity="0.5"/>
+      <text x="540" y="68" fill="var(--fig-muted)">指数：决定能表示多大范围</text>
+      <rect x="520" y="76" width="14" height="12" fill="var(--fig-b)" opacity="0.5"/>
+      <text x="540" y="86" fill="var(--fig-muted)">尾数：决定分得多细</text>
+    </g>
+
+    <text x="30" y="252" font-size="12.5" fill="var(--fig-c)">位数减半 ≠ 精度减半。关键看砍的是指数位还是尾数位——</text>
+    <text x="30" y="272" font-size="11.5" fill="var(--fig-muted)">砍尾数只是变粗，砍指数会让大数直接溢出。这正是下一节那个问题的根源。</text>
+  </svg>
+  </div>
+  <figcaption>
+    <b>图 8-1</b> 数字格式的位分配
+    <span class="fig-read">这张图在说：同样是 2 字节，FP16 和 BF16 的取舍完全不同——一个要精度，一个要范围。</span>
+  </figcaption>
+  </figure>
+
+  <p>图里 FP8 那一行画的是 <b>E4M3</b>（4 位指数、3 位尾数）。FP8 其实<b>有两种</b>：另一种是 <b>E5M2</b>（5 位指数、2 位尾数） <a class="mk mk-src" href="../../papers/05-quantization/fp8-formats.pdf#page=1">[源 FP8 Formats 摘要 p.1]</a>。</p>
+  <p>这两种的差别正好把"砍指数还是砍尾数"量化成了两个数——它们都是 8 位，可表示的最大值却差了<b>一百多倍</b>：</p>
+  <div class="calc">
+    E4M3 最大正规数 = 1.75 × 2<sup>8</sup> = <b>448</b><br>
+    E5M2 最大正规数 = 1.75 × 2<sup>15</sup> = <b>57,344</b> <a class="mk mk-src" href="../../papers/05-quantization/fp8-formats.pdf#page=3">[源 FP8 Formats 表 1 p.3]</a><br>
+    <span>→ 多一位指数，范围涨 <b>128 倍</b>；代价是尾数少一位，分辨率减半</span> <a class="mk mk-calc">[算]</a>
+  </div>
+  <p>官方给的用法建议是：<b>权重和激活用 E4M3，梯度用 E5M2</b> <a class="mk mk-src" href="../../papers/05-quantization/fp8-formats.pdf#page=3">[源 FP8 Formats §3 p.3]</a>。推理只走前者——<b>推理不需要范围，需要分辨率。</b></p>
+  <p>顺带回答一个你迟早会问的问题：同样 8 位，<b>为什么新卡偏爱 FP8 而不是 INT8</b>？论文给的理由是 FP8 对实数的<b>采样是非线性的</b>（靠近 0 的地方密、远处稀），这让它在推理上比 INT8 有优势；他们还专门试了一批<b>"扛住了 INT8 量化"的语言模型</b>，用 FP8 能量化成功 <a class="mk mk-src" href="../../papers/05-quantization/fp8-formats.pdf#page=1">[源 FP8 Formats §1 与摘要 p.1]</a>。这和下一节的离群值是同一个故事：<b>非线性采样天然更能容忍"大部分值很小、少数值很大"的分布。</b></p>
+
+  <p>量化的做法是：把一组浮点数映射到一个很小的整数集合上，再记一个缩放因子还原。问题是<b>这组数里只要有一个特别大的，整组都要迁就它</b>。</p>
+
+  <figure class="fig" id="fig-08-2">
+  <svg viewBox="0 0 720 280" role="img" aria-label="少数离群值把量化区间撑大，导致绝大多数数值挤在很少几档里">
+    <text x="30" y="26" font-size="12.5" fill="var(--fig-muted)">一组激活值的典型分布：</text>
+    <line x1="40" y1="120" x2="660" y2="120" stroke="var(--fig-line)" stroke-width="1.5"/>
+
+    <g fill="var(--fig-a)" opacity="0.6">
+      <rect x="92" y="96" width="5" height="24" rx="1"/><rect x="104" y="86" width="5" height="34" rx="1"/>
+      <rect x="116" y="70" width="5" height="50" rx="1"/><rect x="128" y="60" width="5" height="60" rx="1"/>
+      <rect x="140" y="56" width="5" height="64" rx="1"/><rect x="152" y="62" width="5" height="58" rx="1"/>
+      <rect x="164" y="74" width="5" height="46" rx="1"/><rect x="176" y="90" width="5" height="30" rx="1"/>
+      <rect x="188" y="102" width="5" height="18" rx="1"/>
+    </g>
+    <text x="140" y="146" text-anchor="middle" font-size="11.5" fill="var(--fig-a)">99% 的值挤在这一小段</text>
+
+    <rect x="560" y="48" width="6" height="72" rx="1" fill="var(--fig-bad)"/>
+    <rect x="596" y="64" width="6" height="56" rx="1" fill="var(--fig-bad)"/>
+    <text x="580" y="40" text-anchor="middle" font-size="11.5" fill="var(--fig-bad)">极少数离群值</text>
+    <text x="580" y="146" text-anchor="middle" font-size="11" fill="var(--fig-bad)">但最大可达 20 倍</text>
+
+    <line x1="40" y1="168" x2="660" y2="168" stroke="var(--fig-bad)" stroke-width="2"/>
+    <g stroke="var(--fig-bad)" stroke-width="1.5">
+      <line x1="40" y1="162" x2="40" y2="174"/><line x1="195" y1="162" x2="195" y2="174"/>
+      <line x1="350" y1="162" x2="350" y2="174"/><line x1="505" y1="162" x2="505" y2="174"/>
+      <line x1="660" y1="162" x2="660" y2="174"/>
+    </g>
+    <text x="350" y="192" text-anchor="middle" font-size="11.5" fill="var(--fig-bad)">量化区间必须覆盖到最大值，于是被撑得很宽</text>
+    <text x="146" y="214" text-anchor="middle" font-size="11.5" fill="var(--fig-bad)">结果：99% 的值全挤进最左边一两档，彼此再也分不开</text>
+
+    <rect x="40" y="232" width="620" height="38" rx="8" fill="var(--fig-c)" opacity="0.12" stroke="var(--fig-c)" stroke-width="1.5"/>
+    <text x="56" y="256" font-size="12" fill="var(--fig-c)">所以量化的难点从来不是"位数少"，而是"少数极端值绑架了整组"。后面几种方法都在解这一个问题。</text>
+  </svg>
+  <figcaption>
+    <b>图 8-2</b> 离群值问题
+    <span class="fig-read">这张图在说：毁掉质量的不是位数变少，是几个极端值让其余所有值失去了区分度。</span>
+  </figcaption>
+  </figure>
+
+  <p>这张图的每一个数字都来自 LLM.int8() 那篇，它是第一篇把这件事量到底的论文。<b>先看规模</b>：这些离群值不是一直都有的，<b>在约 6.7B 参数处发生一次"相变"</b>——之后全部层、75% 的序列维度都受影响 <a class="mk mk-src" href="../../papers/05-quantization/llm-int8.pdf#page=2">[源 LLM.int8() §1 p.2]</a>。<b>再看幅度</b>：它们的量级<b>最大可达其他维度的 20 倍</b> <a class="mk mk-src" href="../../papers/05-quantization/llm-int8.pdf#page=2">[源 LLM.int8() §1 p.2]</a>。</p>
+  <p><b>最关键的是它们有多集中</b>——这条直接决定了下一张图为什么管用：</p>
+  <div class="calc">
+    6.7B 规模下，每条序列出现约 <b>150,000</b> 个离群值<br>
+    但它们只集中在 <b>6 个特征维度</b>里（整个 Transformer 范围内） <a class="mk mk-src" href="../../papers/05-quantization/llm-int8.pdf#page=2">[源 LLM.int8() §1 p.2]</a>
+  </div>
+
+  <aside class="misconception">
+    <h3>一组值得单独看的对照实验</h3>
+    <p>这些离群值只占全部输入特征的约 <b>0.1%</b>。听起来可以忽略——论文做了个实验告诉你不能：</p>
+    <p><b>把这 0.1% 置零</b>：注意力 top-1 概率质量掉 <b>20% 以上</b>，困惑度恶化 <b>600–1000%</b>。<br>
+    <b>把同样数量的随机特征置零</b>：概率最多掉 <b>0.3%</b>，困惑度恶化约 <b>0.1%</b> <a class="mk mk-src" href="../../papers/05-quantization/llm-int8.pdf#page=2">[源 LLM.int8() §1 p.2]</a>。</p>
+    <p><b>同样是 0.1% 的特征，挑的不同，后果差六千到一万倍</b> <a class="mk mk-calc">[算]</a>。这就是为什么量化不能"一视同仁地压"——<b>模型里确实存在极少数不能碰的数</b>，而且能被精确地指出来是哪几个。本章后面三条路线，全部是在回答同一个问题：找到这 0.1%，然后拿它怎么办。</p>
+  </aside>
+
+  <p>SmoothQuant 把这个机制总结成了一句话，可以直接拿去给别人讲：<b>离群值撑开了量化区间，于是大多数值只剩下很少的有效位</b> <a class="mk mk-src" href="../../papers/05-quantization/smoothquant.pdf#page=2">[源 SmoothQuant 图 2 p.2]</a>。</p>
+
+  <p>既然问题出在"一组"的范围太大，<b>最直接的对策就是把组分小</b>——每组各记各的缩放因子。</p>
+
+  <figure class="fig" id="fig-08-3">
+  <svg viewBox="0 0 720 240" role="img" aria-label="per-tensor、per-channel、per-group 三种量化粒度">
+    <g>
+      <text x="30" y="34" font-size="12.5" fill="var(--fig-ink)">整个张量一个因子</text>
+      <rect x="30" y="44" width="170" height="90" rx="5" fill="var(--fig-bad)" opacity="0.25" stroke="var(--fig-bad)" stroke-width="1.5"/>
+      <text x="115" y="94" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)">1 个缩放因子</text>
+      <text x="115" y="156" text-anchor="middle" font-size="11" fill="var(--fig-muted)">开销最小</text>
+      <text x="115" y="174" text-anchor="middle" font-size="11" fill="var(--fig-bad)">最怕离群值</text>
+
+      <text x="258" y="34" font-size="12.5" fill="var(--fig-ink)">每列一个因子</text>
+      <rect x="258" y="44" width="170" height="90" rx="5" fill="none" stroke="var(--fig-line)" stroke-width="1.5"/>
+      <g fill="var(--fig-a)" opacity="0.35">
+        <rect x="264" y="50" width="24" height="78"/><rect x="292" y="50" width="24" height="78"/>
+        <rect x="320" y="50" width="24" height="78"/><rect x="348" y="50" width="24" height="78"/>
+        <rect x="376" y="50" width="24" height="78"/><rect x="404" y="50" width="18" height="78"/>
+      </g>
+      <text x="343" y="156" text-anchor="middle" font-size="11" fill="var(--fig-muted)">离群值常集中在固定几列</text>
+      <text x="343" y="174" text-anchor="middle" font-size="11" fill="var(--fig-a)">把它们隔离开</text>
+
+      <text x="486" y="34" font-size="12.5" fill="var(--fig-ink)">每小组一个因子</text>
+      <rect x="486" y="44" width="170" height="90" rx="5" fill="none" stroke="var(--fig-line)" stroke-width="1.5"/>
+      <g fill="var(--fig-good)" opacity="0.35">
+        <rect x="492" y="50" width="38" height="36"/><rect x="534" y="50" width="38" height="36"/>
+        <rect x="576" y="50" width="38" height="36"/><rect x="618" y="50" width="32" height="36"/>
+        <rect x="492" y="92" width="38" height="36"/><rect x="534" y="92" width="38" height="36"/>
+        <rect x="576" y="92" width="38" height="36"/><rect x="618" y="92" width="32" height="36"/>
+      </g>
+      <text x="571" y="156" text-anchor="middle" font-size="11" fill="var(--fig-good)">质量最好</text>
+      <text x="571" y="174" text-anchor="middle" font-size="11" fill="var(--fig-muted)">但因子本身也占空间</text>
+    </g>
+    <text x="30" y="212" font-size="12.5" fill="var(--fig-c)">组越小越精确，但缩放因子的数量越多——4-bit 权重里，这部分开销不可忽略。</text>
+    <text x="30" y="232" font-size="11.5" fill="var(--fig-muted)">这就是为什么"4-bit 模型"的实际体积总比参数量 ÷ 2 要大一些。</text>
+  </svg>
+  <figcaption>
+    <b>图 8-3</b> 三种量化粒度
+    <span class="fig-read">这张图在说：粒度是质量和开销的旋钮，而不是越细越好——因子本身也要占显存。</span>
+  </figcaption>
+  </figure>
+
+  <p>这三档不是本教程发明的分类，是论文里的标准术语，<b>你在工具的参数名里会原样见到</b> <a class="mk mk-src" href="../../papers/05-quantization/smoothquant.pdf#page=2">[源 SmoothQuant §2 p.2]</a>：</p>
+  <ul>
+    <li><b>per-tensor</b> —— 整个矩阵一个步长</li>
+    <li><b>per-token</b> —— 激活按每个 token 各记一个</li>
+    <li><b>per-channel</b> —— 权重按每个输出通道各记一个</li>
+    <li><b>group-wise</b> —— 按"一组"各记一个。<b>这个词有两种相反的用法</b>，见下</li>
+  </ul>
+
+  <aside class="misconception">
+    <h3>group-wise 这个词，两篇论文用的方向正好相反</h3>
+    <p>这是查资料时最容易被绕进去的一处术语陷阱，而且两边都是原文：</p>
+    <ul>
+      <li>SmoothQuant 说它是"<b>per-channel 的粗粒度版本</b>，给不同的<b>通道组</b>用不同的步长" <a class="mk mk-src" href="../../papers/05-quantization/smoothquant.pdf#page=2">[源 SmoothQuant §2 p.2]</a> —— 这里是把<b>多个通道合并</b>成一组，<b>比 per-channel 更粗</b>。</li>
+      <li>GPTQ 说的是"<b>更细粒度的分组</b>"：group size 1024、group size 128 <a class="mk mk-src" href="../../papers/05-quantization/gptq.pdf#page=7">[源 GPTQ §4 p.7]</a> —— 这里是在<b>一个通道内部再切小段</b>，每 128 个权重一个因子，<b>比 per-channel 细得多</b>。</li>
+    </ul>
+    <p><b>怎么分辨：看它给的数。</b>出现"group size 128 / 64"这种小数字的，是 GPTQ/AWQ 那一支的细粒度分组，也是你在 4-bit 量化工具参数里会见到的那个；说"把通道分成几组"的，是更粗的那一支。<b>图 8-3 画的是前者</b>（细的那种），下面算的 0.15 位也是前者。</p>
+  </aside>
+
+  <p>现在说说 per-channel 这一栏，<b>这里有个关键的不对称，也是下一节那个方法存在的全部理由</b>。上一节讲的"6 个维度"是<b>激活</b>的离群值，它们集中在固定的少数<b>输入</b>通道里。那自然的想法是：激活也按输入通道各记一个步长，不就把离群值隔离开了？</p>
+
+  <p>SmoothQuant 试过，而且<b>真的管用</b>——但用不了：</p>
+
+  <div class="calc">
+    OPT-175B，四项任务平均准确率　　　　FP16 = <b>71.6%</b><br>
+    INT8 per-tensor　　<b>32.3%</b>　　　INT8 per-token　　<b>31.7%</b><br>
+    INT8 per-channel　<b>71.4%</b>　←　几乎无损，<b>但与 INT8 GEMM kernel不兼容</b> <a class="mk mk-src" href="../../papers/05-quantization/smoothquant.pdf#page=3">[源 SmoothQuant 表 1 p.3]</a>
+  </div>
+
+  <p>注意 per-token 那一栏：<b>31.7%，比 per-tensor 还低一点，等于没救</b>。换个粒度救不回来，因为离群值不是按 token 分布的，是按通道分布的。</p>
+
+  <p>那为什么唯一管用的 per-channel 用不了？论文图 3 的图注给了硬性约束：要让向量级量化能用上 INT8 GEMM kernel，<b>缩放因子只能来自外侧维度</b>（token 维 T、输出通道维 C<sub>o</sub>），<b>不能来自内侧维度</b>（输入通道维 C<sub>i</sub>）<a class="mk mk-src" href="../../papers/05-quantization/smoothquant.pdf#page=3">[源 SmoothQuant 图 3 图注 p.3]</a>。而激活的离群值偏偏就长在内侧那一维上。</p>
+
+  <p><b>这就是整条线索的扣：</b>唯一能救精度的粒度，恰好是硬件唯一不支持的粒度。所以不能换粒度，只能换问题——把难度从激活<b>搬到</b>权重上去。本章后面"三条路线"那节里，SmoothQuant 那条做的就是这件事，到那里你会发现它的动机已经在这里铺完了。</p>
+
+  <p>现在来算缩放因子到底占多少——这个数常被含糊带过。实践中最常用的是 <b>group size 128</b>，GPTQ 论文给了它的开销：</p>
+  <div class="calc">
+    group size 1024 ≈ 每个权重多 <b>0.02</b> 位<br>
+    group size 128　≈ 每个权重多 <b>0.15</b> 位 <a class="mk mk-src" href="../../papers/05-quantization/gptq.pdf#page=7">[源 GPTQ §4 p.7]</a><br>
+    <span>→ 4-bit + group 128 ≈ <b>4.15</b> 位/权重，相对 FP16 压到 <b>约 26%</b></span> <a class="mk mk-calc">[算]</a>
+  </div>
+  <p><b>请记住 0.15 这个数，它能帮你识破一类说法。</b>"4-bit 模型的实际体积比参数量 ÷ 2 大不少"——这句话常被归因于缩放因子，<b>但缩放因子只占 0.15 位，解释不了明显的偏差</b>。真正的原因通常在别处：嵌入层和输出层往往保持高精度不量化。<b>看到体积对不上，先去查哪些层没被量化，而不是怪缩放因子。</b></p>
+
+  <aside class="misconception">
+    <h3>常见误解</h3>
+    <p><b>很多人以为</b>量化就是"降低精度"，所以质量一定下降。<b>其实</b>权重量化是<b>有损压缩</b>，而不同方法的损失差别巨大。<b>因为</b>关键不在位数，而在怎么处理那少数离群值——同样是 4-bit，处理得好的方法和朴素做法在质量上不是一个级别。AWQ 论文的表 1 就是这个对照：<b>同样的位宽，只要把 0.1%–1% 的重要权重保住，困惑度就能从"崩掉"回到"能用"</b> <a class="mk mk-src" href="../../papers/05-quantization/awq.pdf#page=4">[源 AWQ 表 1 p.4]</a>。</p>
+    <p><b>很多人以为</b>量化到 4-bit，整个模型占的显存就降到四分之一。<b>其实</b>降到四分之一的<b>只有权重</b>。<b>因为 KV 缓存完全不受影响</b>——它是另一个独立设置（第 10 章）。第 3 章算过：量化真正的作用是<b>把腾出来的空间让给缓存</b>，而不是让缓存本身变小。所以"显存降到 1/4"这句话，只有在你谈的是权重那一项时才成立。</p>
+  </aside>
+</section>
+
+<section class="s-quant" id="s-quant">
+  <h2>为什么它能加速：回到屋顶线</h2>
+
+  <p>这是本章最该记住的一段。第 2 章给过 decode 阶段的算术强度：</p>
+
+  <div class="calc">
+    算术强度 = 2 × 参数量 × 批大小 ÷ (参数量 × <b>每参数字节数</b>) = <b>2 × 批大小 ÷ 每参数字节数</b> <a class="mk mk-calc">[算]</a>
+  </div>
+
+  <p><b>每参数字节数在分母上。</b>所以把权重从 2 字节压到 0.5 字节，算术强度<b>直接涨 4 倍</b>——相当于在不增加任何并发的情况下，把工作点往屋顶线右边推了 4 倍。</p>
+  <p>这个机制 AWQ 论文用一句话带过，但那句话值得你记住：仅权重量化不只降低了硬件门槛，<b>它还加快了 token 生成，因为它"治的是受显存带宽限制的工作负载"</b> <a class="mk mk-src" href="../../papers/05-quantization/awq.pdf#page=2">[源 AWQ §2 p.2]</a>。<b>"remedies memory-bound workload"——这半句就是整章的因果链。</b>量化不是让卡算得更快，是让卡少等。</p>
+
+  <figure class="fig" id="fig-08-4">
+  <svg viewBox="0 0 720 338" role="img" aria-label="权重量化把工作点沿屋顶线右移，等效于提高了算术强度">
+    <line x1="80" y1="260" x2="680" y2="260" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <line x1="80" y1="40" x2="80" y2="260" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <text x="380" y="278" text-anchor="middle" font-size="13" fill="var(--fig-muted)">算术强度 FLOP / byte</text>
+    <text x="24" y="150" font-size="12.5" fill="var(--fig-muted)" transform="rotate(-90 24 150)" text-anchor="middle">实际达到的算力</text>
+
+    <path d="M80,258 L500,60" stroke="var(--fig-b)" stroke-width="2.5" fill="none"/>
+    <line x1="500" y1="60" x2="680" y2="60" stroke="var(--fig-a)" stroke-width="2.5"/>
+    <line x1="500" y1="60" x2="500" y2="260" stroke="var(--fig-c)" stroke-width="1.5" stroke-dasharray="4 4"/>
+    <text x="500" y="46" text-anchor="middle" font-size="11.5" fill="var(--fig-c)">拐点</text>
+
+    <circle cx="140" cy="230" r="6" fill="var(--fig-bad)"/>
+    <text x="152" y="222" font-size="11.5" fill="var(--fig-bad)">FP16 权重，批 16</text>
+
+    <circle cx="320" cy="145" r="6" fill="var(--fig-good)"/>
+    <text x="332" y="138" font-size="11.5" fill="var(--fig-good)">4-bit 权重，同样批 16</text>
+    <text x="332" y="156" font-size="11" fill="var(--fig-muted)">并发一个没加，速度却上来了</text>
+
+    <path d="M156,225 Q240,195 308,152" fill="none" stroke="var(--fig-good)" stroke-width="2" stroke-dasharray="5 4"/>
+    <text x="196" y="186" font-size="11" fill="var(--fig-good)">×4</text>
+
+    <rect x="120" y="288" width="540" height="42" rx="8" fill="var(--fig-c)" opacity="0.12" stroke="var(--fig-c)" stroke-width="1.5"/>
+    <text x="390" y="308" text-anchor="middle" font-size="12" fill="var(--fig-c)">注意：工作点向右移，是因为分母变小，不是因为算得更快。</text>
+    <text x="390" y="324" text-anchor="middle" font-size="11.5" fill="var(--fig-muted)">一旦越过拐点，继续降位宽就不再提速了——它只是继续省显存。</text>
+  </svg>
+  <figcaption>
+    <b>图 8-4</b> 量化在屋顶线上的效果
+    <span class="fig-read">这张图在说：权重量化加速 decode 的真正原因是少搬了字节，所以越过拐点之后这份加速就消失了。</span>
+  </figcaption>
+  </figure>
+
+  <p>这解释了开头那三种情况：</p>
+  <ul>
+    <li><b>几乎成立</b>：decode、小批、深在拐点左边 → 时间正比于搬运量，位宽减半接近速度翻倍</li>
+    <li><b>完全不成立</b>：prefill 或大批、已在拐点右边 → 瓶颈是算力，少搬字节帮不上忙</li>
+    <li><b>反而变慢</b>：如果硬件没有对应位宽的原生支持，每次用之前要先解压回高精度——<b>多出来的解压开销可能超过省下的搬运</b> <a class="mk mk-judge">[判断]</a>。这一条我没找到论文直接写"会变慢"，但解压开销真实存在：AWQ 作者专门做了一个推理框架，用<b>即时解压、4-bit 权重打包和 kernel 融合</b>把这部分开销压下去，才把理论上的显存收益兑现成实测提速——<b>"因为计算机是按字节对齐的"</b> <a class="mk mk-src" href="../../papers/05-quantization/awq.pdf#page=2">[源 AWQ §1 p.2]</a></li>
+  </ul>
+
+  <p>所以要区分两类做法：</p>
+
+  <figure class="fig" id="fig-08-5">
+  <div class="fig-scroll">
+  <svg viewBox="0 0 720 260" role="img" aria-label="仅权重量化与权重激活同时量化的数据流差异">
+    <text x="30" y="26" font-size="12.5" fill="var(--fig-a)">仅权重量化：存的时候小，算的时候还原</text>
+    <g>
+      <rect x="30" y="40" width="110" height="44" rx="6" fill="var(--fig-good)" opacity="0.35" stroke="var(--fig-good)" stroke-width="1.5"/>
+      <text x="85" y="60" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)">4-bit 权重</text>
+      <text x="85" y="76" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">显存里很小</text>
+      <text x="152" y="66" font-size="14" fill="var(--fig-muted)">→</text>
+      <rect x="172" y="40" width="110" height="44" rx="6" fill="var(--fig-warn)" opacity="0.3" stroke="var(--fig-warn)" stroke-width="1.5"/>
+      <text x="227" y="60" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)">解压回 FP16</text>
+      <text x="227" y="76" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">要花一点时间</text>
+      <text x="294" y="66" font-size="14" fill="var(--fig-muted)">→</text>
+      <rect x="314" y="40" width="130" height="44" rx="6" fill="var(--fig-a)" opacity="0.3" stroke="var(--fig-a)" stroke-width="1.5"/>
+      <text x="379" y="66" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)">按 FP16 算</text>
+      <text x="466" y="56" font-size="11.5" fill="var(--fig-good)">省显存、省搬运</text>
+      <text x="466" y="76" font-size="11.5" fill="var(--fig-bad)">但算力没变快</text>
+    </g>
+
+    <line x1="30" y1="106" x2="690" y2="106" stroke="var(--fig-line)" stroke-width="1"/>
+
+    <text x="30" y="134" font-size="12.5" fill="var(--fig-b)">权重与激活都量化：直接用低精度算</text>
+    <g>
+      <rect x="30" y="148" width="110" height="44" rx="6" fill="var(--fig-good)" opacity="0.35" stroke="var(--fig-good)" stroke-width="1.5"/>
+      <text x="85" y="168" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)">INT8 权重</text>
+      <text x="85" y="184" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">+ INT8 激活</text>
+      <text x="152" y="174" font-size="14" fill="var(--fig-muted)">→</text>
+      <rect x="172" y="148" width="272" height="44" rx="6" fill="var(--fig-b)" opacity="0.3" stroke="var(--fig-b)" stroke-width="1.5"/>
+      <text x="308" y="168" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)">Tensor Core 直接按 INT8 算</text>
+      <text x="308" y="184" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">不解压</text>
+      <text x="466" y="164" font-size="11.5" fill="var(--fig-good)">省显存 + 算得更快</text>
+      <text x="466" y="184" font-size="11.5" fill="var(--fig-bad)">但激活的离群值更难对付</text>
+    </g>
+
+    <text x="30" y="232" font-size="12.5" fill="var(--fig-c)">所以选哪种，取决于你卡在哪一边：受带宽限制选前者，受算力限制才需要后者。</text>
+    <text x="30" y="252" font-size="11.5" fill="var(--fig-muted)">在线对话服务多半是前者；离线批处理或长提示词场景才轮得上后者。</text>
+  </svg>
+  </div>
+  <figcaption>
+    <b>图 8-5</b> 两类量化的数据流
+    <span class="fig-read">这张图在说：仅权重量化治的是搬运，权重激活同时量化才治算力——对着自己的瓶颈选。</span>
+  </figcaption>
+  </figure>
+
+  <p>图里这两条路，论文界有固定叫法：<b>W8A8</b>（权重和激活都量化到 INT8）和 <b>W4A16</b>（只量化权重） <a class="mk mk-src" href="../../papers/05-quantization/awq.pdf#page=2">[源 AWQ §2 p.2]</a>。上下两行为什么收益不同，SmoothQuant 说得最直白：<b>只把权重量化到 INT8，存储能省一半；但想让推理变快，必须把权重和激活都量化成 INT8，才用得上整数 kernel</b> <a class="mk mk-src" href="../../papers/05-quantization/smoothquant.pdf#page=2">[源 SmoothQuant §2 p.2]</a>。前者动的是搬运，后者才动算力——和图里画的一致。</p>
+
+  <aside class="misconception">
+    <h3>量化的提速没有固定倍数</h3>
+    <p><b>很多人以为</b>位宽压到 1/4，就该快 4 倍。<b>其实</b>实测倍数总是比压缩比小，而且<b>换张卡就不一样</b>。<b>因为</b>提速只来自"少搬"那一部分，它能兑现多少取决于你离拐点多远、以及解压开销占多大。三个实测数字放一起看：</p>
+    <div class="calc">
+      AWQ 4-bit：显存降 <b>4 倍</b>，实测提速 <b>3.2–3.3 倍</b> <a class="mk mk-src" href="../../papers/05-quantization/awq.pdf#page=2">[源 AWQ §1 p.2]</a><br>
+      GPTQ：同一个方法，A100 上 <b>3.25 倍</b>，A6000 上 <b>4.5 倍</b> <a class="mk mk-src" href="../../papers/05-quantization/gptq.pdf#page=1">[源 GPTQ 摘要 p.1]</a><br>
+      SmoothQuant（W8A8）：提速 <b>1.56 倍</b>，显存降 <b>2 倍</b> <a class="mk mk-src" href="../../papers/05-quantization/smoothquant.pdf#page=1">[源 SmoothQuant 摘要 p.1]</a>
+    </div>
+    <p><b>第二行最该看。</b>同一个方法、同一个模型，换一张更便宜的卡反而<b>提速更多</b>。论文只报了这两个数、没有解释原因，<b>我也不替它编一个</b>——但这足以说明一件事：<b>任何"量化能快几倍"的说法，不附上卡型就是没有意义的。</b>你要的那个数只能在自己卡上测，这正是本章实验的目的。</p>
+  </aside>
+
+  <div data-widget="W6"></div>
+
+  <p class="verify"><b>验证点：</b>同一个模型跑 FP16 和 4-bit 两个版本，<b>在小批（比如 1 和 4）下测逐字间隔</b>。4-bit 版本应该明显更快，而且提速倍数接近位宽比。<b>然后把批加到几十再测一次</b>——这时两者的差距应该缩小甚至消失，因为工作点已经越过拐点。这条曲线能直接验证图 8-4。</p>
+</section>
+
+<section class="s-tradeoff" id="s-tradeoff">
+  <h2>三条路线，各治一处</h2>
+
+  <figure class="fig" id="fig-08-6">
+  <div class="fig-scroll">
+  <svg viewBox="0 0 720 270" role="img" aria-label="三种主流量化方法的思路对比">
+    <g font-size="11.5">
+      <rect x="24" y="40" width="212" height="180" rx="9" fill="var(--fig-surface)" stroke="var(--fig-a)" stroke-width="2"/>
+      <rect x="254" y="40" width="212" height="180" rx="9" fill="var(--fig-surface)" stroke="var(--fig-b)" stroke-width="2"/>
+      <rect x="484" y="40" width="212" height="180" rx="9" fill="var(--fig-surface)" stroke="var(--fig-c)" stroke-width="2"/>
+
+      <text x="130" y="66" text-anchor="middle" font-size="13.5" fill="var(--fig-a)">隔离离群值</text>
+      <text x="360" y="66" text-anchor="middle" font-size="13.5" fill="var(--fig-b)">迁移难度</text>
+      <text x="590" y="66" text-anchor="middle" font-size="13.5" fill="var(--fig-c)">保护重要权重</text>
+
+      <text x="40" y="94" fill="var(--fig-muted)">思路</text>
+      <text x="40" y="114" fill="var(--fig-ink)">把少数极端的通道</text>
+      <text x="40" y="132" fill="var(--fig-ink)">单独拎出来用高精度</text>
+      <text x="270" y="94" fill="var(--fig-muted)">思路</text>
+      <text x="270" y="114" fill="var(--fig-ink)">把激活的难度挪一部分</text>
+      <text x="270" y="132" fill="var(--fig-ink)">给权重，两边都好量化</text>
+      <text x="500" y="94" fill="var(--fig-muted)">思路</text>
+      <text x="500" y="114" fill="var(--fig-ink)">按激活判断哪些权重重要</text>
+      <text x="500" y="132" fill="var(--fig-ink)">把那部分先放大再量化</text>
+
+      <text x="40" y="162" fill="var(--fig-muted)">主要解决</text>
+      <text x="40" y="182" fill="var(--fig-ink)">激活难量化</text>
+      <text x="270" y="162" fill="var(--fig-muted)">主要解决</text>
+      <text x="270" y="182" fill="var(--fig-ink)">让 W8A8 变得可行</text>
+      <text x="500" y="162" fill="var(--fig-muted)">主要解决</text>
+      <text x="500" y="182" fill="var(--fig-ink)">低位宽下的权重质量</text>
+
+      <text x="40" y="208" fill="var(--fig-muted)">对应论文：LLM.int8()</text>
+      <text x="270" y="208" fill="var(--fig-muted)">对应论文：SmoothQuant</text>
+      <text x="500" y="208" fill="var(--fig-muted)">对应论文：AWQ</text>
+    </g>
+    <text x="360" y="248" text-anchor="middle" font-size="12.5" fill="var(--fig-c)">三者不是竞争关系——它们解决的是量化链条上不同位置的问题。</text>
+    <text x="360" y="266" text-anchor="middle" font-size="11.5" fill="var(--fig-muted)">按时间顺序读这三篇，能看清这个领域是怎么一步步绕开离群值的。</text>
+  </svg>
+  </div>
+  <figcaption>
+    <b>图 8-6</b> 三条路线的分工
+    <span class="fig-read">这张图在说：别把它们当成"哪个最好"的选择题，它们处理的是不同环节的障碍。</span>
+  </figcaption>
+  </figure>
+
+  <p>三栏各自对应原文的一句话：</p>
+  <ul>
+    <li><b>LLM.int8()：隔离。</b>做法是<b>混合精度分解</b>——离群值所在的那几个特征维度走 16 位矩阵乘，其余 <b>99.9%</b> 走 8 位 <a class="mk mk-src" href="../../papers/05-quantization/llm-int8.pdf#page=2">[源 LLM.int8() §1 p.2]</a></li>
+    <li><b>SmoothQuant：迁移。</b>出发点是"<b>权重好量化、激活不好量化</b>"，于是用一个<b>数学上等价的变换</b>，离线把量化难度从激活挪给权重 <a class="mk mk-src" href="../../papers/05-quantization/smoothquant.pdf#page=1">[源 SmoothQuant 摘要 p.1]</a></li>
+    <li><b>AWQ：保护。</b>只有 <b>0.1%–1%</b> 的权重是"重要"的；判断哪些重要要<b>看激活的分布，而不是权重自己的分布</b> <a class="mk mk-src" href="../../papers/05-quantization/awq.pdf#page=2">[源 AWQ §1 p.2]</a></li>
+  </ul>
+
+  <p><b>AWQ 这一栏有个容易记错的地方，值得单独说。</b>"保护重要权重"听起来像是把它们留在高精度——<b>AWQ 恰恰不这么做</b>。论文明说这是为了<b>避开混合精度在硬件上的低效</b>：它推导出<b>把重要通道先放大再量化，就能降低它们的相对量化误差</b>，于是全部权重仍然统一量化，靠一个逐通道的缩放因子来保护 <a class="mk mk-src" href="../../papers/05-quantization/awq.pdf#page=2">[源 AWQ §1 p.2]</a>。论文的表 3 把这件事做实了：<b>纯缩放的做法达到了和"1% 留 FP16"相当的质量，但对硬件友好得多</b> <a class="mk mk-src" href="../../papers/05-quantization/awq.pdf#page=4">[源 AWQ 表 3 p.4]</a>。</p>
+  <p><b>所以这条线的演进是有方向的</b>：LLM.int8() 用混合精度证明了"只有少数值要紧"，SmoothQuant 和 AWQ 则各用一个等价变换把混合精度去掉——因为<b>混合精度在 GPU 上不好跑</b>，SmoothQuant 原文就是这么评价前者的 <a class="mk mk-src" href="../../papers/05-quantization/smoothquant.pdf#page=2">[源 SmoothQuant §1 p.2]</a>。<b>三年里的主线不是"压得更狠"，而是"用同样的洞察换一种硬件跑得动的实现"。</b></p>
+  <p>第四篇 GPTQ 走的是另一条路：<b>基于近似二阶信息的一次性权重量化</b>，能在约<b>四个 GPU 小时</b>里把 175B 模型压到 3–4 位 <a class="mk mk-src" href="../../papers/05-quantization/gptq.pdf#page=1">[源 GPTQ 摘要 p.1]</a>。它和 AWQ 是你实际会二选一的那一对，差别在 AWQ 论文里写得很直白：GPTQ 的重建过程<b>可能过拟合校准集</b>，而 AWQ 不依赖反向传播或重建 <a class="mk mk-src" href="../../papers/05-quantization/awq.pdf#page=2">[源 AWQ §2 p.2]</a>。<b>这是 AWQ 作者的说法，不是中立结论</b>——但它至少告诉你该去比什么：<b>拿你自己领域的数据测，而不是看榜单。</b></p>
+
+  <aside class="decision">
+    <h3>怎么选</h3>
+    <ol>
+      <li><b>先确认瓶颈。</b>显存不够 → 量化必做。显存够但 decode 慢 → 仅权重量化很可能有效。prefill 慢 → 要考虑激活也量化</li>
+      <li><b>优先用预量化权重。</b>社区发布的 AWQ / GPTQ 权重拿来就用，比自己现场量化省事得多 <a class="mk mk-judge">[判断]</a>。这条判断的底气是生态：AWQ 论文自己列了采用它的下游，其中就有 <b>vLLM、HuggingFace Transformers、TensorRT-LLM、LMDeploy</b> <a class="mk mk-src" href="../../papers/05-quantization/awq.pdf#page=2">[源 AWQ §1 p.2]</a>——<b>你装 vLLM 跑 4-bit，大概率走的就是这条路径</b></li>
+      <li><b>确认硬件支持。</b>没有原生低精度支持的卡，某些格式会退化成"解压再算"，收益大打折扣</li>
+      <li><b>一定要测质量。</b>这是下一节的内容，也是最容易被跳过的一步</li>
+    </ol>
+  </aside>
+</section>
+
+<section class="s-limits" id="s-limits">
+  <h2>质量这一侧必须自己测</h2>
+  <p>前面都在讲收益，现在讲代价。<b>质量损失没有通用答案</b>，它取决于模型、任务和位宽的组合：</p>
+  <ul>
+    <li><b>通用评测分数掉得少，不代表你的任务没事。</b>标准评测是广谱的；你的场景可能恰好依赖被压坏的那部分能力</li>
+    <li><b>长文本和多步推理更敏感。</b>误差会沿着生成过程累积，单步看不出来的偏差在第五十步可能已经跑偏 <a class="mk mk-judge">[判断]</a></li>
+    <li><b>量化影响的不只是准确率。</b>输出风格、格式遵循、少见语言的表现都可能变化，而这些在分数上体现不出来</li>
+    <li><b>KV 缓存量化是另一回事。</b>它有自己的质量影响和自己的性能拐点，第 10 章单独讲</li>
+  </ul>
+  <p>所以流程应该是：<b>先用自己的真实请求建一个小评测集</b>，量化前后各跑一遍，对比的不只是分数，还要人眼看几十条输出。这一步没有捷径。</p>
+</section>
+
+<section class="s-lab" id="s-lab">
+  <h2>动手：做出质量—显存—速度的三角</h2>
+  <div class="lab-meta">
+    <span class="plat">本地（12 GB 正合适）</span><span>约 1.5 小时</span>
+  </div>
+  <p>动手前先过一遍 <a href="E-cloud-setup.html">附录 E · 云环境搭建</a>——选卡、建 pod、参数默认值的核对状态都在那里。不过<b>这一章是全教程最适合在你自己那张卡上做的</b>：AWQ 论文里有一个刚好对得上的参照点——他们在一张<b>只有 8 GB 的笔记本 RTX 4070 上，以每秒 30 个 token 的速度跑起了 13B 模型</b> <a class="mk mk-src" href="../../papers/05-quantization/awq.pdf#page=2">[源 AWQ §1 p.2]</a>。你的卡是 12 GB，<b>这是一个你有理由超过的数字。</b></p>
+
+  <div class="track">
+    <h3>纯算轨 <em>先做这个</em></h3>
+    <p>对你要用的模型，算出三种精度下的：权重显存、留给缓存的空间、并发上限（第 3 章的算式）、以及 decode 的算术强度（本章的算式）。<b>预测</b>：4-bit 相对 FP16，在批 1 和批 32 下各能快多少？</p>
+  </div>
+
+  <div class="track">
+    <h3>有卡轨 <em>验证</em></h3>
+    <p>用社区发布的预量化权重，跑两档批大小：</p>
+    <pre><code># 分别起两个服务（或先后起），记录启动日志里的 KV cache 容量
+vllm serve &lt;模型-FP16&gt;      --max-model-len 2048
+vllm serve &lt;模型-AWQ-4bit&gt;  --max-model-len 2048
+
+# 每个都测两档并发
+vllm bench serve --model &lt;模型&gt; --max-concurrency 1
+vllm bench serve --model &lt;模型&gt; --max-concurrency 32</code></pre>
+    <p>再建一个三十条左右的小评测集，两个版本各跑一遍，<b>人眼对比</b>。</p>
+  </div>
+
+  <p class="verify"><b>验证点：</b>把结果填成一张表：精度 × (权重显存 / 并发上限 / 批 1 逐字间隔 / 批 32 逐字间隔 / 质量观感)。<b>两个预期现象</b>：一是批 1 下 4-bit 明显更快而批 32 下差距缩小（验证图 8-4）；二是并发上限的提升幅度大于权重压缩比（因为省下的空间全给了缓存，验证第 3 章图 3-2）。<b>这张表就是本章的交付物。</b></p>
+</section>
+
+<section class="s-source" id="s-source">
+  <h2>想深入的话</h2>
+  <p>按时间顺序读，能看清这条线是怎么演进的：</p>
+  <ul>
+    <li><a href="../../papers/05-quantization/llm-int8.pdf#page=2">LLM.int8() §1（p.2）</a>
+      <span class="why">离群值现象的发现。<b>只读 p.2 这一页就够</b>——6.7B 相变、6 个特征维度、以及那组「置零 0.1%」的对照实验都在这一页上。后面所有工作都在处理它提出的问题</span></li>
+    <li><a href="../../papers/05-quantization/smoothquant.pdf#page=2">SmoothQuant §2 与图 2（p.2）</a>
+      <span class="why">把量化难度在激活和权重之间迁移，让 W8A8 变得可行。图 2 的那句图注是全章最好的一句概括；§2 顺带给出了四种量化粒度的标准定义</span></li>
+    <li><a href="../../papers/05-quantization/awq.pdf#page=2">AWQ §1（p.2）</a>
+      <span class="why">按激活重要性保护部分权重。本地跑 4-bit 多半用的就是它。读完 §1 再翻 <a href="../../papers/05-quantization/awq.pdf#page=4">p.4 的表 1 和表 3</a>：表 1 证明「只有少数权重要紧」，表 3 证明「不用混合精度也能做到」</span></li>
+    <li><a href="../../papers/05-quantization/gptq.pdf#page=1">GPTQ 摘要（p.1）</a>
+      <span class="why">另一条技术路线，二阶信息指导的逐层量化。摘要里那组 A100 3.25× / A6000 4.5× 的对比值得留意——同一个方法换张卡倍数就变了</span></li>
+    <li><a href="../../papers/05-quantization/fp8-formats.pdf#page=3">FP8 Formats §3 与表 1（p.3）</a>
+      <span class="why">想理解为什么新卡偏爱 FP8 而不是 INT8，看这篇。表 1 把 E4M3 和 E5M2 的可表示范围列得一清二楚（448 对 57,344）</span></li>
+  </ul>
+</section>
+
+<section class="s-feynman" id="s-feynman">
+  <h2>讲给别人听</h2>
+
+  <div class="fey" data-fey="08-1" data-min="120">
+    <p class="fey-q"><b>L1 讲机制</b>　不用这几个词——<span class="fey-ban"><code>量化</code><code>精度</code><code>离群值</code></span>——解释为什么用更少的位数存模型，有时候能让它变快，有时候却一点用都没有。</p>
+    <textarea placeholder="绕开术语讲清楚。"></textarea>
+    <div class="fey-bar"><span class="fey-count">0 / 120 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
+    <div class="fey-ref" hidden>
+      <p>卡干活分两步：把东西从仓库运过来，然后加工。把模型存得更紧凑，相当于<b>货物体积变小了</b>——同样一趟车能多拉，运输时间直接下降。</p>
+      <p>如果原先的瓶颈是运输（服务少数几个人时就是这样），那货变小就等于整体变快，几乎是线性的。</p>
+      <p>但如果你已经一次服务很多人，瓶颈早就从运输转到了加工台上——货再小，加工还是要那么久，于是看不到任何提速。这时候存得紧凑仍然有价值，只不过价值变成了"腾出地方接待更多人"，而不是"变快"。</p>
+    </div>
+  </div>
+
+  <div class="fey" data-fey="08-2" data-min="80">
+    <p class="fey-q"><b>L2 做预测</b>　先写预测再验算：一个 7B 模型从 FP16 换成 4-bit，在 12 GB 卡上。(a) 权重显存变几倍？(b) 留给缓存的空间变几倍？(c) 并发上限变几倍？(d) 批 1 下的逐字间隔变几倍？</p>
+    <textarea placeholder="四问的答案互不相同，这正是本题的重点。"></textarea>
+    <div class="fey-bar"><span class="fey-count">0 / 80 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
+    <div class="fey-ref" hidden>
+      <p>(a) <b>约 1/4</b>（14 GB → 3.5 GB）。缩放因子的开销可以算出来：group size 128 大约<b>每个权重多 0.15 位</b> <a class="mk mk-src" href="../../papers/05-quantization/gptq.pdf#page=7">[源 GPTQ §4 p.7]</a>，即 4.15 / 16 ≈ <b>26%</b>——<b>仍然是"约 1/4"，不是 1/3</b>。</p>
+      <p>(b) <b>涨幅远大于 4 倍。</b>FP16 时根本装不下，INT8 时剩约 3.8 GB，4-bit 时剩约 7.3 GB——因为缓存吃的是"总量减权重"的剩余，分母很小的时候变化被放大。</p>
+      <p>(c) <b>和 (b) 同比例</b>，因为每条请求的缓存单价没变。</p>
+      <p>(d) <b>接近 4 倍提速</b>，因为批 1 深在拐点左边，时间正比于搬运量。</p>
+      <p>这题的要点：<b>四个问题的答案全不一样。</b>把"量化的收益"笼统地说成一个倍数，必然在某处说错。</p>
+    </div>
+  </div>
+
+  <div class="fey" data-fey="08-3" data-min="80">
+    <p class="fey-q"><b>L3 讲边界</b>　你把服务从 FP16 换成 4-bit，评测分数几乎没掉，吞吐也上去了。团队准备直接上线。说出至少三件你会坚持先检查的事。</p>
+    <textarea placeholder="想想评测分数掩盖了什么。"></textarea>
+    <div class="fey-bar"><span class="fey-count">0 / 80 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
+    <div class="fey-ref" hidden>
+      <p>一，<b>用自己的真实请求测，而不是通用评测</b>。通用评测是广谱的，你的场景可能恰好依赖被压坏的那部分能力。</p>
+      <p>二，<b>测长输出</b>。误差会沿生成过程累积，单步看不出的偏差在第五十步可能已经跑偏。只测短回答会漏掉这类问题。</p>
+      <p>三，<b>人眼看几十条</b>。输出风格、格式遵循、少见语言的表现都可能变化，而这些在分数上体现不出来。</p>
+      <p>四，<b>确认提速来自哪里</b>。如果批很大却仍观察到大幅提速，要怀疑是不是别的配置也跟着变了——按本章的模型，大批下量化不该带来多少提速。</p>
+      <p>五，<b>确认硬件原生支持这个格式</b>。否则 kernel 会在算之前先把权重<b>解量化回更宽的精度</b>再做矩阵乘，收益不如预期。<b>注意这件事发生在 GPU 上</b>（在 kernel 里，占的是 Tensor/CUDA Core 的时间和寄存器），<b>不在 CPU 上</b>——所以别指望从 CPU 占用率上看出来，要看 kernel 耗时。</p>
+    </div>
+  </div>
+</section>
+
+<section class="ch-next">
+  <h2>下一章</h2>
+  <p>量化腾出了空间，第 2 章说空间要换成并发才有意义。<b>可是并发不是把请求丢进去就行的。</b></p>
+  <p>第 9 章讲调度：一批请求有长有短、有的在 prefill 有的在 decode，谁先谁后、怎么拼批，决定了你究竟能不能把算出来的那个并发上限真正用满——以及为什么一个长请求能拖垮整批人。</p>
+</section>
+
+</main>
+
+<script src="../app/toc.js"></script>
+<script src="../app/tutorial.js"></script>
+<script src="../app/md.js"></script>
+<script src="../app/excerpt.js"></script>
+<script src="../app/widgets/w6.js"></script>
+</body>
+</html>

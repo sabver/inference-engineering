@@ -1,0 +1,624 @@
+{
+ "md": {
+  "books/web-books/scaling-book/roofline.md": [
+   {
+    "lvl": 2,
+    "t": "Where Does the Time Go?"
+   },
+   {
+    "lvl": 3,
+    "t": "Visualizing rooflines"
+   },
+   {
+    "lvl": 3,
+    "t": "Matrix multiplication"
+   },
+   {
+    "lvl": 3,
+    "t": "Network communication rooflines"
+   },
+   {
+    "lvl": 2,
+    "t": "A Few Problems to Work"
+   }
+  ],
+  "books/web-books/scaling-book/transformers.md": [
+   {
+    "lvl": 2,
+    "t": "Counting Dots"
+   },
+   {
+    "lvl": 3,
+    "t": "Forward and reverse FLOPs"
+   },
+   {
+    "lvl": 2,
+    "t": "Transformer Accounting"
+   },
+   {
+    "lvl": 2,
+    "t": "Global FLOPs and Params Calculation"
+   },
+   {
+    "lvl": 3,
+    "t": "MLPs"
+   },
+   {
+    "lvl": 3,
+    "t": "Attention"
+   },
+   {
+    "lvl": 3,
+    "t": "Other Operations"
+   },
+   {
+    "lvl": 3,
+    "t": "General rule of thumb for Transformer FLOPs"
+   },
+   {
+    "lvl": 3,
+    "t": "Fractional cost of attention with context length"
+   },
+   {
+    "lvl": 2,
+    "t": "Miscellaneous Math"
+   },
+   {
+    "lvl": 3,
+    "t": "Sparsity and Mixture-of-Experts"
+   },
+   {
+    "lvl": 3,
+    "t": "Gradient checkpointing"
+   },
+   {
+    "lvl": 3,
+    "t": "Key-Value (KV) caching"
+   },
+   {
+    "lvl": 2,
+    "t": "What Should You Take Away from this Section?"
+   },
+   {
+    "lvl": 2,
+    "t": "A Few Problems to Work"
+   },
+   {
+    "lvl": 2,
+    "t": "Appendix"
+   },
+   {
+    "lvl": 3,
+    "t": "Appendix A: How does Flash Attention work?"
+   }
+  ],
+  "books/web-books/scaling-book/gpus.md": [
+   {
+    "lvl": 2,
+    "t": "What Is a GPU?"
+   },
+   {
+    "lvl": 3,
+    "t": "Memory"
+   },
+   {
+    "lvl": 3,
+    "t": "Summary of GPU specs"
+   },
+   {
+    "lvl": 3,
+    "t": "GPUs vs. TPUs at the chip level"
+   },
+   {
+    "lvl": 3,
+    "t": "Quiz 1: GPU hardware"
+   },
+   {
+    "lvl": 2,
+    "t": "Networking"
+   },
+   {
+    "lvl": 3,
+    "t": "At the node level"
+   },
+   {
+    "lvl": 3,
+    "t": "Quiz 2: GPU nodes"
+   },
+   {
+    "lvl": 2,
+    "t": "Beyond the node level"
+   },
+   {
+    "lvl": 3,
+    "t": "Quiz 3: Beyond the node level"
+   },
+   {
+    "lvl": 2,
+    "t": "How Do Collectives Work on GPUs?"
+   },
+   {
+    "lvl": 3,
+    "t": "Intra-node collectives"
+   },
+   {
+    "lvl": 3,
+    "t": "Cross-node collectives"
+   },
+   {
+    "lvl": 3,
+    "t": "Quiz 4: Collectives"
+   },
+   {
+    "lvl": 2,
+    "t": "Rooflines for LLM Scaling on GPUs"
+   },
+   {
+    "lvl": 3,
+    "t": "Data Parallelism"
+   },
+   {
+    "lvl": 3,
+    "t": "Tensor Parallelism"
+   },
+   {
+    "lvl": 3,
+    "t": "Expert Parallelism"
+   },
+   {
+    "lvl": 3,
+    "t": "Pipeline Parallelism"
+   },
+   {
+    "lvl": 3,
+    "t": "Examples"
+   },
+   {
+    "lvl": 3,
+    "t": "TLDR of LLM Scaling on GPUs"
+   },
+   {
+    "lvl": 3,
+    "t": "Quiz 5: LLM rooflines"
+   },
+   {
+    "lvl": 2,
+    "t": "Acknowledgements and Further Reading"
+   },
+   {
+    "lvl": 2,
+    "t": "Appendix A: How does this change with GB200?"
+   },
+   {
+    "lvl": 2,
+    "t": "Appendix B: More networking details"
+   }
+  ],
+  "books/web-books/scaling-book/sharding.md": [
+   {
+    "lvl": 2,
+    "t": "Partitioning Notation and Collective Operations"
+   },
+   {
+    "lvl": 3,
+    "t": "A unified notation for sharding"
+   },
+   {
+    "lvl": 3,
+    "t": "How do we describe this in code?"
+   },
+   {
+    "lvl": 2,
+    "t": "Computation With Sharded Arrays"
+   },
+   {
+    "lvl": 3,
+    "t": "Case 1: neither multiplicand has a sharded contracting dimension"
+   },
+   {
+    "lvl": 3,
+    "t": "Case 2: one multiplicand has a sharded contracting dimension"
+   },
+   {
+    "lvl": 3,
+    "t": "Case 3: both multiplicands have sharded contracting dimensions"
+   },
+   {
+    "lvl": 3,
+    "t": "Case 4: both multiplicands have a non-contracting dimension sharded along the same axis"
+   },
+   {
+    "lvl": 2,
+    "t": "A Deeper Dive into TPU Communication Primitives"
+   },
+   {
+    "lvl": 3,
+    "t": "Our final communication primitive: the AllToAll"
+   },
+   {
+    "lvl": 3,
+    "t": "More about the ReduceScatter"
+   },
+   {
+    "lvl": 3,
+    "t": "How to overlap matmul communication with compute"
+   },
+   {
+    "lvl": 2,
+    "t": "What Have We Learned?"
+   },
+   {
+    "lvl": 2,
+    "t": "Some Problems to Work"
+   }
+  ],
+  "books/web-books/scaling-book/inference.md": [
+   {
+    "lvl": 2,
+    "t": "The Basics of Transformer Inference"
+   },
+   {
+    "lvl": 3,
+    "t": "What do we actually want to optimize?"
+   },
+   {
+    "lvl": 3,
+    "t": "A more granular view of the Transformer"
+   },
+   {
+    "lvl": 3,
+    "t": "Linear operations: what bottlenecks us?"
+   },
+   {
+    "lvl": 3,
+    "t": "What about attention?"
+   },
+   {
+    "lvl": 3,
+    "t": "Theoretical estimates for LLM latency and throughput"
+   },
+   {
+    "lvl": 3,
+    "t": "What about memory?"
+   },
+   {
+    "lvl": 3,
+    "t": "Modeling throughput and latency for LLaMA 2-13B"
+   },
+   {
+    "lvl": 2,
+    "t": "Tricks for Improving Generation Throughput and Latency"
+   },
+   {
+    "lvl": 2,
+    "t": "Distributing Inference Over Multiple Accelerators"
+   },
+   {
+    "lvl": 3,
+    "t": "Prefill"
+   },
+   {
+    "lvl": 3,
+    "t": "Generation"
+   },
+   {
+    "lvl": 3,
+    "t": "Sharding the KV cache"
+   },
+   {
+    "lvl": 2,
+    "t": "Designing an Effective Inference Engine"
+   },
+   {
+    "lvl": 3,
+    "t": "Continuous batching"
+   },
+   {
+    "lvl": 3,
+    "t": "Prefix caching"
+   },
+   {
+    "lvl": 3,
+    "t": "Let's look at an implementation: JetStream"
+   },
+   {
+    "lvl": 2,
+    "t": "Worked Problems"
+   },
+   {
+    "lvl": 2,
+    "t": "Appendix"
+   },
+   {
+    "lvl": 3,
+    "t": "Appendix A: How real is the batch size > 240 rule?"
+   },
+   {
+    "lvl": 3,
+    "t": "Appendix B: 2D Weight Stationary sharding"
+   },
+   {
+    "lvl": 3,
+    "t": "Appendix C: Latency bound communications"
+   },
+   {
+    "lvl": 3,
+    "t": "Appendix D: Speculative Sampling"
+   }
+  ],
+  "books/web-books/scaling-book/applied-inference.md": [
+   {
+    "lvl": 2,
+    "t": "What's the LLaMA Serving Story?"
+   },
+   {
+    "lvl": 3,
+    "t": "Thinking about throughput"
+   },
+   {
+    "lvl": 3,
+    "t": "What about prefill?"
+   },
+   {
+    "lvl": 2,
+    "t": "Visualizing the Latency Throughput Tradeoff"
+   },
+   {
+    "lvl": 2,
+    "t": "Worked Problems"
+   }
+  ],
+  "books/web-books/scaling-book/profiling.md": [
+   {
+    "lvl": 2,
+    "t": "A Thousand-Foot View of the TPU Software Stack"
+   },
+   {
+    "lvl": 2,
+    "t": "The JAX Profiler: A Multi-Purpose TPU Profiler"
+   },
+   {
+    "lvl": 3,
+    "t": "Trace Viewer"
+   },
+   {
+    "lvl": 3,
+    "t": "How to read an XLA op"
+   },
+   {
+    "lvl": 3,
+    "t": "Graph Viewer"
+   },
+   {
+    "lvl": 3,
+    "t": "Looking at a real(ish) example profile"
+   },
+   {
+    "lvl": 3,
+    "t": "Memory Profile"
+   },
+   {
+    "lvl": 2,
+    "t": "Worked Problems"
+   }
+  ]
+ },
+ "papers": {
+  "papers/02-attention-kernels/flashattention.pdf": [
+   {
+    "sec": "1 Introduction",
+    "page": 1
+   },
+   {
+    "sec": "15 Matmul",
+    "page": 2
+   },
+   {
+    "sec": "10 Softmax",
+    "page": 2
+   },
+   {
+    "sec": "2 Background",
+    "page": 3
+   },
+   {
+    "sec": "2 Hardware Performance",
+    "page": 3
+   },
+   {
+    "sec": "2 Standard Attention Implementation",
+    "page": 4
+   },
+   {
+    "sec": "3 FlashAttention: Algorithm, Analysis, and Extensions",
+    "page": 4
+   },
+   {
+    "sec": "3 An Efficient Attention Algorithm With Tiling and Recomputation",
+    "page": 4
+   },
+   {
+    "sec": "3 Analysis: IO Complexity of FlashAttention",
+    "page": 5
+   },
+   {
+    "sec": "6 Runtime",
+    "page": 6
+   }
+  ],
+  "papers/03-serving-scheduling/vllm-pagedattention.pdf": [
+   {
+    "sec": "1 Introduction",
+    "page": 1
+   },
+   {
+    "sec": "2 Background",
+    "page": 2
+   },
+   {
+    "sec": "2 Transformer-Based Large Language Models",
+    "page": 3
+   },
+   {
+    "sec": "2 Batching Techniques for LLMs",
+    "page": 3
+   },
+   {
+    "sec": "2 LLM Service & Autoregressive Generation",
+    "page": 3
+   },
+   {
+    "sec": "3 Memory Challenges in LLM Serving",
+    "page": 4
+   },
+   {
+    "sec": "3 Memory Management in Existing Systems",
+    "page": 4
+   },
+   {
+    "sec": "4 Method",
+    "page": 5
+   },
+   {
+    "sec": "4 PagedAttention",
+    "page": 5
+   },
+   {
+    "sec": "1 Block Table",
+    "page": 6
+   }
+  ],
+  "papers/03-serving-scheduling/orca-continuous-batching.pdf": [
+   {
+    "sec": "1 Introduction",
+    "page": 2
+   },
+   {
+    "sec": "2 Background",
+    "page": 3
+   },
+   {
+    "sec": "3 Challenges and Proposed Solutions",
+    "page": 5
+   },
+   {
+    "sec": "4 ORCA Design",
+    "page": 7
+   },
+   {
+    "sec": "4 Distributed Architecture",
+    "page": 7
+   },
+   {
+    "sec": "4 Scheduling Algorithm",
+    "page": 8
+   },
+   {
+    "sec": "5 Implementation",
+    "page": 10
+   },
+   {
+    "sec": "6 Evaluation",
+    "page": 11
+   },
+   {
+    "sec": "6 Engine Microbenchmark",
+    "page": 11
+   },
+   {
+    "sec": "6 End-to-end Performance",
+    "page": 12
+   }
+  ],
+  "papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf": [
+   {
+    "sec": "1 Queries per Second",
+    "page": 1
+   },
+   {
+    "sec": "1 Introduction",
+    "page": 1
+   },
+   {
+    "sec": "2 Background",
+    "page": 3
+   },
+   {
+    "sec": "2 The Transformer Architecture",
+    "page": 3
+   },
+   {
+    "sec": "2 LLM Inference Process",
+    "page": 3
+   },
+   {
+    "sec": "2 Multi-GPU LLM Inference",
+    "page": 4
+   },
+   {
+    "sec": "2 Performance Metrics",
+    "page": 4
+   },
+   {
+    "sec": "2 Scheduling Policies for LLM Inference",
+    "page": 4
+   },
+   {
+    "sec": "0 Batch Size",
+    "page": 5
+   },
+   {
+    "sec": "0 Sequence Length",
+    "page": 5
+   }
+  ],
+  "papers/04-speculative-decoding/speculative-decoding-leviathan.pdf": [
+   {
+    "sec": "10 Baseline",
+    "page": 3
+   }
+  ],
+  "papers/01-foundations/efficiently-scaling-transformer-inference.pdf": [
+   {
+    "sec": "1 INTRODUCTION",
+    "page": 1
+   },
+   {
+    "sec": "2 INFERENCE COST TRADEOFFS",
+    "page": 2
+   },
+   {
+    "sec": "2 Expected tradeoffs and challenges",
+    "page": 3
+   },
+   {
+    "sec": "2 Inference Setup",
+    "page": 3
+   },
+   {
+    "sec": "3 PARTITIONING FOR INFERENCE",
+    "page": 3
+   },
+   {
+    "sec": "3 Partitioning notation and communication collectives",
+    "page": 3
+   },
+   {
+    "sec": "3 Partitioning the feedforward layer",
+    "page": 4
+   },
+   {
+    "sec": "3 Partitioning the attention layer",
+    "page": 6
+   },
+   {
+    "sec": "3 Parallel attention/feedforward layers",
+    "page": 7
+   },
+   {
+    "sec": "3 Low-level optimizations",
+    "page": 7
+   }
+  ]
+ }
+}

@@ -1,0 +1,426 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>第 06 章 · kernel 与融合</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../app/tutorial.css">
+</head>
+<body>
+<nav id="site-nav"></nav>
+
+<main class="chapter wrap" data-ch="06">
+
+<header class="ch-head">
+  <p class="ch-kicker">第 06 章</p>
+  <h1>kernel 与融合</h1>
+  <p class="ch-question">本章回答：同样的数学，为什么换一种写法能快一倍？</p>
+</header>
+
+<section class="s-basis" id="s-basis">
+  <h2>本章依据</h2>
+  <ul>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fkernel-optimization%2Fkernel-optimization-for-llm-inference.md&amp;sec=What%20is%20kernel%20fusion%3F">Handbook · kernel 优化</a> —— 融合的定义、边界，以及「大多数团队为什么不碰这一层」</li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fkernel-optimization%2Fgpu-architecture-fundamentals%2Fgpu-memory.md&amp;sec=Memory%20coalescing">Handbook · GPU 显存层级</a> —— 图 6-3 的扇区数字和图 6-2 右侧的延迟数字都来自这里</li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fkernel-optimization%2Fgpu-architecture-fundamentals%2Fthreads-warps-blocks.md&amp;sec=Threads">Handbook · 线程、warp、block、grid</a> —— 图 6-2 左侧的执行层级</li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fkernel-optimization%2Fgpu-architecture-fundamentals%2Fstreaming-multiprocessors.md&amp;sec=Occupancy">Handbook · SM 与占用率</a> —— 占用率的精确定义，以及「不要盲目追求它」</li>
+    <li><a href="../../books/free/NVIDIA-CUDA-C-Programming-Guide.pdf">NVIDIA CUDA C++ Programming Guide</a> —— 执行层级与访存规则的权威定义</li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=Memory">Scaling Book · 显存层级</a> —— 和上面那份对照着看，<b>两边的 L2 带宽数字对不上</b>，见本章末</li>
+  </ul>
+  <p class="basis-note">本章有 <b>1</b> 处 <code>[判断]</code>，已标出。<b>原先的另一处（手写 kernel 的投入产出比）在本轮找到了出处，已升级为 <code>[源]</code>。</b></p>
+</section>
+
+<section class="s-scene" id="s-scene">
+  <h2>一行代码，五趟搬运</h2>
+  <p>看一句再普通不过的代码：</p>
+  <pre><code>y = torch.nn.functional.silu(x) * gate</code></pre>
+  <p>数学上它只是两个逐元素运算。在 PyTorch 里它也确实是<b>两个 kernel</b>：<code>silu</code> 一个，乘法一个。但这两个 kernel 之间，有一整个张量要落回显存再读出来。</p>
+
+  <p>把每个张量的大小记作 <b>S</b> 字节，数一数搬了多少：</p>
+
+  <div class="calc">
+    <b>不融合</b>（两个 kernel）<br>
+    　kernel 1　<code>silu(x)</code>　　读 x（S）+ 写中间结果（S）　　= <b>2S</b><br>
+    　kernel 2　<code>中间 × gate</code>　读中间（S）+ 读 gate（S）+ 写 y（S）= <b>3S</b><br>
+    　合计 <b>5S</b><br><br>
+    <b>融合</b>（一个 kernel）<br>
+    　读 x（S）+ 读 gate（S）+ 写 y（S）= <b>3S</b>，中间结果从不落盘<br><br>
+    <span>→ 搬运量 5S → 3S，受带宽限制时提速上限 = 5 ÷ 3 ≈ <b>1.67 倍</b></span> <a class="mk mk-calc">[算]</a>
+  </div>
+
+  <p><b>1.67 倍，不是三倍。</b>这个数字比直觉小，原因在于：融合<b>消灭不掉输入和输出</b>——x、gate 必须读，y 必须写，这 3S 是无论如何都要付的。融合只能省掉<b>中间结果的那一来一回</b>，也就是 2S 里的那部分。</p>
+
+  <p>所以收益取决于<b>链有多长</b>。把 k 个只吃一个输入的逐元素算子串起来：</p>
+
+  <div class="calc">
+    不融合 = 2kS　　融合 = 2S　　→ 提速上限 = <b>k 倍</b> <a class="mk mk-calc">[算]</a><br>
+    <span>链越长，融合越划算；只有两步的链，天花板就在 1.67 倍</span>
+  </div>
+
+  <p>张量有 2 GB 的话，这一行不融合要搬 10 GB、融合要搬 6 GB——而真正的计算量小到可以忽略。第 2 章的话说：<b>它深深落在屋顶线的左边，算力全程空转。</b></p>
+  <p><b>这就是"同样的数学更快"的来源</b>——不是算得更快，是搬得更少。</p>
+</section>
+
+<section class="s-mech" id="s-mech">
+  <h2>融合省掉的是什么</h2>
+
+  <figure class="fig" id="fig-06-1">
+  <div class="fig-scroll">
+  <svg viewBox="0 0 720 320" role="img" aria-label="未融合时每个算子都要往返显存，融合后只进出一次">
+    <defs><marker id="ah-06-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="var(--fig-muted)"/></marker></defs>
+
+    <text x="30" y="26" font-size="13" fill="var(--fig-bad)">不融合：两个 kernel，搬 5S</text>
+    <rect x="30" y="40" width="80" height="150" rx="6" fill="var(--fig-b)" opacity="0.2" stroke="var(--fig-b)" stroke-width="1.5"/>
+    <text x="70" y="120" text-anchor="middle" font-size="12" fill="var(--fig-b)">显存</text>
+
+    <g>
+      <rect x="166" y="58" width="112" height="40" rx="6" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1.5"/>
+      <text x="222" y="76" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)">kernel 1　silu</text>
+      <text x="222" y="92" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">读 x，写中间</text>
+      <rect x="166" y="130" width="112" height="40" rx="6" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1.5"/>
+      <text x="222" y="148" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)">kernel 2　乘</text>
+      <text x="222" y="164" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">读中间 + gate，写 y</text>
+    </g>
+
+    <g stroke="var(--fig-bad)" stroke-width="1.6" marker-end="url(#ah-06-1)">
+      <line x1="112" y1="70" x2="160" y2="70"/><line x1="282" y1="78" x2="330" y2="78"/>
+      <line x1="112" y1="146" x2="160" y2="146"/><line x1="282" y1="154" x2="330" y2="154"/>
+    </g>
+    <text x="306" y="68" text-anchor="middle" font-size="10.5" fill="var(--fig-bad)">2S</text>
+    <text x="306" y="144" text-anchor="middle" font-size="10.5" fill="var(--fig-bad)">3S</text>
+    <path d="M334,78 L346,78 L346,196 L70,196 L70,192" fill="none" stroke="var(--fig-bad)" stroke-width="1.2" stroke-dasharray="3 3"/>
+    <text x="196" y="222" text-anchor="middle" font-size="11.5" fill="var(--fig-bad)">中间结果写回显存，下一步再读出来</text>
+    <text x="196" y="240" text-anchor="middle" font-size="11" fill="var(--fig-muted)">这一来一回的 2S，是融合唯一能省掉的部分</text>
+
+    <line x1="372" y1="36" x2="372" y2="250" stroke="var(--fig-line)" stroke-width="1" stroke-dasharray="5 4"/>
+
+    <text x="400" y="26" font-size="13" fill="var(--fig-good)">融合后：一个 kernel，搬 3S</text>
+    <rect x="400" y="40" width="80" height="150" rx="6" fill="var(--fig-b)" opacity="0.2" stroke="var(--fig-b)" stroke-width="1.5"/>
+    <text x="440" y="120" text-anchor="middle" font-size="12" fill="var(--fig-b)">显存</text>
+
+    <rect x="540" y="74" width="146" height="82" rx="8" fill="var(--fig-surface)" stroke="var(--fig-good)" stroke-width="2"/>
+    <text x="613" y="100" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)">silu → 乘 → 出</text>
+    <text x="613" y="122" text-anchor="middle" font-size="11" fill="var(--fig-muted)">中间值留在寄存器</text>
+    <text x="613" y="142" text-anchor="middle" font-size="11" fill="var(--fig-good)">从不落回显存</text>
+
+    <line x1="482" y1="108" x2="534" y2="108" stroke="var(--fig-good)" stroke-width="2.2" marker-end="url(#ah-06-1)"/>
+    <text x="508" y="84" text-anchor="middle" font-size="10.5" fill="var(--fig-good)">读 x+gate</text>
+    <text x="508" y="99" text-anchor="middle" font-size="10.5" fill="var(--fig-good)">2S</text>
+    <path d="M613,158 L613,196 L440,196 L440,192" fill="none" stroke="var(--fig-good)" stroke-width="2.2" marker-end="url(#ah-06-1)"/>
+    <text x="545" y="222" text-anchor="middle" font-size="11.5" fill="var(--fig-good)">写 y 的 1S 加上面的 2S</text>
+    <text x="545" y="240" text-anchor="middle" font-size="11" fill="var(--fig-muted)">输入输出这 3S 省不掉</text>
+
+    <text x="360" y="276" text-anchor="middle" font-size="12.5" fill="var(--fig-c)">计算量完全一样，搬运量 5S → 3S，受带宽限制时提速上限约 1.67 倍</text>
+    <text x="360" y="300" text-anchor="middle" font-size="11.5" fill="var(--fig-muted)">不是三倍——链只有两步时，能省的只有中间那一来一回（第 2 章）</text>
+  </svg>
+  </div>
+  <figcaption>
+    <b>图 6-1</b> 融合前后的访存次数
+    <span class="fig-read">这张图在说：融合不改变算什么，只省掉中间结果的那一来一回——所以收益取决于中间结果有多少，不是算子有几个。</span>
+  </figcaption>
+  </figure>
+
+  <p>要理解中间值"留在哪里"，得先知道一个 kernel 是怎么组织的。</p>
+
+  <figure class="fig" id="fig-06-2">
+  <svg viewBox="0 0 720 280" role="img" aria-label="kernel 的执行层级：grid 分成 block，block 分成 warp，各层对应不同的存储">
+    <rect x="30" y="36" width="420" height="200" rx="10" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <text x="44" y="58" font-size="12.5" fill="var(--fig-muted)">grid：一次 kernel 启动的全部线程</text>
+
+    <g>
+      <rect x="46" y="70" width="120" height="70" rx="7" fill="var(--fig-a)" opacity="0.18" stroke="var(--fig-a)" stroke-width="1.5"/>
+      <rect x="178" y="70" width="120" height="70" rx="7" fill="var(--fig-a)" opacity="0.18" stroke="var(--fig-a)" stroke-width="1.5"/>
+      <text x="320" y="110" font-size="12" fill="var(--fig-muted)">…</text>
+      <text x="106" y="92" text-anchor="middle" font-size="11.5" fill="var(--fig-a)">block</text>
+      <text x="240" y="92" text-anchor="middle" font-size="11.5" fill="var(--fig-a)">block</text>
+
+      <g fill="var(--fig-c)" opacity="0.5">
+        <rect x="56" y="102" width="46" height="12" rx="2"/><rect x="108" y="102" width="46" height="12" rx="2"/>
+        <rect x="56" y="118" width="46" height="12" rx="2"/><rect x="108" y="118" width="46" height="12" rx="2"/>
+        <rect x="188" y="102" width="46" height="12" rx="2"/><rect x="240" y="102" width="46" height="12" rx="2"/>
+        <rect x="188" y="118" width="46" height="12" rx="2"/><rect x="240" y="118" width="46" height="12" rx="2"/>
+      </g>
+      <text x="106" y="156" text-anchor="middle" font-size="10.5" fill="var(--fig-c)">warp：32 个线程齐步走</text>
+    </g>
+
+    <text x="46" y="186" font-size="11.5" fill="var(--fig-ink)">一个 block 跑在一个 SM 上，block 内可用共享内存互通</text>
+    <text x="46" y="208" font-size="11.5" fill="var(--fig-ink)">block 之间不能直接通信，各自独立</text>
+    <text x="46" y="228" font-size="11.5" fill="var(--fig-muted)">warp 内 32 条线程执行同一条指令，分支不一致就会串行</text>
+
+    <rect x="474" y="36" width="216" height="200" rx="10" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <text x="488" y="58" font-size="12.5" fill="var(--fig-muted)">各层能用的存储</text>
+    <text x="488" y="86" font-size="11.5" fill="var(--fig-good)">线程 → 寄存器</text>
+    <text x="500" y="104" font-size="10.5" fill="var(--fig-muted)">融合时中间值就放这儿</text>
+    <text x="488" y="132" font-size="11.5" fill="var(--fig-c)">block → 共享内存</text>
+    <text x="500" y="150" font-size="10.5" fill="var(--fig-muted)">第 7 章的分块计算靠它</text>
+    <text x="488" y="178" font-size="11.5" fill="var(--fig-b)">grid → 显存</text>
+    <text x="500" y="196" font-size="10.5" fill="var(--fig-muted)">唯一大家都能看到的，也最慢</text>
+    <text x="488" y="222" font-size="11" fill="var(--fig-ink)">优化 = 把活尽量往上两层挪</text>
+  </svg>
+  <figcaption>
+    <b>图 6-2</b> kernel 的执行层级与对应存储
+    <span class="fig-read">这张图在说：融合能成立，是因为中间值可以待在寄存器里；而第 7 章要用的是中间那层共享内存。</span>
+  </figcaption>
+  </figure>
+
+  <p>这三层不是教学上的比喻，是 CUDA 的实际组织方式：<b>线程 32 条一组构成 warp，warp 组成 block，block 组成 grid</b>；一个 block 整体跑在一个 SM 上，block 内可以用共享内存互通，block 之间不能 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fkernel-optimization%2Fgpu-architecture-fundamentals%2Fthreads-warps-blocks.md&amp;sec=Threads">[源 Handbook · 线程、warp、block、grid]</a>。</p>
+
+  <p>图右边那三层"能用的存储"，各自有多快？Handbook 给了一张 Hopper 级的近似表，<b>重点是最后一列的延迟</b> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fkernel-optimization%2Fgpu-architecture-fundamentals%2Fgpu-memory.md&amp;sec=The%20memory%20pyramid">[源 Handbook · 内存金字塔]</a>：</p>
+
+  <div class="calc">
+    寄存器　　　256 KB/SM　　　　　　延迟约 <b>1</b> 周期<br>
+    共享内存/L1 256 KB 合池　~20 TB/s　延迟约 <b>20–30</b> 周期<br>
+    L2 缓存　　 50 MB　　　　~12 TB/s　延迟约 <b>200</b> 周期<br>
+    HBM　　　　 80 GB　　　 3.35 TB/s　延迟约 <b>400+</b> 周期
+  </div>
+
+  <p><b>把这列延迟看一遍，融合为什么管用就不需要解释了</b>：中间结果留在寄存器是 1 个周期，落回 HBM 再读回来是 400 多个周期，<b>差了两个多数量级</b>。</p>
+
+  <p class="basis-note">提醒一处<b>两边对不上的数字</b>：这张表给 L2 约 12 TB/s，而 scaling-book 说 NVIDIA 不公布 L2 带宽、第三方<b>实测约 5.5 TB/s</b> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=Memory">[源 Scaling Book · 显存层级]</a>。差两倍多。我没有第三份材料能裁决，所以两个都摆在这里——<b>要用这个数做决策前，自己测一次</b>。延迟那一列倒是不受影响，本章用的也是延迟这一列。</p>
+
+  <aside class="misconception">
+    <h3>常见误解</h3>
+    <p><b>很多人以为</b>融合是把计算变快了。<b>其实</b>计算量一点没变，省的全是搬运。<b>因为</b>这类算子本来就受带宽限制，时间几乎正比于搬运量——搬运量从 5S 降到 3S，耗时也就降到约五分之三。反过来说，<b>对已经受算力限制的算子，融合几乎没有收益</b>。</p>
+    <p><b>很多人以为</b>融合省的是"kernel 的个数"。<b>其实</b>省的是<b>中间结果的字节数</b>。<b>因为</b>输入和输出无论如何都要走显存——两个 kernel 合成一个，少掉的只有那个中间张量的一写一读。Handbook 把融合的收益列成并列的两条：减少<b>数据搬运</b>，以及减少 <b>kernel 启动开销</b> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fkernel-optimization%2Fkernel-optimization-for-llm-inference.md&amp;sec=What%20is%20kernel%20fusion%3F">[源 Handbook · 什么是 kernel 融合]</a>。<b>算收益时数字节，别数 kernel。</b></p>
+    <p><b>很多人以为</b>算子越少越好，应该把一切都融合。<b>其实</b>融合有上限。<b>因为</b>中间值要占寄存器，占太多会导致每个 SM 能同时驻留的线程变少，并行度下降反而变慢——这就是下一节的占用率问题。</p>
+  </aside>
+</section>
+
+<section class="s-quant" id="s-quant">
+  <h2>访存模式：同样的数据量，差好几倍</h2>
+
+  <p>第 5 章说这张卡标称 504 GB/s。但那是<b>理想访存</b>下的数字。GPU 不会按线程逐个取数：它把一个 warp 里 32 条线程要的地址<b>归并成若干个 32 字节的「扇区」</b>去取，<b>一次指令要几个扇区，就决定了这次访存有多浪费</b> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fkernel-optimization%2Fgpu-architecture-fundamentals%2Fgpu-memory.md&amp;sec=Memory%20coalescing">[源 Handbook · 访存合并]</a>。</p>
+
+  <p>Handbook 把两种极端都算过，数字值得记住：</p>
+
+  <div class="calc">
+    32 条线程各读一个 FP32 = <b>32 × 4 = 128 字节</b>（真正要用的量）<br><br>
+    <b>相邻读</b>：地址连在一起 → 落进 <b>4 个</b>扇区 → 取回 128 字节，<b>全部用上</b><br>
+    <b>大跨步</b>：每条线程落在不同扇区 → 要 <b>32 个</b>扇区 → 取回 <b>1024 字节</b><br>
+    <span>→ 只有 <b>八分之一</b>有用，其余 896 字节白占带宽</span> <a class="mk mk-calc">[算]</a>
+  </div>
+
+  <p><b>八倍。</b>这就是「实测带宽只有标称的一小部分」最常见的来源——它和硬件没关系，和你的数据怎么排有关系。</p>
+
+  <figure class="fig" id="fig-06-3">
+  <svg viewBox="0 0 720 290" role="img" aria-label="连续访存一次取满，跨步访存每次只用到一小部分">
+    <text x="30" y="26" font-size="12.5" fill="var(--fig-good)">连续：32 条线程读相邻地址（共需 128 字节）</text>
+    <g>
+      <rect x="30" y="40" width="608" height="26" rx="4" fill="none" stroke="var(--fig-line)" stroke-width="1.5"/>
+      <rect x="30" y="40" width="152" height="26" fill="var(--fig-good)" opacity="0.45"/>
+      <text x="106" y="58" text-anchor="middle" font-size="11" fill="var(--fig-ink)">一次取回，全用上</text>
+      <rect x="182" y="40" width="152" height="26" fill="var(--fig-good)" opacity="0.45"/>
+      <rect x="334" y="40" width="152" height="26" fill="var(--fig-good)" opacity="0.45"/>
+      <rect x="486" y="40" width="152" height="26" fill="var(--fig-good)" opacity="0.45"/>
+    </g>
+    <text x="654" y="58" font-size="11.5" fill="var(--fig-good)">4 个扇区</text>
+
+    <text x="30" y="110" font-size="12.5" fill="var(--fig-bad)">跨步：每条线程间隔很远</text>
+    <g>
+      <rect x="30" y="124" width="608" height="26" rx="4" fill="none" stroke="var(--fig-line)" stroke-width="1.5"/>
+      <g fill="var(--fig-bad)" opacity="0.5">
+        <rect x="30" y="124" width="14" height="26"/><rect x="106" y="124" width="14" height="26"/>
+        <rect x="182" y="124" width="14" height="26"/><rect x="258" y="124" width="14" height="26"/>
+        <rect x="334" y="124" width="14" height="26"/><rect x="410" y="124" width="14" height="26"/>
+        <rect x="486" y="124" width="14" height="26"/><rect x="562" y="124" width="14" height="26"/>
+      </g>
+    </g>
+    <text x="654" y="142" font-size="11.5" fill="var(--fig-bad)">最多 32 个</text>
+    <text x="30" y="172" font-size="11.5" fill="var(--fig-muted)">灰白处也被取回来了，但没人用——带宽就这么浪费掉的</text>
+
+    <line x1="30" y1="194" x2="690" y2="194" stroke="var(--fig-line)" stroke-width="1"/>
+    <text x="30" y="220" font-size="12.5" fill="var(--fig-ink)">同样只要 128 字节，最坏情况取回 1024 字节——只有八分之一有用。</text>
+    <text x="30" y="244" font-size="12.5" fill="var(--fig-c)">所以「实测带宽远低于标称」常常不是硬件问题，是访存方式问题。</text>
+    <text x="30" y="272" font-size="11.5" fill="var(--fig-muted)">这也解释了第 2 章那条边界：屋顶线假设你能跑满带宽，而这个假设经常不成立。</text>
+  </svg>
+  <figcaption>
+    <b>图 6-3</b> 连续与跨步访存
+    <span class="fig-read">这张图在说：带宽测不满往往怪不到硬件头上——数据的排布方式决定了你能用到标称值的几成。</span>
+  </figcaption>
+  </figure>
+
+  <p>第二个限制是<b>占用率</b>。它有精确定义：<b>SM 上活跃 warp 数 ÷ 该 SM 支持的最大活跃 warp 数</b>，而<b>每线程的寄存器用量、每 block 的共享内存用量，通常就是占用率的天花板</b> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fkernel-optimization%2Fgpu-architecture-fundamentals%2Fstreaming-multiprocessors.md&amp;sec=Occupancy">[源 Handbook · 占用率]</a>。warp 多，才能在一批等数据时切去跑另一批，把访存延迟藏起来。</p>
+
+  <p>但这里要立刻加一条，否则很容易走偏：<b>占用率不是越高越好</b>。Handbook 的原话是「占用率不是一个应当盲目最大化的分数」——一个 kernel 完全可以<b>主动接受更低的占用率</b>，换取把有用的数据块留在共享内存、把中间值留在寄存器，从而削掉贵得多的片外访存。<b>而且它点名了这个模式的代表作：FlashAttention</b> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fkernel-optimization%2Fgpu-architecture-fundamentals%2Fstreaming-multiprocessors.md&amp;sec=Occupancy">[源 Handbook · 占用率]</a>。</p>
+
+  <p>换句话说，下一章那套做法<b>在占用率这个指标上是"变差"的</b>，但它赢了——因为它省掉的是 400 多个周期那一层的访问。<b>占用率是用来解释性能的，不是用来代替测量的。</b></p>
+
+  <figure class="fig" id="fig-06-4">
+  <svg viewBox="0 0 720 300" role="img" aria-label="每线程占用的寄存器越多，能驻留的线程越少，占用率下降">
+    <line x1="80" y1="240" x2="660" y2="240" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <line x1="80" y1="40" x2="80" y2="240" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <text x="370" y="288" text-anchor="middle" font-size="12.5" fill="var(--fig-muted)">每条线程占用的寄存器数量</text>
+    <text x="24" y="140" font-size="12.5" fill="var(--fig-muted)" transform="rotate(-90 24 140)" text-anchor="middle">能驻留的线程数</text>
+
+    <path d="M80,70 L200,70 L200,110 L320,110 L320,160 L440,160 L440,205 L560,205 L560,232 L660,232"
+          fill="none" stroke="var(--fig-a)" stroke-width="2.5"/>
+    <text x="110" y="60" font-size="11.5" fill="var(--fig-a)">寄存器用得省 → 驻留多 → 能藏住延迟</text>
+    <text x="400" y="196" font-size="11.5" fill="var(--fig-bad)">用得多 → 驻留少 → 一等就空转</text>
+
+    <rect x="300" y="46" width="130" height="30" rx="6" fill="var(--fig-good)" opacity="0.18" stroke="var(--fig-good)" stroke-width="1.5"/>
+    <text x="365" y="66" text-anchor="middle" font-size="11.5" fill="var(--fig-good)">融合增加寄存器压力</text>
+    <path d="M330,78 L300,105" stroke="var(--fig-good)" stroke-width="1.5" stroke-dasharray="4 3" fill="none"/>
+
+    <text x="80" y="268" font-size="11.5" fill="var(--fig-c)">所以融合不是越多越好：省下的搬运和丢掉的并行度要互相权衡。</text>
+  </svg>
+  <figcaption>
+    <b>图 6-4</b> 占用率与寄存器压力
+    <span class="fig-read">这张图在说：融合有个甜区——合得太狠，寄存器吃紧，并行度掉下来反而更慢。</span>
+  </figcaption>
+  </figure>
+
+  <p class="verify"><b>验证点：</b>写一个融合版和一个不融合版做同样的事，测耗时比。<b>对 <code>silu(x)*gate</code>，搬运量是 5S → 3S，所以提速应该落在 1.67 倍附近</b>——测出来接近这个数，说明这个算子确实受带宽限制、收益确实来自少搬运。<b>测出来明显超过 1.67 倍，就要怀疑自己算错了搬运量</b>（比如把输入输出也算成可省的）。如果几乎没变，要么它本来就受算力限制，要么编译器早就替你融合了——<b>两种都值得查清楚，因为它们指向完全不同的下一步</b>。</p>
+</section>
+
+<section class="s-tradeoff" id="s-tradeoff">
+  <h2>写 kernel 的三个层级</h2>
+  <ul>
+    <li><b>什么都不做。</b>框架里的算子大多已经调优过，常见组合也早被融合。这不是偷懒——Handbook 说得很直白：<b>大多数 AI 工程师从不写 GPU kernel，而且这是有道理的</b>；vLLM、SGLang、TensorRT-LLM 这类框架<b>有意</b>把底层执行藏起来，而「如果框架给的性能已经可以接受，就没有明显的理由再往下走」 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fkernel-optimization%2Fkernel-optimization-for-llm-inference.md&amp;sec=Why%20most%20teams%20never%20touch">[源 Handbook · 为什么大多数团队不碰这一层]</a>。<b>先确认瓶颈真的在这里再动手</b></li>
+    <li><b>用编译器。</b><code>torch.compile</code> 这类工具会自动把逐元素算子融合起来。代价是编译时间和偶尔的兼容问题，但收益/成本比最高 <a class="mk mk-judge">[判断]</a></li>
+    <li><b>手写。</b>Triton 让你用 Python 语法写 kernel，比 CUDA 门槛低很多。<b>只在前两条都不够、且你已经证明瓶颈在这个算子上时才做</b></li>
+  </ul>
+  <p>顺序很重要。手写 kernel 很有成就感，但大多数情况下，收益最大的那一步是「确认瓶颈到底在不在这儿」。</p>
+
+  <p>还有一条值得分清楚：<b>本章讲的和第 9–13 章讲的不是一回事。</b>Handbook 专门列了一节说 kernel 优化<b>不包括</b>连续批处理、前缀缓存、KV 缓存路由与卸载、跨卡负载均衡——那些都在运行时和系统那一层 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fkernel-optimization%2Fkernel-optimization-for-llm-inference.md&amp;sec=What%20kernel%20optimization%20is%20not">[源 Handbook · kernel 优化不是什么]</a>。它给的分界线很好记：<b>kernel 优化管「单个算子在 GPU 上跑多快」，系统优化管「请求在整套服务里流得多顺」。</b>两件事都重要，但解决的是完全不同的问题——<b>把后者的毛病拿去让前者治，是这一层最常见的浪费。</b></p>
+</section>
+
+<section class="s-limits" id="s-limits">
+  <h2>什么时候别碰 kernel</h2>
+  <ul>
+    <li><b>瓶颈在显存容量。</b>你装不下更多请求（第 3 章），kernel 再快也没用——该做的是量化</li>
+    <li><b>瓶颈在调度。</b>批没被填满，卡在等请求（第 9 章）。这时真实算术强度远低于你以为的值</li>
+    <li><b>算子已受算力限制。</b>融合省搬运，而它不缺搬运带宽——收益接近零</li>
+    <li><b>时间预算紧张。</b>Handbook 的说法是：大多数 AI 工程师从不写 kernel，框架的抽象是<b>有意</b>设计成这样的，框架性能够用时没有理由再往下走 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fkernel-optimization%2Fkernel-optimization-for-llm-inference.md&amp;sec=Why%20most%20teams%20never%20touch">[源 Handbook · 为什么大多数团队不碰这一层]</a>。<b>这一层更适合引擎开发者</b>，不是应用团队的默认选项</li>
+  </ul>
+</section>
+
+<section class="s-lab" id="s-lab">
+  <h2>动手：量一量融合到底省了多少</h2>
+  <div class="lab-meta">
+    <span class="plat">本地（Windows 见下）</span><span>任意显存</span><span>约 50 分钟</span>
+  </div>
+  <p>动手前先过一遍 <a href="E-cloud-setup.html">附录 E · 云环境搭建</a>——选卡、建 pod、参数默认值的核对状态都在那里。</p>
+
+  <p style="padding:.9rem 1.1rem;background:var(--warn-soft);border-radius:9px">
+    <b>Windows 用户先看这条。</b>下面「有卡轨」用的是 <code>torch.compile</code>，而它的 inductor 后端<b>依赖 Triton</b>，
+    Triton <b>长期没有官方 Windows wheel</b>——在原生 Windows 上直接跑，多半会在第一次编译时报错退出。
+    <b>两条出路</b>：装 <b>WSL2</b> 之后在 Linux 环境里跑（推荐，和云上一致），或者干脆去附录 E 开个 pod。
+    <b>纯算轨不受影响</b>，而本实验最重要的部分恰好是纯算轨——先把字节数自己数一遍。
+  </p>
+
+  <div class="track">
+    <h3>纯算轨 <em>先做这个</em></h3>
+    <p>对 <code>y = silu(x) * gate</code>，设每个张量 S 字节。<b>先自己数一遍</b>：不融合版读写显存共多少字节？融合版呢？<b>预测两者的耗时比</b>，并说明预测基于哪一条假设。</p>
+    <p>数完再往回翻本章开头对答案（5S 与 3S）。<b>如果你数出的是 6S，多半是把 <code>silu</code> 当成了两个 kernel</b>——它在 PyTorch 里是一个。</p>
+  </div>
+
+  <div class="track">
+    <h3>有卡轨 <em>验证</em></h3>
+    <pre><code>import torch, time
+dev = "cuda"
+n = 1 &lt;&lt; 26                      # 约 128 MB 的 FP16 张量
+x    = torch.randn(n, device=dev, dtype=torch.float16)
+gate = torch.randn(n, device=dev, dtype=torch.float16)
+
+def timeit(fn, warmup=10, iters=50):
+    for _ in range(warmup): fn()
+    torch.cuda.synchronize(); t0 = time.perf_counter()
+    for _ in range(iters): fn()
+    torch.cuda.synchronize()
+    return (time.perf_counter() - t0) / iters
+
+eager = lambda: torch.nn.functional.silu(x) * gate
+fused = torch.compile(lambda a, b: torch.nn.functional.silu(a) * b)
+fused(x, gate)                   # 先触发编译，别把编译时间算进去
+
+te, tf = timeit(eager), timeit(lambda: fused(x, gate))
+print(f"未融合 {te*1e3:.3f} ms   融合 {tf*1e3:.3f} ms   提速 {te/tf:.2f}×")
+
+# 换算成实际达到的带宽，和第 5 章实测的峰值比
+# 每个张量 S = n*2 字节；不融合搬 5S，融合搬 3S
+for name, t, mult in (("eager", te, 5), ("fused", tf, 3)):
+    print(f"{name}: {mult*n*2/t/1e9:.0f} GB/s")</code></pre>
+    <p>最后那几行把耗时换算成带宽。<b>倍数必须是 5 和 3</b>——这里原先写的是 6 和 3，会把不融合版的带宽<b>虚报 20%</b>，严重时算出超过硬件峰值的数字，然后你会以为是测量出了问题。<b>换算系数错了，整张表就都是错的。</b></p>
+    <p>和第 5 章测出的峰值带宽比一比，就知道这个算子离硬件上限还有多远。</p>
+  </div>
+
+  <p class="verify"><b>验证点：</b>两件事要同时成立。<b>一</b>，提速倍数落在 <b>1.67 倍</b>附近（上限）。<b>二</b>，两个版本换算出的带宽应该<b>彼此接近</b>，并且都往第 5 章实测的峰值靠——因为两边都受同一条带宽限制，差别只在搬了多少。<b>如果两个带宽数字差很远，说明换算系数用错了</b>。如果都远低于峰值，那是张量太小、kernel 启动开销占了大头，把 <code>n</code> 调大十倍再测。</p>
+</section>
+
+<section class="s-source" id="s-source">
+  <h2>想深入的话</h2>
+  <ul>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fkernel-optimization%2Fgpu-architecture-fundamentals%2Fgpu-memory.md&amp;sec=Memory%20coalescing">Handbook · GPU 显存层级</a>
+      <span class="why">本章图 6-3 的扇区算例和图 6-2 的延迟表都在这里。先读 §Memory coalescing，再读末尾那张金字塔表</span></li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fkernel-optimization%2Fgpu-architecture-fundamentals%2Fstreaming-multiprocessors.md&amp;sec=Occupancy">Handbook · SM 与占用率</a>
+      <span class="why">占用率的精确定义，以及为什么 FlashAttention 故意降低它</span></li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fkernel-optimization%2Fkernel-optimization-for-llm-inference.md&amp;sec=What%20is%20kernel%20fusion%3F">Handbook · kernel 优化总览</a>
+      <span class="why">融合的定义、这一层管什么不管什么、以及「大多数团队为什么不碰」</span></li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fkernel-optimization%2Fkernel-optimization-tools.md">Handbook · kernel 优化工具</a>
+      <span class="why">真要动手时的工具链：profiler、Triton、编译器各自什么场合用</span></li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fkernel-optimization%2Fgpu-architecture-fundamentals%2Fthreads-warps-blocks.md&amp;sec=Writing%20a%20kernel%20function">Handbook · 写一个 kernel</a>
+      <span class="why">从线程索引到完整 kernel 的最小例子，比直接啃 CUDA 手册快</span></li>
+    <li><a href="../../books/free/NVIDIA-CUDA-C-Programming-Guide.pdf">CUDA Programming Guide</a>
+      <span class="why">执行层级、访存合并规则、共享内存的权威说明</span></li>
+    <li><a href="https://github.com/gpu-mode/lectures" target="_blank" rel="noopener">GPU MODE 讲座仓库</a>
+      <span class="why">想真正动手写 kernel，这是最好的免费资源，slides 和代码都在</span></li>
+  </ul>
+</section>
+
+<section class="s-feynman" id="s-feynman">
+  <h2>讲给别人听</h2>
+
+  <div class="fey" data-fey="06-1" data-min="120">
+    <p class="fey-q"><b>L1 讲机制</b>　不用这几个词——<span class="fey-ban"><code>融合</code><code>kernel</code><code>带宽</code></span>——解释为什么把两步合成一步能让一段代码快六成多，而计算量一点没减少；<b>并且说清楚为什么只快六成，而不是快一倍</b>。</p>
+    <textarea placeholder="绕开术语讲清楚。"></textarea>
+    <div class="fey-bar"><span class="fey-count">0 / 120 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
+    <div class="fey-ref" hidden>
+      <p>想象你在仓库和工位之间来回推货。第一道工序：把 A 料推到工位，加工完，再推回仓库存着。第二道工序：把刚存的半成品推出来，再推一批 B 料出来，两样一起做完，成品推回仓库。<b>一共推了五趟。</b></p>
+      <p>真正的加工很快，时间几乎全花在推车上。如果两道工序连着做——A 料和 B 料一次推来，中间那个半成品根本不进仓库——<b>就只推三趟</b>。工序一道没少，时间少了五分之二。</p>
+      <p><b>为什么只省到这个程度？</b>因为 A 料、B 料必须推进来，成品必须推出去，这三趟是账单里躲不掉的部分。能省的只有半成品那一进一出。<b>想省得更多，得让中间环节更多</b>——如果中间有五道工序各自存取一次，合并起来就能省掉一大截。</p>
+      <p>还要注意：只有当推车远比加工慢时，这么做才有用。如果本来就是加工慢，合并工序省不出什么。</p>
+    </div>
+  </div>
+
+  <div class="fey" data-fey="06-2" data-min="80">
+    <p class="fey-q"><b>L2 做预测</b>　先写预测再实测：把上面脚本里的 <code>n</code> 从 2²⁶ 改成 2¹⁶（约 128 KB）。(a) 两个版本的耗时各怎么变？(b) 提速倍数怎么变？(c) 换算出的带宽怎么变？为什么？</p>
+    <textarea placeholder="三问都要给方向和理由。"></textarea>
+    <div class="fey-bar"><span class="fey-count">0 / 80 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
+    <div class="fey-ref" hidden>
+      <p>(a) 两者耗时都会大幅下降，但<b>不会按数据量等比例下降</b>——因为张量变小后，固定的 kernel 启动开销占比大幅上升。</p>
+      <p>(b) <b>提速倍数会变小</b>，可能接近 1。既然时间主要花在启动而不是搬运，少搬几趟也救不了。</p>
+      <p>(c) <b>换算出的带宽会很难看</b>，远低于峰值。但这不代表硬件慢，而是这个指标在小张量上失去了意义——分母里混进了大量非搬运时间。</p>
+      <p>这题的真正价值：<b>同一个优化手段，在不同数据规模下的收益可以天差地别。</b>这也是为什么压测要贴近真实尺寸。</p>
+    </div>
+  </div>
+
+  <div class="fey" data-fey="06-3" data-min="80">
+    <p class="fey-q"><b>L3 讲边界</b>　有人说"我们要手写 kernel 把推理服务提速两倍"。给出至少三个你会先问的问题，并说明每个问题的"坏答案"会如何让这件事变成白做工。</p>
+    <textarea placeholder="先问清楚，再动手。"></textarea>
+    <div class="fey-bar"><span class="fey-count">0 / 80 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
+    <div class="fey-ref" hidden>
+      <p><b>「瓶颈测出来在哪？」</b>坏答案：没测过。那很可能瓶颈在显存容量或调度，kernel 再快也不动分毫。</p>
+      <p><b>「这个算子占端到端时间的几成？」</b>坏答案：不知道或只占 5%。那就算优化到零，整体也只快 5%。</p>
+      <p><b>「<code>torch.compile</code> 试过没有？」</b>坏答案：没试。编译器的自动融合几乎零成本，该先吃掉这部分收益。</p>
+      <p><b>「这个算子受带宽还是受算力限制？」</b>坏答案：受算力限制。那融合类手段收益接近零，该换思路。</p>
+      <p>还可以问：这个 kernel 以后谁维护？手写 kernel 往往绑定特定架构，换代就要重写。</p>
+    </div>
+  </div>
+</section>
+
+<section class="ch-next">
+  <h2>下一章</h2>
+  <p>本章的融合处理的是简单的逐元素算子。但推理里最贵的那个算子——注意力——没法这么简单地合并：它中间会生成一个巨大的方阵，大到放不进任何快速存储。</p>
+  <p>第 7 章讲这四代人是怎么把这个矩阵<b>彻底消灭掉</b>的。那是本教程技术含量最高的一章，也是本章这套访存思维的终极应用。</p>
+</section>
+
+</main>
+
+<script src="../app/toc.js"></script>
+<script src="../app/tutorial.js"></script>
+<script src="../app/md.js"></script>
+<script src="../app/excerpt.js"></script>
+</body>
+</html>

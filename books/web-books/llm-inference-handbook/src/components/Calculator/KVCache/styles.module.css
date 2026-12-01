@@ -1,0 +1,151 @@
+.calculator {
+  border: 1px solid var(--Elements-Twilight-20-70);
+  border-radius: 4px;
+  margin-bottom: 1.5rem;
+}
+
+.header {
+  padding: 1.5rem;
+  border-top-left-radius: 6px;
+  border-top-right-radius: 6px;
+  background: var(--Elements-Twilight-5-90);
+}
+
+.headerTitle {
+  font-size: 1.25rem;
+  line-height: 1.75rem;
+  font-weight: 400;
+  letter-spacing: -0.025em;
+  color: var(--Elements-Twilight-100-0);
+}
+
+.headerDescription {
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  color: var(--Elements-Twilight-70-20);
+  margin-top: 0.375rem;
+}
+
+.body {
+  padding: 1.5rem;
+}
+
+.modeSelector {
+  display: flex;
+  background: #f1f5f9;
+  padding: 0.25rem;
+  border-radius: 4px;
+}
+
+.modeSelector button {
+  flex: 1;
+  padding: 0.375rem 0.75rem;
+  border-radius: 2px;
+  border: none;
+  background: transparent;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  font-weight: 500;
+  transition-property: all;
+  transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1);
+  transition-duration: 150ms;
+  cursor: pointer;
+  font-family: inherit;
+  color: var(--Elements-Twilight-60-40);
+}
+
+.modeSelector button.active {
+  background: var(--Elements-Twilight-0-100);
+  color: #020817;
+}
+
+.bodyContent {
+  display: flex;
+  gap: 1.5rem;
+  margin-top: 1.5rem;
+}
+
+.input,
+.output {
+  flex: 1;
+}
+
+.input .title,
+.output .result {
+  color: var(--Elements-Twilight-100-0);
+  font-size: 1.125rem;
+  line-height: 1.75rem;
+  font-weight: 400;
+  margin-bottom: 1rem;
+}
+
+.output .result span {
+  color: var(--Elements-Neb-Ultra);
+}
+
+.output .description {
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  color: var(--Elements-Twilight-70-20);
+}
+
+.note {
+  border: 1px solid var(--Elements-Twilight-30-60);
+  background: #fffbeb;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+}
+
+.formula {
+  background: var(--Elements-Neb-20-Alpha);
+  border: 1px solid var(--Elements-Neb-40);
+}
+
+.code {
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono',
+    'Courier New', monospace;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  margin-top: 0.5rem;
+}
+
+.note,
+.formula {
+  margin-top: 1.5rem;
+  padding: 1rem;
+  border-radius: 4px;
+  color: var(--Elements-Twilight-70-20);
+}
+
+.note > .label,
+.formula > .label {
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  margin-bottom: 0.5rem;
+  font-weight: 500;
+  color: var(--Elements-Twilight-100-0);
+}
+
+@media (max-width: 768px) {
+  .bodyContent {
+    display: block;
+  }
+
+  .output {
+    margin-top: 1.5rem;
+  }
+}
+
+/* ── Dark mode ── */
+
+:global(html[data-theme='dark']) .modeSelector {
+  background: rgba(255, 255, 255, 0.06);
+}
+:global(html[data-theme='dark']) .modeSelector button.active {
+  background: rgba(255, 255, 255, 0.16);
+  color: var(--Color-White);
+}
+:global(html[data-theme='dark']) .note {
+  background: rgba(245, 158, 11, 0.1);
+}

@@ -1,0 +1,221 @@
+{
+  "meta": {
+    "title": "推理工程学习路线 · 资源清单",
+    "version": "1.0",
+    "generated": "2026-11-27",
+    "purpose": "供 roadmap-local.html 渲染，同时作为 Antigravity 驱动 NotebookLM 建立笔记本的结构化输入。",
+    "serve": "在项目根目录运行 python -m http.server 8778 --bind 127.0.0.1，打开 http://127.0.0.1:8778/roadmap-local.html",
+    "pathsAreRelativeTo": "项目根目录 inference_engineering/",
+    "nbValues": {
+      "upload": "本地文件，需作为文件上传到 NotebookLM",
+      "url": "公开网址，可直接作为网站来源添加",
+      "youtube-on-page": "该页面上挂着视频链接，需先打开页面取到视频地址再添加",
+      "decide": "版权书，是否上传由使用者自行决定，默认不加入"
+    },
+    "notebookAdvice": "NotebookLM 单个笔记本的来源数量有上限（随套餐不同）。建议按下面的 notebooks 字段分成 4 个笔记本，既避开上限，也让每个笔记本的问答更聚焦。"
+  },
+
+  "notebooks": [
+    {
+      "id": "nb-1",
+      "title": "推理工程 1 · 定量基础",
+      "weeks": [1, 2, 3, 4],
+      "focus": "算术强度、roofline、显存预算、延迟指标。这是全路线的地基。",
+      "sources": ["sb-roofline", "sb-transformers", "sb-gpus", "sb-profiling", "p-scaling-inference", "hb-basics", "hb-getting-started", "hb-benchmarks", "mlsys-vol1", "sheets-vol1", "doc-vllm-optim", "doc-vllm-serve", "web-scaling-book"]
+    },
+    {
+      "id": "nb-2",
+      "title": "推理工程 2 · 硬件与 kernel",
+      "weeks": [4, 5, 6],
+      "focus": "GPU 结构、kernel 融合、注意力四代演化、量化。",
+      "sources": ["cuda-guide", "sb-gpus", "p-online-softmax", "p-fa1", "p-fa2", "p-fa3", "p-flashinfer", "p-llm-int8", "p-gptq", "p-smoothquant", "p-awq", "p-fp8", "hb-kernel", "hb-model-prep", "course-mit-6s965", "course-cs336", "gpu-mode", "doc-hf-kvcache"]
+    },
+    {
+      "id": "nb-3",
+      "title": "推理工程 3 · serving 系统核心",
+      "weeks": [7, 8, 9, 10],
+      "focus": "批处理调度、KV cache 管理、投机解码、并行与分离部署。篇幅最大的一段。",
+      "sources": ["p-orca", "p-vllm", "p-sglang", "p-sarathi", "p-distserve", "p-splitwise", "p-mooncake", "p-spec-leviathan", "p-spec-deepmind", "p-medusa", "p-eagle", "p-lookahead", "p-streamingllm", "p-h2o", "p-kivi", "p-megatron", "sb-inference", "sb-applied-inference", "sb-sharding", "hb-inference-opt", "course-cmu-15442", "ultra-scale"]
+    },
+    {
+      "id": "nb-4",
+      "title": "推理工程 4 · 生产与多模态",
+      "weeks": [11, 12],
+      "focus": "服务工程、容量规划、成本模型、其他模态的指标重设计。",
+      "sources": ["hb-infra", "hb-model-interaction", "mlsys-vol2", "sheets-vol2", "seminar-mlsys", "web-handbook", "doc-optimum"]
+    }
+  ],
+
+  "phases": [
+    { "id": "p1", "name": "建立定量直觉", "weeks": [1, 2, 3], "note": "第 2 周是整条路线的地基，宁可多花一周" },
+    { "id": "p2", "name": "下到 kernel 层", "weeks": [4, 5, 6], "note": "" },
+    { "id": "p3", "name": "serving 系统核心", "weeks": [7, 8, 9], "note": "这三周是推理工程的真正主体" },
+    { "id": "p4", "name": "长上下文、多模态、生产", "weeks": [10, 11, 12], "note": "" }
+  ],
+
+  "weeks": [
+    {
+      "n": 1, "phase": "p1", "title": "词汇与基线",
+      "do": "装 vLLM 跑通一个模型，测出 TTFT / TPOT / 吞吐三个数，存成基线",
+      "gate": "能解释为什么 prefill 和 decode 的瓶颈类型相反",
+      "sources": ["hb-basics", "hb-getting-started", "doc-vllm-optim"]
+    },
+    {
+      "n": 2, "phase": "p1", "title": "roofline",
+      "do": "写脚本：输入模型配置和 batch/seq，输出 KV cache 显存、算术强度、瓶颈判定，再和第 1 周实测对比",
+      "gate": "手算结果和实测在同一量级，差异能解释",
+      "sources": ["sb-roofline", "sb-transformers", "p-scaling-inference", "course-cs336"]
+    },
+    {
+      "n": 3, "phase": "p1", "title": "硬件",
+      "do": "查自己那张卡的官方规格，算出它的 ops:byte 比",
+      "gate": "知道自己的卡在什么 batch size 以下是 memory bound",
+      "sources": ["sb-gpus", "mlsys-vol1", "sze-survey"]
+    },
+    {
+      "n": 4, "phase": "p2", "title": "CUDA 基本功",
+      "do": "写一个 fused kernel（RMSNorm 或 softmax），和 PyTorch 原生对比",
+      "gate": "能说清 coalescing 和 occupancy 怎么影响你那个 kernel",
+      "sources": ["cuda-guide", "course-cs336", "gpu-mode", "hb-kernel"]
+    },
+    {
+      "n": 5, "phase": "p2", "title": "FlashAttention",
+      "do": "CS336 Assignment 2：用 Triton 写 FlashAttention-2",
+      "gate": "自己的实现正确，且能画出它为什么省显存带宽",
+      "sources": ["p-online-softmax", "p-fa1", "p-fa2", "p-fa3", "p-flashinfer", "gpu-mode"]
+    },
+    {
+      "n": 6, "phase": "p2", "title": "量化",
+      "do": "同模型跑 FP16 / INT8 / INT4 三种精度，建质量—显存—延迟对比表；再按 HF 文档实测量化 KV cache 的延迟拐点",
+      "gate": "能说出量化 KV 什么时候反而更慢",
+      "sources": ["p-llm-int8", "p-gptq", "p-smoothquant", "p-awq", "p-fp8", "hb-model-prep", "course-mit-6s965", "doc-hf-kvcache"]
+    },
+    {
+      "n": 7, "phase": "p3", "title": "批处理与缓存",
+      "do": "读 vLLM scheduler 源码，画出一个 request 从入队到吐出第一个 token 的完整路径",
+      "gate": "能解释 PagedAttention 的块表解决了什么浪费，以及 RadixAttention 和前缀缓存的区别",
+      "sources": ["p-orca", "p-vllm", "p-sglang", "p-sarathi", "hb-inference-opt", "course-cmu-15442"]
+    },
+    {
+      "n": 8, "phase": "p3", "title": "投机解码",
+      "do": "在自己环境开投机解码，测 accept rate 和端到端收益",
+      "gate": "能说出什么负载下投机解码反而变慢",
+      "sources": ["p-spec-leviathan", "p-spec-deepmind", "p-medusa", "p-eagle", "p-lookahead", "course-cmu-15442", "gpu-mode"]
+    },
+    {
+      "n": 9, "phase": "p3", "title": "并行与分离",
+      "do": "跑 TP=2 和 TP=4，测 scaling 效率，找出通信开始吃掉收益的点",
+      "gate": "能解释 PD 分离为什么需要足够流量才划算",
+      "sources": ["sb-inference", "sb-applied-inference", "sb-sharding", "p-distserve", "p-splitwise", "p-mooncake", "p-megatron", "ultra-scale"]
+    },
+    {
+      "n": 10, "phase": "p4", "title": "长上下文与缓存层级",
+      "do": "把 KV cache offload 到 CPU，测长上下文下的延迟代价",
+      "gate": "知道 KV 该放显存、CPU 还是远端，依据是什么",
+      "sources": ["p-streamingllm", "p-h2o", "p-kivi", "hb-inference-opt", "course-mit-6s965"]
+    },
+    {
+      "n": 11, "phase": "p4", "title": "多模态",
+      "do": "选一个方向（VLM 或 TTS）部署一遍，重新设计它的延迟指标",
+      "gate": "能说清为什么 TTS 不该量 TTFT",
+      "sources": ["hb-model-interaction", "mlsys-vol2"]
+    },
+    {
+      "n": 12, "phase": "p4", "title": "生产",
+      "do": "写一份容量规划文档：给定 QPS 和 SLO，算出需要多少卡、什么配置、每百万 token 成本",
+      "gate": "成本估算能拆到「卡时 × 利用率 × token 速率」三项",
+      "sources": ["hb-infra", "mlsys-vol2", "seminar-mlsys", "course-mit-6s965"]
+    }
+  ],
+
+  "sources": {
+    "sb-roofline":        { "title": "How to Scale Your Model · All About Rooflines", "group": "在线书（本地副本）", "kind": "md", "local": "books/web-books/scaling-book/roofline.md", "url": "https://jax-ml.github.io/scaling-book/roofline", "nb": "url", "note": "整条路线最重要的一篇。推理定量直觉的来源" },
+    "sb-transformers":    { "title": "How to Scale Your Model · Transformer 的数学", "group": "在线书（本地副本）", "kind": "md", "local": "books/web-books/scaling-book/transformers.md", "url": "https://jax-ml.github.io/scaling-book/transformers", "nb": "url" },
+    "sb-gpus":            { "title": "How to Scale Your Model · GPU", "group": "在线书（本地副本）", "kind": "md", "local": "books/web-books/scaling-book/gpus.md", "url": "https://jax-ml.github.io/scaling-book/gpus", "nb": "url" },
+    "sb-sharding":        { "title": "How to Scale Your Model · 分片矩阵", "group": "在线书（本地副本）", "kind": "md", "local": "books/web-books/scaling-book/sharding.md", "url": "https://jax-ml.github.io/scaling-book/sharding", "nb": "url" },
+    "sb-inference":       { "title": "How to Scale Your Model · Part 7 推理", "group": "在线书（本地副本）", "kind": "md", "local": "books/web-books/scaling-book/inference.md", "url": "https://jax-ml.github.io/scaling-book/inference", "nb": "url", "note": "核心章节" },
+    "sb-applied-inference":{ "title": "How to Scale Your Model · Part 8 在 TPU 上服务 LLaMA 3-70B", "group": "在线书（本地副本）", "kind": "md", "local": "books/web-books/scaling-book/applied-inference.md", "url": "https://jax-ml.github.io/scaling-book/applied-inference", "nb": "url" },
+    "sb-profiling":       { "title": "How to Scale Your Model · 剖析", "group": "在线书（本地副本）", "kind": "md", "local": "books/web-books/scaling-book/profiling.md", "url": "https://jax-ml.github.io/scaling-book/profiling", "nb": "url" },
+
+    "hb-basics":          { "title": "LLM Inference Handbook · 推理基础", "group": "在线书（本地副本）", "kind": "md", "local": "books/web-books/llm-inference-handbook/docs/llm-inference-basics/", "url": "https://bentoml.com/llm/llm-inference-basics/what-is-llm-inference", "nb": "url", "note": "6 篇" },
+    "hb-getting-started": { "title": "LLM Inference Handbook · 上手（选卡、算显存、选引擎）", "group": "在线书（本地副本）", "kind": "md", "local": "books/web-books/llm-inference-handbook/docs/getting-started/", "url": "https://bentoml.com/llm/getting-started/calculating-gpu-memory-for-llms", "nb": "url", "note": "9 篇" },
+    "hb-model-prep":      { "title": "LLM Inference Handbook · 上线前处理", "group": "在线书（本地副本）", "kind": "md", "local": "books/web-books/llm-inference-handbook/docs/model-preparation/", "url": "https://bentoml.com/llm/", "nb": "url", "note": "4 篇" },
+    "hb-model-interaction":{ "title": "LLM Inference Handbook · 模型交互", "group": "在线书（本地副本）", "kind": "md", "local": "books/web-books/llm-inference-handbook/docs/model-interaction/", "url": "https://bentoml.com/llm/", "nb": "url", "note": "11 篇" },
+    "hb-inference-opt":   { "title": "LLM Inference Handbook · 推理优化", "group": "在线书（本地副本）", "kind": "md", "local": "books/web-books/llm-inference-handbook/docs/inference-optimization/", "url": "https://bentoml.com/llm/inference-optimization", "nb": "url", "note": "12 篇，覆盖 PagedAttention、投机解码、前缀缓存、PD 分离、各种并行" },
+    "hb-kernel":          { "title": "LLM Inference Handbook · kernel 优化", "group": "在线书（本地副本）", "kind": "md", "local": "books/web-books/llm-inference-handbook/docs/kernel-optimization/", "url": "https://bentoml.com/llm/", "nb": "url", "note": "6 篇" },
+    "hb-infra":           { "title": "LLM Inference Handbook · 基础设施与运维", "group": "在线书（本地副本）", "kind": "md", "local": "books/web-books/llm-inference-handbook/docs/infrastructure-and-operations/", "url": "https://bentoml.com/llm/", "nb": "url", "note": "10 篇，本地资料里唯一系统讲生产的" },
+    "hb-benchmarks":      { "title": "LLM Inference Handbook · 性能压测", "group": "在线书（本地副本）", "kind": "md", "local": "books/web-books/llm-inference-handbook/docs/inference-optimization/llm-performance-benchmarks.md", "url": "https://bentoml.com/llm/inference-optimization", "nb": "url" },
+
+    "mlsys-vol1":  { "title": "Machine Learning Systems Vol I（Harvard CS249r）", "group": "教科书 PDF", "kind": "pdf", "local": "books/free/Machine-Learning-Systems-Vol1.pdf", "url": "https://mlsysbook.ai/", "nb": "upload", "note": "58 MB，CC BY-NC-SA" },
+    "mlsys-vol2":  { "title": "Machine Learning Systems Vol II · 规模化", "group": "教科书 PDF", "kind": "pdf", "local": "books/free/Machine-Learning-Systems-Vol2.pdf", "url": "https://mlsysbook.ai/", "nb": "upload", "note": "76 MB，官网标注 preview 状态" },
+    "ultra-scale": { "title": "The Ultra-Scale Playbook", "group": "教科书 PDF", "kind": "pdf", "local": "books/free/Ultra-Scale-Playbook.pdf", "url": "https://huggingface.co/spaces/nanotron/ultrascale-playbook", "nb": "upload", "note": "13 MB，4000+ 次 scaling 实验。偏训练，取 GPU 显存/profiling/并行基础" },
+    "cuda-guide":  { "title": "NVIDIA CUDA C++ Programming Guide", "group": "教科书 PDF", "kind": "pdf", "local": "books/free/NVIDIA-CUDA-C-Programming-Guide.pdf", "url": "https://docs.nvidia.com/cuda/cuda-c-programming-guide/", "nb": "upload", "note": "4.7 MB，CUDA 语言与内存模型的权威定义" },
+    "sze-survey":  { "title": "Efficient Processing of DNNs: A Tutorial and Survey", "group": "教科书 PDF", "kind": "pdf", "local": "books/free/Sze-Efficient-Processing-of-DNNs-Tutorial-Survey.pdf", "url": "https://arxiv.org/abs/1703.09039", "nb": "upload", "note": "2017 年 CNN 时代文献，只用来建立硬件—dataflow—能耗视角，不含 Transformer" },
+    "sheets-vol1": { "title": "MLSysBook 速记卡 Vol I", "group": "教科书 PDF", "kind": "pdf", "local": "books/study-sheets/MLSysBook-StudySheets-Vol1.pdf", "url": "https://mlsysbook.ai/", "nb": "upload" },
+    "sheets-vol2": { "title": "MLSysBook 速记卡 Vol II", "group": "教科书 PDF", "kind": "pdf", "local": "books/study-sheets/MLSysBook-StudySheets-Vol2.pdf", "url": "https://mlsysbook.ai/", "nb": "upload" },
+
+    "p-attention":        { "title": "Attention Is All You Need", "group": "论文 · 基础", "kind": "pdf", "local": "papers/01-foundations/attention-is-all-you-need.pdf", "url": "https://arxiv.org/abs/1706.03762", "nb": "upload", "note": "选读" },
+    "p-scaling-inference":{ "title": "Efficiently Scaling Transformer Inference", "group": "论文 · 基础", "kind": "pdf", "local": "papers/01-foundations/efficiently-scaling-transformer-inference.pdf", "url": "https://arxiv.org/abs/2211.05102", "nb": "upload", "note": "★ 论文包里最该先读的一篇" },
+
+    "p-online-softmax": { "title": "Online normalizer calculation for softmax", "group": "论文 · 注意力 kernel", "kind": "pdf", "local": "papers/02-attention-kernels/online-softmax.pdf", "url": "https://arxiv.org/abs/1805.02867", "nb": "upload", "note": "FlashAttention 的数学前提" },
+    "p-fa1":            { "title": "FlashAttention", "group": "论文 · 注意力 kernel", "kind": "pdf", "local": "papers/02-attention-kernels/flashattention.pdf", "url": "https://arxiv.org/abs/2205.14135", "nb": "upload", "note": "★" },
+    "p-fa2":            { "title": "FlashAttention-2", "group": "论文 · 注意力 kernel", "kind": "pdf", "local": "papers/02-attention-kernels/flashattention-2.pdf", "url": "https://arxiv.org/abs/2307.08691", "nb": "upload", "note": "★ CS336 A2 就是复现这篇" },
+    "p-fa3":            { "title": "FlashAttention-3", "group": "论文 · 注意力 kernel", "kind": "pdf", "local": "papers/02-attention-kernels/flashattention-3.pdf", "url": "https://arxiv.org/abs/2407.08608", "nb": "upload", "note": "Hopper 专属" },
+    "p-flashinfer":     { "title": "FlashInfer", "group": "论文 · 注意力 kernel", "kind": "pdf", "local": "papers/02-attention-kernels/flashinfer.pdf", "url": "https://arxiv.org/abs/2501.01005", "nb": "upload", "note": "MLSys 2025 最佳论文" },
+
+    "p-orca":      { "title": "Orca（continuous batching 原始出处）", "group": "论文 · serving 调度", "kind": "pdf", "local": "papers/03-serving-scheduling/orca-continuous-batching.pdf", "url": "https://www.usenix.org/conference/osdi22/presentation/yu", "nb": "upload", "note": "★ OSDI'22" },
+    "p-vllm":      { "title": "vLLM / PagedAttention", "group": "论文 · serving 调度", "kind": "pdf", "local": "papers/03-serving-scheduling/vllm-pagedattention.pdf", "url": "https://arxiv.org/abs/2309.06180", "nb": "upload", "note": "★" },
+    "p-sglang":    { "title": "SGLang / RadixAttention", "group": "论文 · serving 调度", "kind": "pdf", "local": "papers/03-serving-scheduling/sglang-radixattention.pdf", "url": "https://arxiv.org/abs/2312.07104", "nb": "upload", "note": "★" },
+    "p-sarathi":   { "title": "Sarathi-Serve（chunked prefill）", "group": "论文 · serving 调度", "kind": "pdf", "local": "papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf", "url": "https://arxiv.org/abs/2403.02310", "nb": "upload", "note": "★ 解决 prefill 阻塞 decode" },
+    "p-distserve": { "title": "DistServe（PD 分离）", "group": "论文 · serving 调度", "kind": "pdf", "local": "papers/03-serving-scheduling/distserve-pd-disaggregation.pdf", "url": "https://arxiv.org/abs/2401.09670", "nb": "upload", "note": "★ OSDI'24" },
+    "p-splitwise": { "title": "Splitwise（相位拆分）", "group": "论文 · serving 调度", "kind": "pdf", "local": "papers/03-serving-scheduling/splitwise.pdf", "url": "https://arxiv.org/abs/2311.18677", "nb": "upload", "note": "和 DistServe 对读" },
+    "p-mooncake":  { "title": "Mooncake（KVCache 为中心的架构）", "group": "论文 · serving 调度", "kind": "pdf", "local": "papers/03-serving-scheduling/mooncake.pdf", "url": "https://arxiv.org/abs/2407.00079", "nb": "upload", "note": "唯一讲真实生产规模的" },
+
+    "p-spec-leviathan": { "title": "Fast Inference from Transformers via Speculative Decoding", "group": "论文 · 投机解码", "kind": "pdf", "local": "papers/04-speculative-decoding/speculative-decoding-leviathan.pdf", "url": "https://arxiv.org/abs/2211.17192", "nb": "upload", "note": "★ 原始论文" },
+    "p-spec-deepmind":  { "title": "Accelerating LLM Decoding with Speculative Sampling", "group": "论文 · 投机解码", "kind": "pdf", "local": "papers/04-speculative-decoding/speculative-sampling-deepmind.pdf", "url": "https://arxiv.org/abs/2302.01318", "nb": "upload", "note": "同期独立工作，与上一篇对读" },
+    "p-medusa":         { "title": "Medusa", "group": "论文 · 投机解码", "kind": "pdf", "local": "papers/04-speculative-decoding/medusa.pdf", "url": "https://arxiv.org/abs/2401.10774", "nb": "upload" },
+    "p-eagle":          { "title": "EAGLE", "group": "论文 · 投机解码", "kind": "pdf", "local": "papers/04-speculative-decoding/eagle.pdf", "url": "https://arxiv.org/abs/2401.15077", "nb": "upload", "note": "★ 接受率最高的一类" },
+    "p-lookahead":      { "title": "Lookahead Decoding", "group": "论文 · 投机解码", "kind": "pdf", "local": "papers/04-speculative-decoding/lookahead-decoding.pdf", "url": "https://arxiv.org/abs/2402.02057", "nb": "upload" },
+
+    "p-llm-int8":    { "title": "LLM.int8()", "group": "论文 · 量化", "kind": "pdf", "local": "papers/05-quantization/llm-int8.pdf", "url": "https://arxiv.org/abs/2208.07339", "nb": "upload", "note": "离群值问题的发现" },
+    "p-gptq":        { "title": "GPTQ", "group": "论文 · 量化", "kind": "pdf", "local": "papers/05-quantization/gptq.pdf", "url": "https://arxiv.org/abs/2210.17323", "nb": "upload" },
+    "p-smoothquant": { "title": "SmoothQuant", "group": "论文 · 量化", "kind": "pdf", "local": "papers/05-quantization/smoothquant.pdf", "url": "https://arxiv.org/abs/2211.10438", "nb": "upload", "note": "★ 已进 TensorRT-LLM" },
+    "p-awq":         { "title": "AWQ", "group": "论文 · 量化", "kind": "pdf", "local": "papers/05-quantization/awq.pdf", "url": "https://arxiv.org/abs/2306.00978", "nb": "upload", "note": "★ 下的是 MLSys 2024 版" },
+    "p-fp8":         { "title": "FP8 Formats for Deep Learning", "group": "论文 · 量化", "kind": "pdf", "local": "papers/05-quantization/fp8-formats.pdf", "url": "https://arxiv.org/abs/2209.05433", "nb": "upload", "note": "Hopper 起的硬件基础" },
+
+    "p-streamingllm": { "title": "StreamingLLM（attention sink）", "group": "论文 · 长上下文与 KV", "kind": "pdf", "local": "papers/06-long-context-kv/streamingllm.pdf", "url": "https://arxiv.org/abs/2309.17453", "nb": "upload" },
+    "p-h2o":          { "title": "H2O（KV 淘汰策略）", "group": "论文 · 长上下文与 KV", "kind": "pdf", "local": "papers/06-long-context-kv/h2o.pdf", "url": "https://arxiv.org/abs/2306.14048", "nb": "upload" },
+    "p-kivi":         { "title": "KIVI（KV cache 2-bit 量化）", "group": "论文 · 长上下文与 KV", "kind": "pdf", "local": "papers/06-long-context-kv/kivi.pdf", "url": "https://arxiv.org/abs/2402.02750", "nb": "upload" },
+
+    "p-megatron":   { "title": "Megatron-LM", "group": "论文 · 并行", "kind": "pdf", "local": "papers/07-parallelism/megatron-lm.pdf", "url": "https://arxiv.org/abs/1909.08053", "nb": "upload", "note": "只读张量并行那一节" },
+    "p-ds-inf":     { "title": "DeepSpeed Inference", "group": "论文 · 并行", "kind": "pdf", "local": "papers/07-parallelism/deepspeed-inference.pdf", "url": "https://arxiv.org/abs/2207.00032", "nb": "upload", "note": "推理专用，可全读" },
+    "p-zero":       { "title": "ZeRO", "group": "论文 · 并行", "kind": "pdf", "local": "papers/07-parallelism/zero.pdf", "url": "https://arxiv.org/abs/1910.02054", "nb": "upload", "note": "选读，训练专属" },
+    "p-switch":     { "title": "Switch Transformers", "group": "论文 · 并行", "kind": "pdf", "local": "papers/07-parallelism/switch-transformer.pdf", "url": "https://arxiv.org/abs/2101.03961", "nb": "upload", "note": "选读，MoE 背景" },
+
+    "course-cs336":     { "title": "Stanford CS336 · Language Modeling from Scratch", "group": "公开课", "kind": "web", "url": "https://cs336.stanford.edu/", "nb": "youtube-on-page", "note": "用 Spring 2026 版（有公开 YouTube playlist）。重点 Lec 2 资源核算、Lec 6 Kernels/Triton、Lec 10 Inference；作业只做 A2" },
+    "course-cmu-15442": { "title": "CMU 15-442/642 · Machine Learning Systems", "group": "公开课", "kind": "slides", "url": "https://mlsyscourse.org/schedule", "nb": "url", "note": "Slides 全公开但从来没有录播。重点 Week 9（continuous batching / PagedAttention / RadixAttention）和 Week 10（投机解码）" },
+    "course-mit-6s965": { "title": "MIT 6.5940 · TinyML and Efficient AI Computing", "group": "公开课", "kind": "web", "url": "https://hanlab.mit.edu/courses/2026-fall-65940", "nb": "youtube-on-page", "note": "唯一有完整录播 + Colab lab 的。只看量化两讲、LLM Quantization and Deployment、Long Context LLM、Guest Lecture II；跳过 Pruning/NAS/MCUNet" },
+    "course-mit-2024":  { "title": "MIT 6.5940 · 2024 Fall 存档", "group": "公开课", "kind": "web", "url": "https://hanlab.mit.edu/courses/2024-fall-65940", "nb": "youtube-on-page", "note": "2026 版缺的 slides 从这里补，但它没有 LLM Quantization 和 Long Context 两讲" },
+    "course-cmu-11868": { "title": "CMU 11-868 · Large Language Model Systems", "group": "公开课", "kind": "web", "url": "https://llmsystem.github.io/llmsystem2026fall/", "nb": "url", "note": "偏工程落地。Minitorch 作业耗时极大，建议跳过" },
+    "course-cmu-15779": { "title": "CMU 15-779 · Advanced Topics in MLSys（LLM Edition）", "group": "公开课", "kind": "web", "url": "https://www.cs.cmu.edu/~zhihaoj2/15-779/", "nb": "url", "note": "研究生研讨课。它的 reading list 是这个方向最好的论文地图" },
+    "course-ucsd-234":  { "title": "UCSD CSE 234 · Data Systems for ML", "group": "公开课", "kind": "web", "url": "https://hao-ai-lab.github.io/cse234-w25", "nb": "url", "note": "vLLM 作者之一开的" },
+    "course-uw-599o":   { "title": "UW CSE 599O · Systems for ML", "group": "公开课", "kind": "web", "url": "https://courses.cs.washington.edu/courses/cse599o/25au/calendar/calendar.html", "nb": "url" },
+    "seminar-mlsys":    { "title": "Stanford MLSys Seminar", "group": "公开课", "kind": "web", "url": "https://mlsys.stanford.edu", "nb": "youtube-on-page", "note": "80+ 期业界讲座，看 serving 系统的真实设计压力" },
+    "gpu-mode":         { "title": "GPU MODE · 讲座 slides 与代码", "group": "社区", "kind": "code", "url": "https://github.com/gpu-mode/lectures", "nb": "url", "note": "这个方向最该跟的频道。相关期：Lec 35 SGLang、Lec 36 CUTLASS+FA3、Lec 40 FlashInfer、Lec 79 Mega Kernels" },
+
+    "doc-vllm-optim":  { "title": "vLLM · 优化与调参文档", "group": "官方文档", "kind": "web", "url": "https://docs.vllm.ai/en/stable/configuration/optimization/", "nb": "url", "note": "注意 V1 默认已开 prefix caching 和 chunked prefill" },
+    "doc-vllm-serve":  { "title": "vLLM · vllm serve 命令行参数", "group": "官方文档", "kind": "web", "url": "https://docs.vllm.ai/en/stable/cli/serve/", "nb": "url", "note": "默认值随版本变，以 vllm serve --help 为准" },
+    "doc-hf-optims":   { "title": "HF Transformers · 推理优化", "group": "官方文档", "kind": "web", "url": "https://huggingface.co/docs/transformers/main/en/llm_optims", "nb": "url", "note": "只认 /main/ 路径，旧版本页 API 已变" },
+    "doc-hf-kvcache":  { "title": "HF Transformers · KV cache 策略", "group": "官方文档", "kind": "web", "url": "https://huggingface.co/docs/transformers/main/en/kv_cache", "nb": "url", "note": "有量化 KV 反而更慢的实战坑" },
+    "doc-optimum":     { "title": "HF Optimum · 各家硬件后端", "group": "官方文档", "kind": "web", "url": "https://huggingface.co/docs/optimum/index", "nb": "url" },
+
+    "web-scaling-book": { "title": "How to Scale Your Model（在线版）", "group": "在线原版", "kind": "web", "url": "https://jax-ml.github.io/scaling-book", "nb": "url", "note": "排版比本地 Markdown 好，NotebookLM 优先加这个" },
+    "web-handbook":     { "title": "LLM Inference Handbook（在线版）", "group": "在线原版", "kind": "web", "url": "https://bentoml.com/llm/", "nb": "url", "note": "在线版另有 GPU 显存计算器和推理成本计算器" },
+    "web-mlsysbook":    { "title": "MLSysBook（在线版）", "group": "在线原版", "kind": "web", "url": "https://mlsysbook.ai/", "nb": "url" },
+
+    "own-book":   { "title": "Inference Engineering（Philip Kiely, Baseten Books）", "group": "自备版权书", "kind": "pdf", "local": "Inference Engineering.pdf", "nb": "decide", "note": "你自己的书。是否上传到第三方服务由你决定" },
+    "own-pmpp":   { "title": "Programming Massively Parallel Processors（第 1 版 2010）", "group": "自备版权书", "kind": "pdf", "local": "books/commercial/PMPP-1st-edition-2010.pdf", "nb": "decide", "note": "架构部分过时 16 年，没有 Tensor Core。只有并行基本功那几章还成立" },
+    "own-fregly": { "title": "AI Systems Performance Engineering", "group": "自备版权书", "kind": "pdf", "local": "books/commercial/AI-Systems-Performance-Engineering-Fregly.pdf", "nb": "decide" },
+    "own-sze":    { "title": "Efficient Processing of DNNs（残本 59 页）", "group": "自备版权书", "kind": "pdf", "local": "books/commercial/Sze-Efficient-Processing-of-DNNs-BOOK-SAMPLE-59p.pdf", "nb": "decide", "note": "残本，已被 sze-survey 完全覆盖，不必用" }
+  }
+}

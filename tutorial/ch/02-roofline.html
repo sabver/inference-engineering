@@ -1,0 +1,515 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>第 02 章 · 算术强度与屋顶线</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../app/tutorial.css">
+</head>
+<body>
+<nav id="site-nav"></nav>
+
+<main class="chapter wrap" data-ch="02">
+
+<header class="ch-head">
+  <p class="ch-kicker">第 02 章</p>
+  <h1>算术强度与屋顶线</h1>
+  <p class="ch-question">本章回答：为什么同时服务 32 个人，几乎和服务 1 个人一样快？</p>
+</header>
+
+<section class="s-basis" id="s-basis">
+  <h2>本章依据</h2>
+  <ul>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Froofline.md&amp;sec=Where%20Does%20the%20Time%20Go%3F">Scaling Book · 时间都去哪了</a> —— 本章的推导方式跟随它</li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Froofline.md&amp;sec=Visualizing%20rooflines">Scaling Book · 画出屋顶线</a> —— 图 2-1 的画法来自这一节</li>
+    <li><a href="../../papers/01-foundations/efficiently-scaling-transformer-inference.pdf#page=2">Efficiently Scaling Transformer Inference §2（p.2）</a> —— 论文视角的同一套分析</li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Froofline.md&amp;sec=Matrix%20multiplication">Scaling Book · 矩阵乘</a> —— <b>「算术强度 ≈ 批大小」这一步的推导出处</b></li>
+    <li>NVIDIA 官方规格表 —— 所有硬件数字</li>
+  </ul>
+  <p class="basis-note">本章有 <b>0</b> 处 <code>[判断]</code>。
+  原先那一处（「屋顶线假设搬运和计算完全重叠」）<b>这一轮找到了出处，已升级为 <code>[源]</code></b>；
+  原先声明的那一处<b>来源冲突也已在第 5 章了结</b>，不再是悬案。</p>
+</section>
+
+<section class="s-scene" id="s-scene">
+  <h2>一个说不通的实验</h2>
+  <p>你把服务的并发从 1 加到 32，预期吞吐涨一点、延迟差一点。实测结果是：</p>
+  <div class="calc">
+    并发 1：　逐字间隔 20 ms，吞吐 50 token/s<br>
+    并发 32：逐字间隔 <b>23 ms</b>，吞吐 <b>1390 token/s</b>
+  </div>
+  <p>工作量涨了 32 倍，<b>每个人的体验几乎没变差</b>，总吞吐涨了近 28 倍。</p>
+  <p>这不符合任何排队直觉。按常理，32 个人抢一张卡，每个人都该慢下来。可是没有。</p>
+  <p>更要命的是反过来的那一面：<b>如果你只服务 1 个人，这张卡绝大部分算力在空转</b>——你为闲置付了全款。</p>
+  <div class="calc">
+    按上面这组数：50 ÷ 1390 ≈ <b>3.6%</b>　→　并发 1 时只用到了<b>并发 32 能跑出的吞吐的 3.6%</b> <a class="mk mk-calc">[算]</a><br>
+    <span>（注意口径：这是对比「同一张卡批大一点能做到什么」，不是对比规格表上的峰值算力。对峰值算，差得更远——本章末尾会算出单条请求只够到峰值的百分之一量级）</span>
+  </div>
+  <p>这一章给出解释，并给你一张图，让这类问题从此可以先算再试。</p>
+</section>
+
+<section class="s-mech" id="s-mech">
+  <h2>任何一次计算，都在等两件事</h2>
+
+  <p>GPU 执行一个算子时，同时在做两件事：<b>把数据从显存搬到计算单元</b>，和<b>在计算单元里算</b>。这两件事通常能相互重叠，所以<b>总耗时取决于慢的那个</b> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Froofline.md&amp;sec=Where%20Does%20the%20Time%20Go">[源 Scaling Book · roofline §时间都去哪了]</a>。</p>
+  <div class="calc">
+    算的时间　T<sub>math</sub> = 运算次数 ÷ 峰值算力<br>
+    搬的时间　T<sub>comms</sub> = 字节数 ÷ 带宽<br>
+    <b>下界 = max(两者)</b>（完全重叠）　<b>上界 = 两者之和</b>（完全不重叠）<br>
+    <span>→ 两个界<b>最多只差 2 倍</b>，因为 a + b ≤ 2·max(a, b)，所以按 max 来估不会错到离谱 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Froofline.md&amp;sec=Where%20Does%20the%20Time%20Go">[源 Scaling Book · roofline §时间都去哪了]</a></span>
+  </div>
+
+  <figure class="fig" id="fig-02-1">
+  <svg viewBox="0 0 720 250" role="img" aria-label="搬运和计算并行进行，总耗时取决于较慢的一方">
+    <text x="30" y="30" font-size="13" fill="var(--fig-muted)">情况一：搬得慢（decode 就是这样）</text>
+    <rect x="30" y="44" width="420" height="26" rx="4" fill="var(--fig-b)" opacity="0.35" stroke="var(--fig-b)" stroke-width="1.5"/>
+    <text x="240" y="62" text-anchor="middle" font-size="12" fill="var(--fig-ink)">搬运数据</text>
+    <rect x="30" y="76" width="60" height="26" rx="4" fill="var(--fig-a)" opacity="0.35" stroke="var(--fig-a)" stroke-width="1.5"/>
+    <text x="60" y="94" text-anchor="middle" font-size="12" fill="var(--fig-ink)">计算</text>
+    <line x1="450" y1="38" x2="450" y2="110" stroke="var(--fig-bad)" stroke-width="1.5" stroke-dasharray="4 3"/>
+    <text x="462" y="76" font-size="12" fill="var(--fig-bad)">总耗时由搬运决定</text>
+    <text x="100" y="94" font-size="11" fill="var(--fig-muted)">← 算完了，在等数据</text>
+
+    <text x="30" y="150" font-size="13" fill="var(--fig-muted)">情况二：算得慢（prefill 就是这样）</text>
+    <rect x="30" y="164" width="90" height="26" rx="4" fill="var(--fig-b)" opacity="0.35" stroke="var(--fig-b)" stroke-width="1.5"/>
+    <text x="75" y="182" text-anchor="middle" font-size="12" fill="var(--fig-ink)">搬运</text>
+    <rect x="30" y="196" width="400" height="26" rx="4" fill="var(--fig-a)" opacity="0.35" stroke="var(--fig-a)" stroke-width="1.5"/>
+    <text x="230" y="214" text-anchor="middle" font-size="12" fill="var(--fig-ink)">计算</text>
+    <line x1="430" y1="158" x2="430" y2="230" stroke="var(--fig-good)" stroke-width="1.5" stroke-dasharray="4 3"/>
+    <text x="442" y="196" font-size="12" fill="var(--fig-good)">总耗时由计算决定</text>
+  </svg>
+  <figcaption>
+    <b>图 2-1</b> 搬运与计算并行，慢的那个说了算
+    <span class="fig-read">这张图在说：优化错对象是白费力气——搬得慢的时候，把算力翻倍一点用都没有。</span>
+  </figcaption>
+  </figure>
+
+  <p>要判断自己落在哪种情况，只需要一个比值：<b>这次计算，每从显存读一个字节，要做多少次运算？</b>这个比值就叫<b>算术强度</b>（arithmetic intensity，也叫 operational intensity）<a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Froofline.md&amp;sec=Where%20Does%20the%20Time%20Go">[源 Scaling Book · roofline §算术强度定义]</a>。</p>
+
+  <div class="calc">
+    算术强度 = <b>运算次数 ÷ 读取字节数</b>　（单位：FLOP / byte）
+  </div>
+
+  <p>而硬件那边也有一个对应的比值，决定它「吃得下多密的活」：</p>
+
+  <div class="calc">
+    硬件的 ops:byte 比 = <b>峰值算力 ÷ 显存带宽</b> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Froofline.md&amp;sec=Where%20Does%20the%20Time%20Go">[源 Scaling Book · roofline]</a><br>
+    <span>原书管这个数叫硬件的「peak arithmetic intensity」，并给了两个可对照的值：
+    TPU v5e 的矩阵单元是 <b>240</b> FLOP/byte（1.97e14 ÷ 8.2e11），而<b>高端 GPU 更接近 300</b>——
+    H100 就是 990e12 ÷ 3.35e12 ≈ <b>295</b> <a class="mk mk-calc">[算]</a>。
+    本章要算的 4070 是同一条式子代不同的数</span>
+  </div>
+
+  <p>两个比值一比，答案就出来了：</p>
+  <ul>
+    <li>算术强度 <b>&lt;</b> 硬件 ops:byte　→　<b>受带宽限制</b>，算力闲着</li>
+    <li>算术强度 <b>&gt;</b> 硬件 ops:byte　→　<b>受算力限制</b>，带宽有余</li>
+  </ul>
+
+  <figure class="fig" id="fig-02-2">
+  <svg viewBox="0 0 720 250" role="img" aria-label="算术强度的分子分母各由什么决定">
+    <text x="30" y="30" font-size="13" fill="var(--fig-muted)">算术强度 = 分子 ÷ 分母，两边由完全不同的东西决定：</text>
+    <rect x="60" y="52" width="280" height="62" rx="9" fill="var(--fig-a)" opacity="0.15" stroke="var(--fig-a)" stroke-width="2"/>
+    <text x="200" y="78" text-anchor="middle" font-size="14" fill="var(--fig-a)">分子：这次干了多少活</text>
+    <text x="200" y="100" text-anchor="middle" font-size="12" fill="var(--fig-ink)">2 × 参数量 × 一次喂进去几个 token</text>
+    <line x1="60" y1="128" x2="340" y2="128" stroke="var(--fig-ink)" stroke-width="2"/>
+    <rect x="60" y="142" width="280" height="62" rx="9" fill="var(--fig-b)" opacity="0.15" stroke="var(--fig-b)" stroke-width="2"/>
+    <text x="200" y="168" text-anchor="middle" font-size="14" fill="var(--fig-b)">分母：这次读了多少字节</text>
+    <text x="200" y="190" text-anchor="middle" font-size="12" fill="var(--fig-ink)">参数量 × 每参数字节数</text>
+
+    <text x="396" y="78" font-size="12.5" fill="var(--fig-a)">你能改它</text>
+    <text x="396" y="100" font-size="11.5" fill="var(--fig-muted)">批大小、提示词长度都在这儿</text>
+    <text x="396" y="168" font-size="12.5" fill="var(--fig-b)">基本改不动</text>
+    <text x="396" y="190" font-size="11.5" fill="var(--fig-muted)">只有量化能动它（第 8 章）</text>
+
+    <text x="60" y="236" font-size="12.5" fill="var(--fig-c)">参数量在上下都出现，约掉——所以 decode 的强度只剩「2 × 批大小 ÷ 每参数字节数」</text>
+  </svg>
+  <figcaption>
+    <b>图 2-2</b> 算术强度的分子与分母
+    <span class="fig-read">这张图在说：分母几乎动不了，所以想往屋顶线右边走，只能在分子上做文章。</span>
+  </figcaption>
+  </figure>
+
+  <p>把这件事画出来，就是<b>屋顶线</b>：</p>
+
+  <figure class="fig" id="fig-02-3">
+  <svg viewBox="0 0 720 360" role="img" aria-label="双对数坐标下的屋顶线：斜边是一条直线，斜率为带宽，在拐点 115 处转为受算力限制的水平平台">
+    <rect x="80" y="44" width="464" height="236" fill="var(--fig-b)" opacity="0.06"/>
+    <rect x="544" y="44" width="146" height="236" fill="var(--fig-a)" opacity="0.06"/>
+
+    <line x1="80" y1="280" x2="690" y2="280" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <line x1="80" y1="44" x2="80" y2="280" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <text x="385" y="334" text-anchor="middle" font-size="13" fill="var(--fig-muted)">算术强度 FLOP / byte（对数刻度）</text>
+    <text x="24" y="165" font-size="12.5" fill="var(--fig-muted)" transform="rotate(-90 24 165)" text-anchor="middle">实际达到的算力 TFLOPS（对数刻度）</text>
+
+    <g font-size="11" fill="var(--fig-muted)">
+      <text x="80" y="300" text-anchor="middle">1</text>
+      <text x="216" y="300" text-anchor="middle">4</text>
+      <text x="351" y="300" text-anchor="middle">16</text>
+      <text x="487" y="300" text-anchor="middle">64</text>
+      <text x="544" y="300" text-anchor="middle">115</text>
+      <text x="690" y="300" text-anchor="middle">512</text>
+      <text x="72" y="284" text-anchor="end">0.5</text>
+      <text x="72" y="217" text-anchor="end">2</text>
+      <text x="72" y="150" text-anchor="end">8</text>
+      <text x="72" y="88" text-anchor="end">29</text>
+      <text x="72" y="54" text-anchor="end">58</text>
+    </g>
+
+    <path d="M80,280 L544,50" stroke="var(--fig-b)" stroke-width="3" fill="none"/>
+    <line x1="544" y1="50" x2="690" y2="50" stroke="var(--fig-a)" stroke-width="3"/>
+
+    <text x="120" y="136" font-size="12.5" fill="var(--fig-b)">受带宽限制</text>
+    <text x="120" y="154" font-size="11" fill="var(--fig-muted)">加算力没用，只能减少搬运</text>
+    <text x="556" y="196" font-size="12.5" fill="var(--fig-a)">受算力限制</text>
+    <text x="556" y="214" font-size="11" fill="var(--fig-muted)">带宽有余，只能提高算力利用</text>
+
+    <circle cx="544" cy="50" r="6" fill="var(--fig-c)"/>
+    <line x1="544" y1="50" x2="544" y2="280" stroke="var(--fig-c)" stroke-width="1.5" stroke-dasharray="4 4"/>
+    <text x="544" y="36" text-anchor="middle" font-size="12.5" fill="var(--fig-c)">拐点 115 = 峰值算力 ÷ 带宽</text>
+
+    <circle cx="82" cy="278" r="5" fill="var(--fig-bad)"/>
+    <line x1="88" y1="276" x2="140" y2="266" stroke="var(--fig-bad)" stroke-width="1" stroke-dasharray="2 2"/>
+    <text x="145" y="270" font-size="11.5" fill="var(--fig-bad)">decode（单条请求）落在这里：强度 1，只够到 0.5 TFLOPS</text>
+  </svg>
+  <figcaption>
+    <b>图 2-3</b> 屋顶线的形状（双对数）
+    <span class="fig-read">这张图在说：拐点左边加算力毫无意义，右边减少搬运毫无意义——先确定自己在哪边，再谈优化。而单条请求的 decode 落在最左下角，离拐点差着两个数量级。</span>
+  </figcaption>
+  </figure>
+
+  <p class="basis-note"><b>这张图这一轮重画过。</b>原先它的斜边是一条<b>直线</b>，而横轴是（没有标注的）对数刻度、
+  纵轴是 0 / 29 / 58 这种<b>刻度不均匀的线性轴</b>——<b>这三件事凑在一起是错的</b>：
+  在「对数横轴 + 线性纵轴」上，<code>可达算力 = 强度 × 带宽</code> 画出来是一条<b>向上陡翘的曲线</b>，不是直线。
+  屋顶线的标准画法是<b>双对数</b>，原书给的那张示例图就明说是 log-log
+  <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Froofline.md&amp;sec=Visualizing%20rooflines">[源 Scaling Book · roofline §画出屋顶线]</a>，
+  而在双对数下斜边<b>才真的是直线</b>（两边取对数后 <code>log 算力 = log 带宽 + log 强度</code>，斜率 1）。
+  现在两根轴都标明了是对数刻度，纵轴也不再有「0」这个在对数轴上不存在的刻度。</p>
+
+  <figure class="fig" id="fig-02-4">
+  <svg viewBox="0 0 720 300" role="img" aria-label="prefill 和 decode 在同一条屋顶线上的落点相距极远">
+    <line x1="80" y1="240" x2="680" y2="240" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <line x1="80" y1="36" x2="80" y2="240" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <text x="380" y="282" text-anchor="middle" font-size="13" fill="var(--fig-muted)">算术强度 FLOP / byte（对数刻度）</text>
+
+    <g font-size="11" fill="var(--fig-muted)">
+      <text x="110" y="258" text-anchor="middle">1</text>
+      <text x="240" y="258" text-anchor="middle">8</text>
+      <text x="370" y="258" text-anchor="middle">64</text>
+      <text x="440" y="258" text-anchor="middle">115</text>
+      <text x="560" y="258" text-anchor="middle">500</text>
+    </g>
+
+    <path d="M80,238 L440,70" stroke="var(--fig-b)" stroke-width="2.5" fill="none"/>
+    <line x1="440" y1="70" x2="680" y2="70" stroke="var(--fig-a)" stroke-width="2.5"/>
+    <line x1="440" y1="70" x2="440" y2="240" stroke="var(--fig-c)" stroke-width="1.5" stroke-dasharray="4 4"/>
+    <text x="440" y="56" text-anchor="middle" font-size="11.5" fill="var(--fig-c)">拐点</text>
+
+    <circle cx="110" cy="224" r="7" fill="var(--fig-bad)"/>
+    <text x="124" y="214" font-size="12" fill="var(--fig-bad)">decode（单条）强度 ≈ 1</text>
+    <text x="124" y="232" font-size="11" fill="var(--fig-muted)">算力利用率不到 1%</text>
+
+    <circle cx="560" cy="70" r="7" fill="var(--fig-good)"/>
+    <text x="554" y="104" text-anchor="end" font-size="12" fill="var(--fig-good)">prefill（500 token）强度 ≈ 500</text>
+    <text x="554" y="122" text-anchor="end" font-size="11" fill="var(--fig-muted)">已在平台上，算力吃满</text>
+
+    <path d="M130,218 Q300,150 540,80" fill="none" stroke="var(--fig-muted)" stroke-width="1.5" stroke-dasharray="5 4"/>
+    <text x="300" y="168" text-anchor="middle" font-size="11.5" fill="var(--fig-muted)">同一个模型、同一张卡，相距两个数量级</text>
+  </svg>
+  <figcaption>
+    <b>图 2-4</b> 两个阶段在屋顶线上的落点
+    <span class="fig-read">这张图在说：prefill 和 decode 虽然跑同一套权重，在这张图上却住在两端——所以对它们的优化手段也必须不同。</span>
+  </figcaption>
+  </figure>
+
+  <aside class="misconception">
+    <h3>常见误解</h3>
+    <p><b>很多人以为</b>买算力更强的卡就能让推理更快。<b>其实</b>如果你落在拐点左边，换一张算力翻倍但带宽不变的卡，<b>速度一点都不会变</b>。<b>因为</b>你的瓶颈是搬运，而不是计算——图 2-3 的斜边只由带宽决定，和平台高度无关。</p>
+    <p><b>很多人以为</b>算术强度是模型的属性。<b>其实</b>它是<b>这一次具体计算</b>的属性，同一个模型在不同批大小、不同阶段下的算术强度能差几百倍。<b>因为</b>分母（读多少权重）基本固定，而分子（干多少活）由你一次喂进去多少 token 决定。</p>
+  </aside>
+</section>
+
+<section class="s-quant" id="s-quant">
+  <h2>算你自己那张卡的拐点</h2>
+
+  <p>以 RTX 4070 为例 <a class="mk mk-src" href="https://nanoreview.net/en/gpu/geforce-rtx-4070">[源]</a>：</p>
+
+  <div class="calc">
+    显存带宽 ≈ <b>504 GB/s</b>（192-bit @ 21 Gbps）<br>
+    FP32 算力 ≈ <b>29.1 TFLOPS</b>
+  </div>
+
+  <p style="padding:.8rem 1rem;background:var(--warn-soft);border-radius:9px">
+    <b>这里原先记着一处「来源冲突」：</b>FP16 算力一处给 <b>58.2 TFLOPS</b>、另一处给 29.15，差一倍。<b>第 5 章已经把它了结了，结论是：那不是冲突，是两个数在量不同的东西。</b>29.15 是 <b>CUDA Core（着色器）</b>的速率，不是 Tensor Core 的。算一下就知道：
+  </p>
+
+  <div class="calc">
+    4070 有 46 个 SM，每个 SM 4 个子分区 × 32 个 FP32 核 = <b>5888</b> 个 <a class="mk mk-calc">[算]</a> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=What%20Is%20a%20GPU%3F">[源 Scaling Book · GPU 是什么]</a><br>
+    FMA 一次记两个 FLOP，于是 5888 × 2 × 2.47 GHz ≈ <b>29.1 TFLOPS</b> <a class="mk mk-calc">[算]</a><br>
+    <span>→ 29.15 被原样复算出来了，<b>它就是上面那行「FP32 算力」</b></span>
+  </div>
+
+  <p>而 Tensor Core 比 CUDA Core 高一个数量级：H100 上是 <b>Tensor Core 的 990 bf16 TFLOPS</b> 对 <b>CUDA Core 的 66 TFLOPS</b> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=What%20Is%20a%20GPU%3F">[源 Scaling Book 同节]</a>。<b>注意 bf16 这个限定词是给 990 的</b>——66 是 CUDA Core 做 fp32 向量运算的数，不是「bf16 的 66」。<b>所以拐点要用 Tensor Core 那一档算：</b></p>
+
+  <div class="calc">
+    拐点 = 58.2×10¹² ÷ 504×10⁹ ≈ <b>115 FLOP/byte</b> <a class="mk mk-calc">[算]</a>
+  </div>
+
+  <p class="basis-note">本章后面都按 115 走。<b>要留意的是另一件事</b>：115 是按<b>标称</b>算力得到的上限，而实际可达算力低于标称——原书给的数是 <b>H100 和 B200 通常只能达到标称峰值的 80–85%</b>（TPU 能接近 95%）<a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Froofline.md&amp;sec=Where%20Does%20the%20Time%20Go">[源 Scaling Book · roofline 脚注]</a>，所以你这张卡的真实拐点会比 115 低一些——第 5 章的动手环节测的就是这个。<b>注意拐点是算力和带宽的比值，两边都打折的话未必同比例移动</b>，这也是要实测的理由。另外 58.2 具体对应哪一档（FP16 累加 / FP32 累加、含不含稀疏），本地没有权威表可查，第 5 章对此也没有下断言。</p>
+
+  <figure class="fig" id="fig-02-5">
+  <svg viewBox="0 0 720 220" role="img" aria-label="拐点由规格表上的两个数相除得到">
+    <rect x="40" y="44" width="200" height="66" rx="9" fill="var(--fig-a)" opacity="0.15" stroke="var(--fig-a)" stroke-width="2"/>
+    <text x="140" y="70" text-anchor="middle" font-size="12.5" fill="var(--fig-a)">峰值算力</text>
+    <text x="140" y="94" text-anchor="middle" font-size="14" fill="var(--fig-ink)">58.2 TFLOPS</text>
+
+    <text x="268" y="86" text-anchor="middle" font-size="22" fill="var(--fig-muted)">÷</text>
+
+    <rect x="296" y="44" width="200" height="66" rx="9" fill="var(--fig-b)" opacity="0.15" stroke="var(--fig-b)" stroke-width="2"/>
+    <text x="396" y="70" text-anchor="middle" font-size="12.5" fill="var(--fig-b)">显存带宽</text>
+    <text x="396" y="94" text-anchor="middle" font-size="14" fill="var(--fig-ink)">504 GB/s</text>
+
+    <text x="524" y="86" text-anchor="middle" font-size="22" fill="var(--fig-muted)">=</text>
+
+    <rect x="552" y="44" width="136" height="66" rx="9" fill="var(--fig-c)" opacity="0.18" stroke="var(--fig-c)" stroke-width="2"/>
+    <text x="620" y="70" text-anchor="middle" font-size="12.5" fill="var(--fig-c)">拐点</text>
+    <text x="620" y="94" text-anchor="middle" font-size="15" fill="var(--fig-ink)">≈ 115</text>
+
+    <text x="140" y="134" text-anchor="middle" font-size="11" fill="var(--fig-muted)">Tensor Core 那一行，注意精度与稀疏</text>
+    <text x="396" y="134" text-anchor="middle" font-size="11" fill="var(--fig-muted)">规格表上一般直接给</text>
+
+    <rect x="40" y="152" width="648" height="48" rx="8" fill="var(--fig-bad)" opacity="0.10" stroke="var(--fig-bad)" stroke-width="1.5"/>
+    <text x="56" y="172" font-size="11.5" fill="var(--fig-bad)">分子必须取 Tensor Core 那一行。29.15 是 CUDA Core 的数，拿它算会把拐点算小一半。</text>
+    <text x="56" y="190" font-size="11.5" fill="var(--fig-muted)">规格表常把两行混排——看清精度和单元口径，再实测一次（第 5 章）。</text>
+  </svg>
+  <figcaption>
+    <b>图 2-5</b> 拐点来自规格表的两个数
+    <span class="fig-read">这张图在说：拐点就是一次除法，但分子取哪个口径会让结论差一倍——这是必须核实的地方。</span>
+  </figcaption>
+  </figure>
+
+  <p>现在把第 1 章的结论接上来。decode 阶段<b>单条请求</b>的算术强度约等于 1 FLOP/byte。而拐点是 <b>115</b>。<b>你离拐点差了两个数量级。</b></p>
+
+  <p>那怎么往右走？分母是权重字节数，它不变；分子是运算次数，它正比于你一次处理几个 token。所以——</p>
+
+  <div class="calc">
+    decode 的算术强度 ≈ <b>2 × 批大小 ÷ 每参数字节数</b>　→　FP16 时就是 <b>批大小</b> × 1 FLOP/byte <a class="mk mk-calc">[算]</a><br>    <span>（前提：权重走 FP16、主要开销在线性层；<b>换了精度这条式子就要跟着变</b>，第 3、8 章都会用到）</span>
+  </div>
+
+  <p class="basis-note"><b>「强度 ≈ 批大小」这一步不是约等于掉了什么，它有推导。</b>
+  一个 <code>[B, D] × [D, F]</code> 的矩阵乘要搬 <code>2BD + 2DF + 2BF</code> 字节、做 <code>2BDF</code> 次运算，
+  所以强度 = <code>BDF / (BD + DF + BF)</code>；当<b>批 B 远小于 D 和 F</b> 时分母由 <code>DF</code> 主导，
+  整个式子就塌缩成 <b>B</b> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Froofline.md&amp;sec=Matrix%20multiplication">[源 Scaling Book · roofline §矩阵乘]</a>。
+  Transformer 刚好满足这个前提：D 和 F 通常在 8000 以上，而每份权重副本上的 token 批通常小于 1024。
+  <b>还有一个坑在这里：这个「批」数的是 token，不是请求条数。</b>
+  原书专门强调<b>大多数屋顶线只取决于 token 的数量，不管它们属于同一条还是不同条序列</b>
+  <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Froofline.md&amp;sec=Matrix%20multiplication">[源 Scaling Book · roofline §矩阵乘 Takeaway]</a>——
+  <b>但要当心别把两个「批」搞混</b>：第 3 章算「能同时服务几条请求」时之所以要乘上每条的长度，
+  是因为它算的是 <b>KV 缓存里存着的 token 总量</b>（并发 × 长度，全都要占显存）；
+  而这里屋顶线上的批数的是<b>一步里被处理的 token 数</b>——decode 每条请求每步只出 1 个 token，
+  所以那个批<b>等于并发条数，不乘长度</b>。<b>一个是「存了多少」，一个是「这一步算了多少」。</b></p>
+
+  <p>这就是本章开头那个实验的答案。<b>批大小加到多少才不浪费？加到约等于这张卡的 ops:byte 比。</b>对 4070 就是 <b>115</b>。在那之前，多加一个人几乎是白送的——算力本来就闲着。</p>
+
+  <figure class="fig" id="fig-02-6">
+  <svg viewBox="0 0 748 340" role="img" aria-label="批大小增大时工作点沿屋顶线斜边右移，到拐点后不再有免费收益">
+    <line x1="80" y1="280" x2="690" y2="280" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <line x1="80" y1="40" x2="80" y2="280" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <text x="385" y="322" text-anchor="middle" font-size="13" fill="var(--fig-muted)">算术强度 FLOP / byte ≈ 批大小</text>
+    <text x="24" y="160" font-size="13" fill="var(--fig-muted)" transform="rotate(-90 24 160)" text-anchor="middle">实际达到的算力</text>
+
+    <g font-size="11" fill="var(--fig-muted)">
+      <text x="80" y="298" text-anchor="middle">1</text>
+      <text x="190" y="298" text-anchor="middle">8</text>
+      <text x="300" y="298" text-anchor="middle">32</text>
+      <text x="410" y="298" text-anchor="middle">64</text>
+      <text x="480" y="298" text-anchor="middle">115</text>
+      <text x="620" y="298" text-anchor="middle">256</text>
+    </g>
+
+    <path d="M80,277 L480,80" stroke="var(--fig-b)" stroke-width="3" fill="none"/>
+    <line x1="480" y1="80" x2="690" y2="80" stroke="var(--fig-a)" stroke-width="3"/>
+    <line x1="480" y1="80" x2="480" y2="280" stroke="var(--fig-c)" stroke-width="1.5" stroke-dasharray="4 4"/>
+    <text x="480" y="62" text-anchor="middle" font-size="12" fill="var(--fig-c)">拐点 ≈ 115</text>
+
+    <g>
+      <circle cx="80" cy="277" r="6" fill="var(--fig-bad)"/>
+      <text x="92" y="268" font-size="11.5" fill="var(--fig-bad)">批 1：算力几乎全闲</text>
+      <circle cx="190" cy="223" r="6" fill="var(--fig-b)"/>
+      <text x="202" y="214" font-size="11.5" fill="var(--fig-muted)">批 8：吞吐 ×8，延迟几乎不变</text>
+      <circle cx="300" cy="169" r="6" fill="var(--fig-b)"/>
+      <text x="312" y="160" font-size="11.5" fill="var(--fig-muted)">批 32：还在白拿</text>
+      <circle cx="480" cy="80" r="7" fill="var(--fig-good)"/>
+      <text x="494" y="112" font-size="11.5" fill="var(--fig-good)">到此为止，免费的午餐吃完了</text>
+      <circle cx="620" cy="80" r="6" fill="var(--fig-a)"/>
+      <text x="520" y="138" font-size="11.5" fill="var(--fig-muted)">再往右：吞吐不再涨，延迟开始实打实变差</text>
+    </g>
+  </svg>
+  <figcaption>
+    <b>图 2-6</b> 批大小把工作点往右推
+    <span class="fig-read">这张图在说：拐点之前加批几乎不花延迟，拐点之后每多一个人都要别人等——甜区就在拐点附近。</span>
+  </figcaption>
+  </figure>
+
+  <div data-widget="W1"></div>
+
+  <p class="verify"><b>验证点：</b>按上面的算式求出你那张卡的拐点，然后<b>从批 1 开始倍增</b>，记录每一档的逐字间隔和总吞吐。吞吐应该一直近似线性增长，直到批大小接近你算出的拐点才开始放缓。<b>如果远早于拐点就放缓了</b>，说明瓶颈不在这里——多半是显存装不下（第 3 章）或调度没跟上（第 9 章）。</p>
+</section>
+
+<section class="s-tradeoff" id="s-tradeoff">
+  <h2>同一个算子，换张卡结论就变</h2>
+
+  <p>拐点是<b>硬件的属性</b>，不是模型的。同一个 decode 步，放到不同的卡上，离拐点的距离完全不同。</p>
+
+  <figure class="fig" id="fig-02-7">
+  <svg viewBox="0 0 754 300" role="img" aria-label="算力带宽比不同的两张卡，拐点位置不同，同一个工作点的处境也不同">
+    <line x1="80" y1="240" x2="690" y2="240" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <line x1="80" y1="36" x2="80" y2="240" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <text x="385" y="288" text-anchor="middle" font-size="13" fill="var(--fig-muted)">算术强度 FLOP / byte</text>
+
+    <path d="M80,238 L300,120" stroke="var(--fig-b)" stroke-width="2.5" fill="none"/>
+    <line x1="300" y1="120" x2="690" y2="120" stroke="var(--fig-b)" stroke-width="2.5"/>
+    <text x="560" y="112" font-size="12" fill="var(--fig-b)">算力低、带宽相对充裕 → 拐点靠左</text>
+
+    <path d="M80,238 L520,60" stroke="var(--fig-a)" stroke-width="2.5" fill="none" stroke-dasharray="8 4"/>
+    <line x1="520" y1="60" x2="690" y2="60" stroke="var(--fig-a)" stroke-width="2.5" stroke-dasharray="8 4"/>
+    <text x="400" y="52" font-size="12" fill="var(--fig-a)">算力高、带宽跟不上 → 拐点靠右，更难喂饱</text>
+
+    <circle cx="200" cy="184" r="6" fill="var(--fig-c)"/>
+    <text x="212" y="178" font-size="11.5" fill="var(--fig-c)">同一个批大小下的同一个算子</text>
+    <text x="212" y="196" font-size="11" fill="var(--fig-muted)">在实线那张卡上已接近拐点，在虚线那张卡上还差得远</text>
+
+    <text x="80" y="268" font-size="11.5" fill="var(--fig-muted)">结论：别人调好的批大小，换到你的卡上未必合适——拐点不一样。</text>
+  </svg>
+  <figcaption>
+    <b>图 2-7</b> 拐点随卡而变
+    <span class="fig-read">这张图在说：照抄别人的批大小配置是没有依据的，先算出自己这张卡的拐点。</span>
+  </figcaption>
+  </figure>
+
+  <aside class="decision">
+    <h3>拿到一个「慢」的问题，先问三句</h3>
+    <ol>
+      <li><b>算术强度是多少？</b>——分子是这次干了多少活，分母是读了多少字节</li>
+      <li><b>这张卡的拐点在哪？</b>——峰值算力 ÷ 带宽</li>
+      <li><b>我在拐点哪边？</b>左边就别碰算力，想办法少搬或多干；右边就别碰带宽，想办法提高算力利用率</li>
+    </ol>
+    <p>这三句能挡掉大部分方向性错误。后面每一章的优化手段，本质上都是在图 2-3 上<b>往右推</b>或<b>把屋顶抬高</b>。</p>
+  </aside>
+</section>
+
+<section class="s-limits" id="s-limits">
+  <h2>屋顶线不告诉你的事</h2>
+  <ul>
+    <li><b>它是上界，不是预测。</b>你的算子可能因为访存不连续、并行度不够而远低于屋顶线。屋顶线说「最好能到这」，不说「你一定能到」</li>
+    <li><b>它假设搬运和计算完全重叠。</b>这一点原书说得很清楚：完全重叠给的是<b>下界</b> <code>max(T<sub>math</sub>, T<sub>comms</sub>)</code>，
+      完全不重叠给的是<b>上界</b>两者之和，而<b>这两个界最多差 2 倍</b>
+      <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Froofline.md&amp;sec=Where%20Does%20the%20Time%20Go">[源 Scaling Book · roofline §时间都去哪了]</a>。
+      所以屋顶线给的是「最好能到这」，真实值落在它和它的两倍之间；小算子还可能连这都达不到，因为开销主要在启动</li>
+    <li><b>它只看一个算子。</b>真实一步推理是几十个算子串起来的，有的受带宽限制有的受算力限制，总时间不是简单相加</li>
+    <li><b>缓存层级被简化掉了。</b>模型假设所有数据都从显存读，但命中片上缓存的那部分实际快得多，这在小张量上影响明显</li>
+  </ul>
+  <p>所以正确用法是：<b>用它判断方向，用实测判断大小。</b>它的价值在于一分钟就能排除掉一整类错误的优化方向，而不在于预测具体数字。</p>
+</section>
+
+<section class="s-lab" id="s-lab">
+  <h2>动手：画出你自己的屋顶线</h2>
+  <div class="lab-meta">
+    <span class="plat">本地</span><span>任意显存</span><span>约 1 小时</span>
+  </div>
+  <p>动手前先过一遍 <a href="E-cloud-setup.html">附录 E · 云环境搭建</a>——选卡、建 pod、参数默认值的核对状态都在那里。</p>
+
+  <div class="track">
+    <h3>纯算轨 <em>先做这个</em></h3>
+    <p>写一个小脚本，输入模型配置和批大小，输出三个数：算术强度、这张卡的拐点、判定结果（受带宽还是受算力限制）。</p>
+    <pre><code># 输入：参数量、精度字节数、批大小、卡的峰值算力与带宽
+bytes_read = params * dtype_bytes          # 权重，decode 时的主要读取量
+flops      = 2 * params * batch            # 每参数两次运算（第 1 章）
+intensity  = flops / bytes_read            # ≈ batch
+ridge      = peak_flops / bandwidth        # 这张卡的拐点
+verdict    = "受带宽限制" if intensity &lt; ridge else "受算力限制"</code></pre>
+    <p><b>预测</b>：批大小加到多少，吞吐才会停止近似线性增长？</p>
+  </div>
+
+  <div class="track">
+    <h3>有卡轨 <em>验证</em></h3>
+    <p>环境见 <a href="../read.html?src=tutorial%2FCLOUD.md">CLOUD.md</a>。批大小从 1 开始倍增，每档记录逐字间隔和总吞吐：</p>
+    <pre><code>vllm bench serve --model &lt;模型&gt; \
+  --max-concurrency 1   # 然后依次换成 2 4 8 16 32 64
+# 没有这个子命令就用 --help 查当前版本的压测入口</code></pre>
+    <p>把每档的吞吐画成曲线，看它在哪里开始偏离直线。</p>
+  </div>
+
+  <p class="verify"><b>验证点：</b>吞吐偏离直线的位置，应该和你算出的拐点在同一量级。<b>对不上有三种可能</b>，每种都值得查清楚：显存先爆了（第 3 章）、调度器没把批填满（第 9 章）、或者这张卡的峰值算力标称值不可信（第 5 章会实测它）。</p>
+</section>
+
+<section class="s-source" id="s-source">
+  <h2>想深入的话</h2>
+  <ul>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Froofline.md&amp;sec=Matrix%20multiplication">Scaling Book · roofline §矩阵乘</a>
+      <span class="why">「强度 ≈ 批大小」的完整推导，以及「批数的是 token 不是序列」这个坑</span></li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Froofline.md&amp;sec=Network%20communication%20rooflines">Scaling Book · roofline §网络通信的屋顶线</a>
+      <span class="why">同一套方法换成卡间带宽，第 12 章的并行就建在它上面</span></li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Froofline.md&amp;sec=Where%20Does%20the%20Time%20Go%3F">Scaling Book · 时间都去哪了</a>
+      <span class="why">本章的完整版推导，建议读完本章就去读它</span></li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Froofline.md&amp;sec=A%20Few%20Problems%20to%20Work">Scaling Book · 习题</a>
+      <span class="why">想确认自己真会算，做这几道题</span></li>
+    <li><a href="../../papers/01-foundations/efficiently-scaling-transformer-inference.pdf#page=2">Efficiently Scaling Transformer Inference §2（p.2）</a>
+      <span class="why">论文视角，把同一套分析用在真实的大模型服务上</span></li>
+  </ul>
+</section>
+
+<section class="s-feynman" id="s-feynman">
+  <h2>讲给别人听</h2>
+
+  <div class="fey" data-fey="02-1" data-min="120">
+    <p class="fey-q"><b>L1 讲机制</b>　不用这三个词——<span class="fey-ban"><code>算术强度</code><code>带宽</code><code>memory bound</code></span>——解释为什么同时服务 32 个人，几乎和服务 1 个人一样快。</p>
+    <textarea placeholder="绕开术语说清楚，才说明你懂的是机制。"></textarea>
+    <div class="fey-bar"><span class="fey-count">0 / 120 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
+    <div class="fey-ref" hidden>
+      <p>打个比方：卡每走一步，都得先把一本很厚的书从仓库搬到桌上翻一遍。搬书花的时间远比翻书长。</p>
+      <p>服务一个人的时候，书搬过来只用来回答一个问题，然后又搬回去。服务三十二个人的时候，<b>书还是只搬一趟</b>，但在桌上的那段时间里一口气回答了三十二个问题。搬运的代价被三十二个人分摊了，而翻书本来就很快，多翻几页不算什么。</p>
+      <p>所以人多反而划算。但这有个尽头——等到翻书的时间终于赶上了搬书的时间，再加人就得真排队了。</p>
+    </div>
+  </div>
+
+  <div class="fey" data-fey="02-2" data-min="80">
+    <p class="fey-q"><b>L2 做预测</b>　先写预测再验算：有人给你一张新卡，算力是你现在这张的 2 倍，带宽完全一样。(a) 你的 decode 在批 1 下会快多少？(b) 批 128 下呢？(c) 拐点会往哪边移？</p>
+    <textarea placeholder="三问都要给方向和倍数，再用拐点公式核对。"></textarea>
+    <div class="fey-bar"><span class="fey-count">0 / 80 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
+    <div class="fey-ref" hidden>
+      <p>(a) <b>几乎没有变化。</b>批 1 时算术强度约为 1，深在拐点左边，耗时由带宽决定，而带宽没变。图 2-3 的斜边只和带宽有关。</p>
+      <p>(b) <b>可能会快，但多半不到 2 倍。</b>批 128 已接近或越过原来的拐点；算力翻倍把拐点推到了更右边，这个工作点重新落回斜边上，于是又变回受带宽限制——<b>快的那部分只到新拐点为止</b>。</p>
+      <p>(c) <b>往右移，正好 2 倍</b>（拐点 = 算力 ÷ 带宽）。</p>
+      <p>容易错的是 (b)：直觉会说"算力翻倍、又在算力受限区，所以翻倍"。但翻倍的同时拐点也跟着右移，工作点的相对位置变了。</p>
+    </div>
+  </div>
+
+  <div class="fey" data-fey="02-3" data-min="80">
+    <p class="fey-q"><b>L3 讲边界</b>　屋顶线给出的是上界。举出至少两种情形：实测性能远低于屋顶线，但问题<b>不在</b>带宽也不在算力。</p>
+    <textarea placeholder="知道一个模型什么时候不适用，比会用它更重要。"></textarea>
+    <div class="fey-bar"><span class="fey-count">0 / 80 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
+    <div class="fey-ref" hidden>
+      <p>第一，<b>访存不连续</b>。屋顶线假设你能跑满带宽，但如果读取跳着来，实际带宽可能只有标称的一小部分。这时候瓶颈名义上是带宽，实际是访存方式——第 6 章。</p>
+      <p>第二，<b>并行度不够</b>。张量太小，填不满所有计算单元，大部分硬件在空转。这时算力和带宽都没用满。</p>
+      <p>第三，<b>算子启动与同步开销</b>。一步推理由几十个小算子串成，每个的启动开销固定；算子越碎，这部分占比越高——这正是 kernel 融合要解决的问题。</p>
+      <p>还可以说：<b>批没被真正填满</b>。你以为批是 32，调度器实际只凑到 5 个请求，那么真实算术强度就是 5 而不是 32——第 9 章。</p>
+    </div>
+  </div>
+</section>
+
+<section class="ch-next">
+  <h2>下一章</h2>
+  <p>本章说「把批加到拐点附近」，但没说<b>你能不能加到那里</b>。第 3 章算显存：权重占多少、缓存占多少、还剩多少给批——很多时候你还没走到拐点，显存就先满了。</p>
+</section>
+
+</main>
+
+<script src="../app/toc.js"></script>
+<script src="../app/tutorial.js"></script>
+<script src="../app/md.js"></script>
+<script src="../app/excerpt.js"></script>
+<script src="../app/widgets/w1.js"></script>
+</body>
+</html>

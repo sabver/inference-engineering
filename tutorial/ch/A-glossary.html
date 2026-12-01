@@ -1,0 +1,286 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>附录 A · 双语术语表</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../app/tutorial.css">
+</head>
+<body>
+<nav id="site-nav"></nav>
+
+<main class="chapter wrap" data-ch="A">
+
+<header class="ch-head">
+  <p class="ch-kicker">附录 A</p>
+  <h1>双语术语表</h1>
+  <p class="ch-question">本附录回答：这个词的英文原文是什么，中文该怎么说，以及它在哪一章出现过？</p>
+</header>
+
+<div class="apx-box">
+  <h3>这页是拼起来的，不是抄出来的</h3>
+  <p>术语有<b>两个来源</b>，都在运行时现读，所以改了章节这里会跟着变：</p>
+  <ul>
+    <li><b>本教程的概念卡</b>——各章 <code>ch/NN.data.js</code> 里的条目，带「为什么重要」和回到正文的链接。
+      这一部分和复习页（<a href="../review.html">review.html</a>）读的是同一份数据</li>
+    <li><b>原书的用语集</b>——项目根目录的 <code>data/glossary.js</code>，覆盖面比本教程宽得多
+      （它按原书章节标注，和本教程的章号不是一套编号）</li>
+  </ul>
+  <p><b>两边都有的词会合并成一条</b>，并标出它在本教程的哪几章出现过。只在原书用语集里出现的词也列出来，
+  标成「原书词汇（未单列概念卡）」——其中一部分在本教程正文里有讲解（如 FlashAttention、PagedAttention、MoE 等），另一部分是往外读时的入口。</p>
+</div>
+
+<div class="apx-bar">
+  <input type="search" id="q" placeholder="搜英文、中文或释义…" autocomplete="off">
+  <select id="src">
+    <option value="">全部来源</option>
+    <option value="both">两边都有</option>
+    <option value="tut">只在本教程</option>
+    <option value="book">只在原书</option>
+  </select>
+  <select id="ch"><option value="">全部章节</option></select>
+  <span class="count" id="count">加载中…</span>
+</div>
+
+<div class="apx-letters" id="letters"></div>
+<div id="out"><p>正在读取各章的概念卡…</p></div>
+
+<section class="ch-next">
+  <h2>相关</h2>
+  <p>想按章复习带图的概念卡，去 <a href="../review.html">概念卡复习页</a>；
+  想练中译英，去 <a href="../english.html">中译英</a>；
+  想看全书公式，去 <a href="B-formulas.html">附录 B · 估算工具箱</a>。</p>
+</section>
+
+</main>
+
+<script src="../app/toc.js"></script>
+<script src="../app/data.js"></script>
+<script src="../app/aggregate.js"></script>
+<script src="../app/tutorial.js"></script>
+<script>
+/* 原书的 data/glossary.js 调用 IE.setGlossary(...)，而这个函数从来没人定义过，
+   所以那份 213 条的用语集一直是死数据。这里补上收口函数再把它读进来。 */
+(function () {
+  "use strict";
+  var IE = window.IE || (window.IE = {});
+  IE._gloss = [];
+  IE.setGlossary = function (a) { IE._gloss = Array.isArray(a) ? a : []; };
+
+  var out = document.getElementById("out"),
+      qEl = document.getElementById("q"),
+      srcEl = document.getElementById("src"),
+      chEl = document.getElementById("ch"),
+      cntEl = document.getElementById("count"),
+      letEl = document.getElementById("letters");
+
+  function chFile(n) {
+    var t = (window.TOC && window.TOC.chapters) || [];
+    for (var i = 0; i < t.length; i++) if (t[i].n === n) return t[i].file || "";
+    return "";
+  }
+
+  /* 原书用语集的 ch:['ch2'] 是原书的编号，不是本教程的。不做假映射，原样标出来。 */
+  function bookCh(a) { return (a || []).map(function (x) { return String(x).replace(/^ch/, "原书第 ") + " 章"; }); }
+
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"]/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c];
+    });
+  }
+
+  var TERMS = [];
+
+  /* 原书术语写成 "Tensor Parallelism (TP)"、"ops:byte ratio (GPU)" 这种形式，
+     而教程概念卡写的是 "tensor parallelism" 或直接 "TP"。
+     第 4 轮之前只做 trim().toLowerCase() 精确匹配，212 条原书术语只合上 11 条，
+     于是 TP / PP / EP / CP / TTFT / SM / continuous batching 这些
+     本教程讲了整章的东西全被标成「本教程未涉及」。
+     现在剥掉括号与标点再比，并且把括号里的缩写也当成一个别名。 */
+  function norm(x) {
+    return String(x || "").toLowerCase()
+      .replace(/[（(][^）)]*[）)]/g, " ")
+      .replace(/[^a-z0-9]+/g, " ")
+      .trim();
+  }
+
+  /* 括号里的东西**不一定是别名**。原书用括号做两件事：
+       缩写     —— Tensor Parallelism (TP)、Time to first token (TTFT)
+       领域限定 —— Dynamic range (quantization)、Routing (inference)、Core (CUDA)
+     第 5 轮一律当别名，结果 4 个独立词条被吞掉、3 个核心词条被污染
+     （页面上出现「quantization 量化 · 原书写作 Scale factor (quantization)」）。
+     现在只认**确实是主词首字母缩写**的那种（第 6 轮）。 */
+  function isAcronymOf(abbr, phrase) {
+    var a = String(abbr).replace(/[^A-Za-z0-9]/g, "").toLowerCase();
+    if (!a || a.length > 6) return false;
+    var words = String(phrase).split(/[^A-Za-z0-9]+/).filter(Boolean);
+    if (!words.length) return false;
+    var ini = words.map(function (w) { return w[0]; }).join("").toLowerCase();
+    if (ini === a) return true;
+    /* 去掉 of / to / the 这类小词再试一次：Mixture of Experts → MoE */
+    var big = words.filter(function (w) { return !/^(of|to|the|a|an|and|or|for|in|on|per)$/i.test(w); });
+    return big.map(function (w) { return w[0]; }).join("").toLowerCase() === a;
+  }
+
+  function aliases(x) {
+    var raw = String(x || "");
+    var main = raw.replace(/[（(][^）)]*[）)]/g, " ");
+    var base = norm(raw);
+    var out = [base], seen = {};
+    /* 轻量词形归一化（P2 打磨）：吸收 "Roofline model" ↔ "roofline"、"Weights-only ..." ↔ "weight-only ..." */
+    if (base) {
+      var trimmedModel = base.replace(/\s+model$/, "");
+      if (trimmedModel !== base) out.push(trimmedModel);
+      var singularWeights = base.replace(/\bweights only\b/g, "weight only");
+      if (singularWeights !== base) out.push(singularWeights);
+    }
+    (raw.match(/[（(]([^）)]+)[）)]/g) || []).forEach(function (p) {
+      var inner = p.replace(/[（()）]/g, "");
+      if (!isAcronymOf(inner, main)) return;      // 领域限定词不当别名
+      var a = norm(inner);
+      if (a) out.push(a);
+    });
+    return out.filter(function (a) {
+      if (!a || seen[a]) return false;
+      seen[a] = 1; return true;
+    });
+  }
+
+  function build() {
+    var byKey = {};
+    (IE.allConcepts ? IE.allConcepts() : []).forEach(function (c) {
+      var k = String(c.en || "").trim().toLowerCase();
+      if (!k) return;
+      var t = byKey[k] || (byKey[k] = { en: c.en, zh: c.zh, def: "", why: "", chs: [], book: [], src: "tut" });
+      /* 原先是「先到先得」。Ch00 的卡改成「精确定义在第 4 章」这种**指路句**之后，
+         附录 A 就把 Ch04 的真定义丢了。所以：已有的是指路句就让后来的覆盖（第 6 轮）。 */
+      var pointerish = /在第\s*\d+\s*章|见第\s*\d+\s*章/.test(t.def || "");
+      if (c.def && (!t.def || pointerish)) {
+        t.def = c.def; t.why = c.why || "";
+        if (c.zh) t.zh = c.zh;
+      }
+      t.chs.push({ n: c.ch, sec: c.sec || "" });
+    });
+    /* 别名索引：归一化后的名字 → 教程术语的 key。
+       一个别名对上两个以上教程术语就不认（宁可不合，也不要错合）。 */
+    var index = {};
+    Object.keys(byKey).forEach(function (k) {
+      aliases(byKey[k].en).forEach(function (a) {
+        (index[a] || (index[a] = [])).push(k);
+      });
+    });
+
+    IE._gloss.forEach(function (g) {
+      var raw = String(g.term || "").trim();
+      if (!raw) return;
+      var k = raw.toLowerCase(), t = byKey[k];
+      if (!t) {
+        /* 精确匹配不到就按别名找：全名优先，再试括号里的缩写 */
+        var hit = null;
+        aliases(raw).some(function (a) {
+          if (index[a] && index[a].length === 1) { hit = index[a][0]; return true; }
+          return false;
+        });
+        if (hit) { k = hit; t = byKey[k]; }
+      }
+      if (t) {
+        t.src = "both"; t.book = bookCh(g.ch);
+        if (!t.def) t.def = g.def_cn || "";
+        t.bookdef = g.def_cn || "";
+        if (t.en !== raw) t.bookterm = raw;   /* 原书的写法和教程不同，两个都显示 */
+      } else {
+        byKey[k] = { en: g.term, zh: g.cn || "", def: g.def_cn || "", why: "", chs: [],
+                     book: bookCh(g.ch), src: "book" };
+      }
+    });
+    TERMS = Object.keys(byKey).map(function (k) { return byKey[k]; })
+      .sort(function (a, b) { return a.en.toLowerCase().localeCompare(b.en.toLowerCase()); });
+
+    var chs = {};
+    TERMS.forEach(function (t) { t.chs.forEach(function (c) { chs[c.n] = 1; }); });
+    Object.keys(chs).sort().forEach(function (n) {
+      var o = document.createElement("option");
+      o.value = n; o.textContent = "第 " + n + " 章";
+      chEl.appendChild(o);
+    });
+  }
+
+  function firstLetter(en) {
+    var c = en.trim()[0] || "#";
+    return /[a-z]/i.test(c) ? c.toUpperCase() : "#";
+  }
+
+  function render() {
+    var q = qEl.value.trim().toLowerCase(),
+        src = srcEl.value, ch = chEl.value;
+    var list = TERMS.filter(function (t) {
+      if (src && t.src !== src) return false;
+      if (ch && !t.chs.some(function (c) { return c.n === ch; })) return false;
+      if (!q) return true;
+      /* bookterm 必须进搜索串：上一轮写了「把原书的写法标出来，否则读者按原书的词搜不到」，
+         结果搜索条件里压根没拼它，搜 "Time to first token" 返回 0 条（第 6 轮）。 */
+      return (t.en + " " + t.zh + " " + t.def + " " + t.why + " " +
+              (t.bookterm || "") + " " + (t.bookdef || "")).toLowerCase().indexOf(q) >= 0;
+    });
+
+    var tut = list.filter(function (t) { return t.src !== "book"; }).length;
+    cntEl.textContent = list.length + " 条（本教程 " + tut + "，仅原书 " + (list.length - tut) + "）";
+
+    var groups = {}, order = [];
+    list.forEach(function (t) {
+      var L = firstLetter(t.en);
+      if (!groups[L]) { groups[L] = []; order.push(L); }
+      groups[L].push(t);
+    });
+
+    letEl.innerHTML = order.map(function (L) {
+      return '<a class="on" href="#L-' + L + '">' + L + "</a>";
+    }).join("");
+
+    if (!list.length) { out.innerHTML = "<p>没有匹配的术语。</p>"; return; }
+
+    out.innerHTML = order.map(function (L) {
+      return '<div class="gloss-g" id="L-' + L + '"><h3>' + L + "</h3>" +
+        groups[L].map(function (t) {
+          var meta = t.chs.map(function (c) {
+            var f = chFile(c.n);
+            var href = f ? f + (c.sec ? "#" + c.sec : "") : "";
+            return href ? '<a href="' + href + '">第 ' + c.n + " 章 →</a>"
+                        : '<span class="tag">第 ' + c.n + " 章</span>";
+          });
+          if (t.chs.length > 1) meta.push('<span class="tag tag-dup">' + t.chs.length + " 章都讲到</span>");
+          t.book.forEach(function (b) { meta.push('<span class="tag">' + esc(b) + "</span>"); });
+          if (t.src === "book") meta.push('<span class="tag tag-dup">原书词汇（未单列概念卡）</span>');
+          return '<div class="gloss-i">' +
+            '<div class="gloss-t">' + esc(t.en) +
+              (t.zh ? '<span class="cn">' + esc(t.zh) + "</span>" : "") +
+              /* 别名合并进来的，把原书的写法也标出来，否则读者按原书的词搜不到（第 4 轮） */
+              (t.bookterm ? '<span class="cn">原书写作 ' + esc(t.bookterm) + "</span>" : "") + "</div>" +
+            (t.def ? '<p class="gloss-d">' + esc(t.def) + "</p>" : "") +
+            (t.why ? '<p class="gloss-w">为什么重要：' + esc(t.why) + "</p>" : "") +
+            '<div class="gloss-m">' + meta.join("") + "</div>" +
+          "</div>";
+        }).join("") + "</div>";
+    }).join("");
+  }
+
+  function boot() {
+    build(); render();
+    [qEl, srcEl, chEl].forEach(function (el) { el.addEventListener("input", render); });
+  }
+
+  /* 先把各章 data.js 读进来，再追加原书用语集（失败也要照常渲染） */
+  var p = (IE.loadAll ? IE.loadAll("./") : Promise.resolve());
+  p.then(function () {
+    return new Promise(function (res) {
+      var s = document.createElement("script");
+      s.src = "../../data/glossary.js";
+      s.onload = s.onerror = function () { res(); };
+      document.head.appendChild(s);
+    });
+  }).then(boot);
+})();
+</script>
+</body>
+</html>

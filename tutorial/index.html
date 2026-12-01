@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>推理工程教程</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="app/tutorial.css">
+<style>
+.idx-hero{padding:3rem 0 1.5rem;border-bottom:1px solid var(--line)}
+.idx-hero h1{font-size:clamp(2rem,5.5vw,2.8rem);letter-spacing:-.025em}
+.idx-hero .lede{font-size:1.05rem;color:var(--muted);max-width:54ch;margin-top:1rem}
+.goals{display:grid;grid-template-columns:repeat(auto-fit,minmax(15rem,1fr));gap:.8rem;margin:1.8rem 0}
+.goal{background:var(--surface);border:1px solid var(--line);border-radius:11px;padding:1rem}
+.goal b{display:block;font-family:var(--font-d);font-size:.9rem;margin-bottom:.3rem}
+.goal span{font-size:.88rem;color:var(--muted)}
+.goal.key{border-left:3px solid var(--accent)}
+.sec{padding:2.2rem 0 .5rem}
+.sec>h2{font-size:1.25rem;margin-bottom:.4rem}
+.sec>.sub{color:var(--muted);font-size:.92rem;margin-bottom:1.2rem;max-width:56ch}
+.ph{margin-bottom:1.6rem}
+.ph-h{display:flex;align-items:baseline;gap:.7rem;margin-bottom:.6rem}
+.ph-h h3{font-size:1rem}
+.ph-h em{font-style:normal;font:400 .72rem/1 var(--font-m);color:var(--muted)}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(16rem,1fr));gap:.6rem}
+.card{display:block;text-decoration:none;color:inherit;background:var(--surface);
+  border:1px solid var(--line);border-radius:10px;padding:.8rem .9rem}
+.card:hover{border-color:var(--muted)}
+.card.soon{opacity:.5;pointer-events:none}
+.card.read{border-color:var(--done)}
+.card .n{font:500 .7rem/1 var(--font-m);color:var(--muted)}
+.card.read .n{color:var(--done)}
+.card .t{font-family:var(--font-d);font-weight:600;font-size:.95rem;margin-top:.25rem}
+.card .s{font:400 .7rem/1 var(--font-m);color:var(--muted);margin-top:.35rem;display:block}
+.panel{background:var(--surface);border:1px solid var(--line);border-radius:11px;padding:1.2rem;margin-bottom:.8rem}
+.panel h3{font-size:1rem;margin-bottom:.3rem}
+.panel p{font-size:.92rem;color:var(--muted)}
+.row{display:flex;gap:.6rem;flex-wrap:wrap;align-items:center;margin-top:.8rem}
+.ok{color:var(--done);border-color:var(--done)}
+</style>
+</head>
+<body>
+<nav id="site-nav"></nav>
+
+<div class="wrap wide">
+  <header class="idx-hero">
+    <h1>推理工程教程</h1>
+    <p class="lede">写给有经验的工程师：不从「什么是神经网络」讲起，但也不假设你知道算术强度、KV cache 或 continuous batching。</p>
+    <div class="goals">
+      <div class="goal"><b>算得出来</b><span>拿到模型和一张卡，部署之前就知道显存够不够、瓶颈在哪、能开多大 batch</span></div>
+      <div class="goal"><b>看得懂</b><span>拿到一条延迟曲线或一份 profile，说得出它为什么长这样</span></div>
+      <div class="goal key"><b>知道什么时候不该用</b><span>面对量化、投机解码、PD 分离，说得出它在什么条件下反而是错的</span></div>
+    </div>
+    <p style="font-size:.92rem;color:var(--muted)">第三条是这份教程和一般资料的区别。大部分材料讲「这个技术怎么用」，很少讲「它什么时候不该用」——而推理工程的实际工作大半是后者。</p>
+  </header>
+
+  <section class="sec">
+    <h2>目录</h2>
+    <p class="sub">灰掉的还没写。建设进度见 <a href="read.html?src=tutorial%2FTODO.md">TODO.md</a>，内容规格见 <a href="read.html?src=tutorial%2FPLAN.md">PLAN.md</a>。</p>
+    <div id="toc-out"></div>
+  </section>
+
+  <section class="sec">
+    <h2>复习与练习</h2>
+    <p class="sub">正文是为第一遍读写的。复习时不用重读——用下面三个入口。</p>
+    <div class="cards">
+      <a class="card" href="figures.html"><span class="n">图解</span>
+        <div class="t">图解索引</div>
+        <span class="s">全书的图集中一页，每张带一句解读</span></a>
+      <a class="card" href="review.html"><span class="n">概念</span>
+        <div class="t">概念卡</div>
+        <span class="s">定义 + 对应的图，可遮住答案自测</span></a>
+      <a class="card" href="english.html"><span class="n">英语</span>
+        <div class="t">中译英</div>
+        <span class="s">看中文写英文，按关键表达评分</span></a>
+    </div>
+  </section>
+
+  <section class="sec">
+    <h2>怎么用这份教程</h2>
+    <div class="panel">
+      <h3>每章八段，顺序固定</h3>
+      <p><b>场景</b>（一个具体处境）→ <b>机制</b>（它怎么运作）→ <b>定量</b>（算得出来的例子）→ <b>trade-off</b>（换了什么、代价是什么）→ <b>失效边界</b>（什么时候别用）→ <b>动手</b>（双轨：有卡 / 纯算）→ <b>源头</b>（去读原始资料）→ <b>费曼</b>（讲给别人听）。</p>
+    </div>
+    <div class="panel">
+      <h3>每个论断都标了出处</h3>
+      <p>你没学过这个领域，判断不了教程写得对不对，所以不能要求你信任作者。每句话都带标记：<span class="mk mk-src">源</span> 可点击到具体文件和页码，<span class="mk mk-calc">算</span> 算式就在旁边，<span class="mk mk-judge">判断</span> 明确承认没有出处。每章开头还会统计这一章有几处「判断」。</p>
+    </div>
+    <div class="panel">
+      <h3>每章至少有一条，你能自己验证</h3>
+      <p>标成「验证点」的论断，你用自己的测量就能检验。<b>教程要是写错了，你测出来的数会和它对不上。</b>你不需要先懂这个领域，只需要跑一遍、对一下。</p>
+    </div>
+    <div class="panel">
+      <h3>费曼环节不许跳过</h3>
+      <p>写够字数前，参考解释是锁着的。第一题还会禁用关键术语——术语是理解的替身，禁掉才看得出有没有真懂。</p>
+      <div class="row">
+        <span class="nav-pct" id="note-stat">笔记 0 条</span>
+        <button type="button" id="exp-md">导出笔记（Markdown）</button>
+        <button type="button" id="exp-json">导出 JSON</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="sec">
+    <h2>跑起来</h2>
+    <div class="panel">
+      <p>教程要链到本地的 PDF 和 Markdown 资料，所以<b>在项目根目录</b>起服务器，不是在 <code>tutorial/</code> 里：</p>
+      <pre><code>python -I serve.py</code></pre>
+      <p>然后打开 <code>http://127.0.0.1:8778/tutorial/</code>。动手环节的云环境搭建见 <a href="read.html?src=tutorial%2FCLOUD.md">CLOUD.md</a>。</p>
+      <p style="margin-top:.8rem"><code>python -m http.server 8778 --bind 127.0.0.1</code> 也能跑，只是<b>它不发 <code>Cache-Control</code></b>，
+      浏览器会自作主张缓存 <code>app/</code> 下的脚本和样式。只读教程没区别；<b>要改教程就用 <code>serve.py</code></b>，
+      否则会遇到「明明改了、刷新却没变」——那不是你改错了，是旧文件还在缓存里。</p>
+    </div>
+  </section>
+
+  <footer style="padding:2rem 0 3rem;margin-top:1.5rem;border-top:1px solid var(--line);color:var(--muted);font-size:.85rem">
+    <p>路线与资料时效判断见 <a href="read.html?src=ROADMAP.md">ROADMAP.md</a>，本地资料清单见 <a href="read.html?src=books%2FREADME.md">books/README.md</a> 和 <a href="read.html?src=papers%2FREADME.md">papers/README.md</a>。</p>
+  </footer>
+</div>
+
+<script src="app/toc.js"></script>
+<script src="app/tutorial.js"></script>
+<script>
+window.ieIndexInit = function (ctx) {
+  var TOC = ctx.TOC, progress = ctx.progress;
+  var out = document.getElementById("toc-out");
+  out.innerHTML = TOC.phases.map(function (p) {
+    var cs = TOC.chapters.filter(function (c) { return c.phase === p.id; });
+    if (!cs.length) return "";
+    var doneN = cs.filter(function (c) { return progress[c.n]; }).length;
+    return '<div class="ph"><div class="ph-h"><h3>' + p.name + "</h3>" +
+      '<em>' + doneN + "/" + cs.length + "</em></div><div class=\"cards\">" +
+      cs.map(function (c) {
+        var cls = "card" + (c.file ? "" : " soon") + (progress[c.n] ? " read" : "");
+        var tag = c.file ? (progress[c.n] ? "已读完" : "可读") : (c.early ? "待建 · 优先" : "待建");
+        return '<a class="' + cls + '" href="' + (c.file ? "ch/" + c.file : "#") + '">' +
+          '<span class="n">' + c.n + "</span>" +
+          '<div class="t">' + c.title + "</div>" +
+          '<span class="s">' + tag + "</span></a>";
+      }).join("") + "</div></div>";
+  }).join("");
+
+  function refresh() {
+    document.getElementById("note-stat").textContent = "笔记 " + window.ieNoteCount() + " 条";
+  }
+  function dl(name, text) {
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" }));
+    a.download = name; a.click(); setTimeout(function(){ URL.revokeObjectURL(a.href); }, 1000);
+  }
+  function hook(id, mode, name) {
+    document.getElementById(id).addEventListener("click", function () {
+      var t = window.ieExportNotes(mode);
+      if (!t) { this.textContent = "还没有笔记"; var b = this;
+        setTimeout(function(){ b.textContent = mode === "json" ? "导出 JSON" : "导出笔记（Markdown）"; }, 1600); return; }
+      dl(name, t);
+    });
+  }
+  hook("exp-md", "md", "feynman-notes.md");
+  hook("exp-json", "json", "feynman-notes.json");
+  refresh();
+};
+</script>
+</body>
+</html>

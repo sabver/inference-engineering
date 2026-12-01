@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>推理工程学习路线 · 本地资源版</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+:root{
+  --bg:#f6f7f9; --surface:#fff; --surface-2:#eef1f5; --fg:#111622; --muted:#5c6675;
+  --line:#dde2ea; --accent:#2a55c8; --accent-soft:#e8edfb; --gate:#9a6206; --gate-soft:#fdf3e2;
+  --done:#1a7a4c; --done-soft:#e5f3ec;
+  --k-pdf:#b3412e; --k-md:#2a6fb0; --k-web:#6b4bb8; --k-slides:#9a6206; --k-video:#b32e6b; --k-code:#1a7a4c;
+  --font-d:"Space Grotesk","IBM Plex Sans",system-ui,sans-serif;
+  --font-b:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;
+  --font-m:"IBM Plex Mono",ui-monospace,Consolas,monospace;
+  color-scheme:light;
+}
+@media (prefers-color-scheme:dark){:root{
+  --bg:#0e1116; --surface:#161a21; --surface-2:#1d222b; --fg:#e4e8ef; --muted:#95a0b0;
+  --line:#262d38; --accent:#7295f7; --accent-soft:#1a2340; --gate:#d79b3c; --gate-soft:#2a2113;
+  --done:#4cc289; --done-soft:#12291e;
+  --k-pdf:#e8775f; --k-md:#6aa5e0; --k-web:#a98ae8; --k-slides:#d79b3c; --k-video:#e87ab0; --k-code:#4cc289;
+  color-scheme:dark;
+}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.6 var(--font-b);-webkit-font-smoothing:antialiased}
+h1,h2,h3{font-family:var(--font-d);margin:0;line-height:1.25;text-wrap:balance}
+a{color:var(--accent)}
+ul{margin:0;padding:0;list-style:none}
+.wrap{max-width:66rem;margin:0 auto;padding:0 16px}
+
+.bar{position:sticky;top:0;z-index:10;background:var(--surface);border-bottom:1px solid var(--line)}
+.bar-in{display:flex;align-items:center;gap:1rem;flex-wrap:wrap;padding:.7rem 0}
+.bar-t{font-family:var(--font-d);font-weight:600;margin-right:auto}
+.bar-t span{display:block;font:400 .68rem/1.4 var(--font-m);color:var(--muted);letter-spacing:.04em}
+.stat{font:400 .76rem/1 var(--font-m);color:var(--muted);white-space:nowrap}
+.stat b{color:var(--fg);font-weight:500;font-size:.92rem}
+button{font:500 .74rem/1 var(--font-m);color:var(--muted);background:none;border:1px solid var(--line);border-radius:6px;padding:.45rem .6rem;cursor:pointer}
+button:hover{color:var(--fg);border-color:var(--muted)}
+button:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+
+.hero{padding:2.2rem 0 1.5rem;border-bottom:1px solid var(--line)}
+.hero h1{font-size:clamp(1.6rem,4.5vw,2.2rem);letter-spacing:-.02em}
+.hero p{margin:.7rem 0 0;color:var(--muted);max-width:62ch}
+.warn{margin-top:1rem;padding:.8rem 1rem;border:1px solid var(--gate);background:var(--gate-soft);border-radius:9px;font-size:.88rem}
+code{font-family:var(--font-m);font-size:.84em;background:var(--surface-2);padding:.1em .35em;border-radius:4px}
+
+section.blk{padding:2rem 0 .5rem}
+section.blk>h2{font-size:1.15rem;margin-bottom:.3rem}
+.sub{color:var(--muted);font-size:.88rem;margin:0 0 1rem;max-width:62ch}
+
+/* 周 */
+.phase{margin-bottom:1.6rem}
+.phase-h{display:flex;align-items:baseline;gap:.7rem;flex-wrap:wrap;margin-bottom:.8rem}
+.phase-h h3{font-size:1rem}
+.phase-h em{font:400 .72rem/1 var(--font-m);color:var(--muted);font-style:normal}
+.wk{background:var(--surface);border:1px solid var(--line);border-radius:11px;margin-bottom:.7rem;overflow:hidden}
+.wk.done{border-color:var(--done)}
+.wk-h{display:flex;gap:.7rem;align-items:center;padding:.75rem .9rem;border-bottom:1px solid var(--line)}
+.wk-h input{width:1.05rem;height:1.05rem;accent-color:var(--done);cursor:pointer;flex:none}
+.wk-n{font:500 .76rem/1 var(--font-m);color:var(--muted);flex:none}
+.wk-t{font-family:var(--font-d);font-weight:600;min-width:0}
+.wk-c{margin-left:auto;font:400 .7rem/1 var(--font-m);color:var(--muted);flex:none}
+.wk-b{padding:.7rem .9rem .9rem}
+.lab{font-size:.88rem;margin:0 0 .5rem}
+.lab b{font-weight:500}
+.gate{font-size:.85rem;padding:.5rem .7rem;background:var(--gate-soft);border-radius:7px;margin-bottom:.7rem}
+.gate b{color:var(--gate)}
+
+/* 资源条目 */
+.res{display:flex;gap:.55rem;align-items:flex-start;padding:.3rem 0;font-size:.88rem;min-width:0}
+.tag{flex:none;font:500 .62rem/1 var(--font-m);padding:.3rem .36rem;border-radius:4px;letter-spacing:.03em;text-transform:uppercase;border:1px solid currentColor}
+.t-pdf{color:var(--k-pdf)} .t-md{color:var(--k-md)} .t-web{color:var(--k-web)}
+.t-slides{color:var(--k-slides)} .t-video{color:var(--k-video)} .t-code{color:var(--k-code)}
+.res-b{min-width:0}
+.res-n{font:400 .76rem/1.5 var(--font-m);color:var(--muted);display:block}
+.res-l{display:inline-flex;gap:.5rem;flex-wrap:wrap;font:400 .72rem/1.5 var(--font-m)}
+
+/* 资源总览 */
+.grp{background:var(--surface);border:1px solid var(--line);border-radius:11px;padding:.9rem 1rem;margin-bottom:.7rem}
+.grp h3{font-size:.92rem;margin-bottom:.1rem}
+.grp .cnt{font:400 .7rem/1 var(--font-m);color:var(--muted)}
+
+/* NotebookLM */
+.nb{background:var(--surface);border:1px solid var(--line);border-radius:11px;padding:1rem;margin-bottom:.7rem}
+.nb h3{font-size:1rem}
+.nb .focus{color:var(--muted);font-size:.86rem;margin:.3rem 0 .7rem}
+.nb-row{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center;margin-bottom:.6rem}
+.nb-row .stat{font-size:.72rem}
+.ok{color:var(--done)}
+footer{padding:2rem 0 2.5rem;margin-top:1.5rem;border-top:1px solid var(--line);color:var(--muted);font-size:.82rem}
+@media (max-width:560px){.bar-t{flex:1 1 100%;margin-right:0}}
+</style>
+</head>
+<body>
+
+<div class="bar"><div class="wrap bar-in">
+  <div class="bar-t">推理工程学习路线<span>本地资源版 · inference engineering</span></div>
+  <div class="stat">周 <b id="s-wk">0</b>/12</div>
+  <div class="stat">资源 <b id="s-res">—</b></div>
+  <button id="copy-all" type="button">复制完整清单</button>
+</div></div>
+
+<div class="wrap">
+  <header class="hero">
+    <h1>路线与它需要的每一份资料</h1>
+    <p>12 周路线，每周列出要用的资源，本地文件和公开网址都给全。页面数据来自 <code>roadmap-sources.json</code>，那个文件也是交给其他 agent 的结构化输入。</p>
+    <div class="warn" id="howto" hidden>
+      <b>请用本地服务器打开。</b> 直接双击 HTML 读不到 <code>roadmap-sources.json</code>，本地资料的链接也点不开。<br>
+      在项目根目录运行 <code>python -m http.server 8778 --bind 127.0.0.1</code>，然后打开
+      <code>http://127.0.0.1:8778/roadmap-local.html</code>
+    </div>
+  </header>
+
+  <section class="blk">
+    <h2>给 NotebookLM 的四个笔记本</h2>
+    <p class="sub">NotebookLM 单个笔记本的来源数量有上限（随套餐不同）。按阶段拆成四个，既避开上限，每个笔记本的问答也更聚焦——混在一起问「什么时候该量化」，它会把生产部署的内容也扯进来。</p>
+    <div id="nbs"></div>
+  </section>
+
+  <section class="blk">
+    <h2>按周</h2>
+    <p class="sub">勾选记录进度，存在这台设备的浏览器里。每周列的是这一周真正要翻的资料。</p>
+    <div id="weeks"></div>
+  </section>
+
+  <section class="blk">
+    <h2>资源总览</h2>
+    <p class="sub">全部资源按类别分组。<b>本地</b> 指项目目录里已经下好的文件，<b>原版</b> 是公开网址。</p>
+    <div id="groups"></div>
+  </section>
+
+  <footer>
+    <p>路线说明见 <a href="tutorial/read.html?src=ROADMAP.md">ROADMAP.md</a>，书籍清单见 <a href="tutorial/read.html?src=books%2FREADME.md">books/README.md</a>，论文阅读顺序见 <a href="tutorial/read.html?src=papers%2FREADME.md">papers/README.md</a>。</p>
+    <p style="margin-top:.4rem">交给执行 agent 建 NotebookLM 笔记本：把 <a href="tutorial/read.html?src=ANTIGRAVITY.md">ANTIGRAVITY.md</a> 和 <a href="roadmap-sources.json">roadmap-sources.json</a> 一起给它。</p>
+    <p id="meta" style="margin-top:.5rem;font-family:var(--font-m);font-size:.72rem"></p>
+  </footer>
+</div>
+
+<script>
+const KEY="ie-roadmap-local-v1";
+let D=null, state={};
+try{ state=JSON.parse(localStorage.getItem(KEY)||"{}")||{}; }catch(e){ state={}; }
+const save=()=>{ try{ localStorage.setItem(KEY,JSON.stringify(state)); }catch(e){} };
+const esc=s=>String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+const KIND={pdf:"pdf",md:"md",web:"web",slides:"slides",video:"video",code:"code"};
+
+const localHref=p=>{
+  if(!p) return null;
+  let q = p.endsWith("/") ? p+"index.mdx" : p;
+  return /\.(md|mdx)$/i.test(q) ? "tutorial/read.html?src="+encodeURIComponent(q) : q;
+};
+const localLabel=p=>(/\.(md|mdx)$/i.test(p.endsWith("/")?p+"index.mdx":p)?"阅读":"本地");
+function resHTML(id){
+  const r=D.sources[id]; if(!r) return `<li class="res"><span class="res-b">缺失来源：${esc(id)}</span></li>`;
+  const k=KIND[r.kind]||"web";
+  const links=[];
+  if(r.local) links.push(`<a href="${esc(localHref(r.local))}">${localLabel(r.local)}</a>`);
+  if(r.url)   links.push(`<a href="${esc(r.url)}" target="_blank" rel="noopener">原版</a>`);
+  return `<li class="res">
+    <span class="tag t-${k}">${k}</span>
+    <span class="res-b"><b>${esc(r.title)}</b>
+      <span class="res-l">${links.join("")}</span>
+      ${r.note?`<span class="res-n">${esc(r.note)}</span>`:""}
+    </span></li>`;
+}
+
+function render(){
+  // NotebookLM
+  document.getElementById("nbs").innerHTML=D.notebooks.map(nb=>{
+    const urls=nb.sources.filter(i=>D.sources[i]&&D.sources[i].url&&D.sources[i].nb!=="upload");
+    const ups =nb.sources.filter(i=>D.sources[i]&&D.sources[i].nb==="upload");
+    return `<div class="nb">
+      <h3>${esc(nb.title)}</h3>
+      <p class="focus">第 ${nb.weeks.join(" / ")} 周 · ${esc(nb.focus)}</p>
+      <div class="nb-row">
+        <span class="stat">共 <b>${nb.sources.length}</b> 份</span>
+        <span class="stat">网址 <b>${urls.length}</b></span>
+        <span class="stat">本地待上传 <b>${ups.length}</b></span>
+        <button type="button" data-cp="url" data-nb="${nb.id}">复制网址</button>
+        <button type="button" data-cp="file" data-nb="${nb.id}">复制文件路径</button>
+      </div>
+      <ul>${nb.sources.map(resHTML).join("")}</ul>
+    </div>`;
+  }).join("");
+
+  // 周
+  document.getElementById("weeks").innerHTML=D.phases.map(p=>{
+    const ws=D.weeks.filter(w=>w.phase===p.id);
+    return `<div class="phase">
+      <div class="phase-h"><h3>${esc(p.name)}</h3><em>W${ws[0].n}–W${ws[ws.length-1].n}</em></div>
+      ${p.note?`<p class="sub" style="margin:-.4rem 0 .7rem">${esc(p.note)}</p>`:""}
+      ${ws.map(w=>`<article class="wk${state["w"+w.n]?" done":""}" data-w="${w.n}">
+        <div class="wk-h">
+          <input type="checkbox" id="cw${w.n}" data-w="${w.n}"${state["w"+w.n]?" checked":""}>
+          <span class="wk-n">${String(w.n).padStart(2,"0")}</span>
+          <label class="wk-t" for="cw${w.n}">${esc(w.title)}</label>
+          <span class="wk-c">${w.sources.length} 份资料</span>
+        </div>
+        <div class="wk-b">
+          <p class="lab"><b>做：</b>${esc(w.do)}</p>
+          <p class="gate"><b>过关：</b>${esc(w.gate)}</p>
+          <ul>${w.sources.map(resHTML).join("")}</ul>
+        </div>
+      </article>`).join("")}
+    </div>`;
+  }).join("");
+
+  // 总览
+  const groups={};
+  Object.keys(D.sources).forEach(id=>{ const g=D.sources[id].group||"其他"; (groups[g]=groups[g]||[]).push(id); });
+  document.getElementById("groups").innerHTML=Object.keys(groups).map(g=>
+    `<div class="grp"><h3>${esc(g)}</h3><span class="cnt">${groups[g].length} 份</span>
+     <ul style="margin-top:.5rem">${groups[g].map(resHTML).join("")}</ul></div>`).join("");
+
+  document.getElementById("s-res").textContent=Object.keys(D.sources).length;
+  document.getElementById("meta").textContent=`${D.meta.title} v${D.meta.version} · 生成于 ${D.meta.generated}`;
+  sync();
+}
+
+function sync(){
+  let n=0;
+  D.weeks.forEach(w=>{
+    const on=!!state["w"+w.n]; if(on) n++;
+    const el=document.querySelector(`.wk[data-w="${w.n}"]`); if(el) el.classList.toggle("done",on);
+  });
+  document.getElementById("s-wk").textContent=n;
+}
+
+function lines(nbId,mode){
+  const nb=D.notebooks.find(x=>x.id===nbId);
+  const ids=nb?nb.sources:Object.keys(D.sources);
+  return ids.map(i=>D.sources[i]).filter(Boolean).filter(r=>
+    mode==="url" ? (r.url&&r.nb!=="upload") : (mode==="file" ? r.nb==="upload" : true)
+  ).map(r=> mode==="url" ? r.url : (r.local||r.url)).join("\n");
+}
+
+function copy(text,btn){
+  const done=()=>{ const t=btn.textContent; btn.textContent="已复制"; btn.classList.add("ok");
+    setTimeout(()=>{btn.textContent=t;btn.classList.remove("ok");},1400); };
+  if(navigator.clipboard&&navigator.clipboard.writeText){
+    navigator.clipboard.writeText(text).then(done).catch(()=>fallback(text,btn,done));
+  } else fallback(text,btn,done);
+}
+function fallback(text,btn,done){
+  const ta=document.createElement("textarea"); ta.value=text;
+  ta.style.cssText="position:fixed;opacity:0"; document.body.appendChild(ta); ta.select();
+  try{ document.execCommand("copy"); done(); }catch(e){ btn.textContent="复制失败"; }
+  ta.remove();
+}
+
+document.addEventListener("click",e=>{
+  const b=e.target.closest("button[data-cp]"); if(!b) return;
+  copy(lines(b.dataset.nb,b.dataset.cp),b);
+});
+document.getElementById("copy-all").addEventListener("click",e=>{
+  const rows=Object.keys(D.sources).map(id=>{ const r=D.sources[id];
+    return `${r.title}\t${r.kind}\t${r.nb}\t${r.local||""}\t${r.url||""}`; });
+  copy("标题\t类型\tNotebookLM\t本地路径\t网址\n"+rows.join("\n"),e.target);
+});
+document.addEventListener("change",e=>{
+  const el=e.target; if(!el.dataset||!el.dataset.w) return;
+  if(el.checked) state["w"+el.dataset.w]=1; else delete state["w"+el.dataset.w];
+  save(); sync();
+});
+
+fetch("roadmap-sources.json")
+  .then(r=>{ if(!r.ok) throw new Error(r.status); return r.json(); })
+  .then(j=>{ D=j; render(); })
+  .catch(()=>{ document.getElementById("howto").hidden=false; });
+</script>
+</body>
+</html>

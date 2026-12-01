@@ -1,0 +1,418 @@
+/* 推理工程教程 · 全局样式
+   受保护文件：只有 T-SETUP-* 和 T-CHROME-* 任务能改（PLAN §4）
+   章节需要新样式时写在自己文件的 <style> 里，并在 TODO 的「待收编」留条目 */
+
+:root{
+  /* 界面 */
+  --bg:#f6f7f9; --surface:#fff; --surface-2:#eef1f5; --fg:#111622; --muted:#5c6675;
+  --line:#dde2ea; --accent:#2a55c8; --accent-soft:#e8edfb;
+  --gate:#9a6206; --gate-soft:#fdf3e2; --done:#1a7a4c; --done-soft:#e5f3ec;
+  --warn-soft:#fdf3e2;
+
+  /* 图表 token —— SVG 里只许用这些，不许写死 hex（PLAN §7.1） */
+  --fig-ink:#111622; --fig-muted:#5c6675; --fig-line:#c9d1dd; --fig-surface:#eef1f5;
+  --fig-a:#2a55c8; --fig-b:#b3412e; --fig-c:#6b4bb8;
+  --fig-good:#1a7a4c; --fig-warn:#9a6206; --fig-bad:#b3412e;
+
+  --font-d:"Space Grotesk","IBM Plex Sans",system-ui,sans-serif;
+  --font-b:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;
+  --font-m:"IBM Plex Mono",ui-monospace,Consolas,monospace;
+  color-scheme:light;
+}
+@media (prefers-color-scheme:dark){ :root:not([data-theme="light"]){
+  --bg:#0e1116; --surface:#161a21; --surface-2:#1d222b; --fg:#e4e8ef; --muted:#95a0b0;
+  --line:#262d38; --accent:#7295f7; --accent-soft:#1a2340;
+  --gate:#d79b3c; --gate-soft:#2a2113; --done:#4cc289; --done-soft:#12291e;
+  --warn-soft:#2a2113;
+  --fig-ink:#e4e8ef; --fig-muted:#95a0b0; --fig-line:#3a4452; --fig-surface:#1d222b;
+  --fig-a:#7295f7; --fig-b:#e8775f; --fig-c:#a98ae8;
+  --fig-good:#4cc289; --fig-warn:#d79b3c; --fig-bad:#e8775f;
+  color-scheme:dark;
+}}
+:root[data-theme="dark"]{
+  --bg:#0e1116; --surface:#161a21; --surface-2:#1d222b; --fg:#e4e8ef; --muted:#95a0b0;
+  --line:#262d38; --accent:#7295f7; --accent-soft:#1a2340;
+  --gate:#d79b3c; --gate-soft:#2a2113; --done:#4cc289; --done-soft:#12291e;
+  --warn-soft:#2a2113;
+  --fig-ink:#e4e8ef; --fig-muted:#95a0b0; --fig-line:#3a4452; --fig-surface:#1d222b;
+  --fig-a:#7295f7; --fig-b:#e8775f; --fig-c:#a98ae8;
+  --fig-good:#4cc289; --fig-warn:#d79b3c; --fig-bad:#e8775f;
+  color-scheme:dark;
+}
+
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.75 var(--font-b);-webkit-font-smoothing:antialiased}
+h1,h2,h3,h4{font-family:var(--font-d);margin:0;line-height:1.3;text-wrap:balance}
+p{margin:0 0 1rem}
+a{color:var(--accent)}
+ul,ol{margin:0 0 1rem;padding-left:1.3rem}
+li{margin-bottom:.3rem}
+code{font-family:var(--font-m);font-size:.85em;background:var(--surface-2);padding:.1em .35em;border-radius:4px}
+hr{border:0;border-top:1px solid var(--line);margin:2rem 0}
+button{font:500 .78rem/1 var(--font-m);color:var(--muted);background:none;border:1px solid var(--line);border-radius:6px;padding:.5rem .7rem;cursor:pointer}
+button:hover:not(:disabled){color:var(--fg);border-color:var(--muted)}
+button:disabled{opacity:.45;cursor:not-allowed}
+button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.wrap{max-width:46rem;margin:0 auto;padding:0 16px}
+.wide{max-width:64rem}
+
+/* ── 导航 ── */
+#site-nav{position:sticky;top:0;z-index:20;background:var(--surface);border-bottom:1px solid var(--line)}
+.nav-in{display:flex;align-items:center;gap:.9rem;flex-wrap:wrap;padding:.6rem 16px;max-width:64rem;margin:0 auto}
+.nav-home{font-family:var(--font-d);font-weight:600;font-size:.92rem;text-decoration:none;color:var(--fg)}
+.nav-ch{font:400 .74rem/1 var(--font-m);color:var(--muted);margin-right:auto}
+.nav-meter{flex:1 1 6rem;min-width:5rem;max-width:12rem;height:5px;background:var(--surface-2);border-radius:99px;overflow:hidden}
+.nav-meter i{display:block;height:100%;width:0;background:var(--accent);transition:width .3s}
+.nav-pct{font:400 .74rem/1 var(--font-m);color:var(--muted)}
+
+/* ── 章头 ── */
+.chapter{padding-bottom:4rem}
+.ch-head{padding:2.5rem 0 1.2rem}
+.ch-kicker{font:500 .72rem/1 var(--font-m);letter-spacing:.12em;text-transform:uppercase;color:var(--muted);margin:0 0 .6rem}
+.ch-head h1{font-size:clamp(1.8rem,5vw,2.5rem);letter-spacing:-.02em}
+.ch-question{margin:.9rem 0 0;font-size:1.05rem;color:var(--muted);border-left:3px solid var(--accent);padding-left:.9rem}
+
+/* ── 本章依据（§9.2） ── */
+/* .apx-card / .apx-gate 和 .s-basis / .s-limits 长得一样，但**不带八段眉标**。
+   附录不是章节：给「第 1 步：按实验需要选卡」盖一个「机制」、
+   给「ENV.md 模板」盖一个「源头」，纯属误导（第 5 轮）。 */
+.s-basis,.apx-card{background:var(--surface);border:1px solid var(--line);border-radius:11px;padding:1.1rem 1.2rem;margin-bottom:2rem}
+.s-basis h2,.apx-card h2{font-size:.95rem;margin-bottom:.6rem}
+.s-basis ul,.apx-card ul{list-style:none;padding:0;margin:0 0 .7rem;font-size:.92rem}
+.s-basis li,.apx-card li{padding:.25rem 0;border-top:1px solid var(--line)}
+.s-basis li:first-child,.apx-card li:first-child{border-top:0}
+.basis-note{margin:0;font:400 .8rem/1.6 var(--font-m);color:var(--muted)}
+
+/* ── 八段 ── */
+/* 附录 E 的 section 去掉 s-* 类之后就匹配不到这条了，段落间距归零（第 6 轮）。 */
+.chapter section{margin-bottom:2.5rem}
+.chapter section>h2{font-size:1.3rem;margin-bottom:.9rem;letter-spacing:-.01em}
+.chapter section>h2::before{font:500 .68rem/1 var(--font-m);letter-spacing:.1em;text-transform:uppercase;
+  color:var(--muted);display:block;margin-bottom:.35rem}
+.s-scene>h2::before{content:"场景"}
+.s-mech>h2::before{content:"机制"}
+.s-quant>h2::before{content:"定量"}
+.s-tradeoff>h2::before{content:"trade-off"}
+.s-limits>h2::before{content:"失效边界"}
+.s-lab>h2::before{content:"动手"}
+.s-source>h2::before{content:"源头"}
+.s-feynman>h2::before{content:"费曼"}
+.s-limits,.apx-gate{background:var(--surface);border:1px solid var(--line);border-left:3px solid var(--gate);border-radius:0 11px 11px 0;padding:1.2rem 1.2rem .4rem}
+
+/* 论断标记（§9.1） */
+.mk{font:500 .68rem/1 var(--font-m);padding:.18em .36em;border-radius:4px;vertical-align:.1em;white-space:nowrap;text-decoration:none}
+.mk-src{background:var(--accent-soft);color:var(--accent)}
+.mk-calc{background:var(--done-soft);color:var(--done)}
+.mk-judge{background:var(--gate-soft);color:var(--gate)}
+.est{font-family:var(--font-m);color:var(--muted)}
+
+/* 误解 / 决策 */
+aside.misconception,aside.decision{background:var(--surface);border:1px solid var(--line);border-radius:11px;padding:1rem 1.1rem;margin:1.5rem 0}
+aside.misconception{border-left:3px solid var(--fig-b)}
+aside.decision{border-left:3px solid var(--accent)}
+aside h3{font-size:.95rem;margin-bottom:.5rem}
+aside p:last-child,aside ul:last-child{margin-bottom:0}
+
+/* 公式块 */
+.calc{background:var(--surface-2);border-radius:9px;padding:.9rem 1.1rem;margin:1.2rem 0;
+  font-family:var(--font-m);font-size:.88rem;line-height:1.9;overflow-x:auto}
+.calc b{color:var(--accent);font-weight:500}
+
+/* ── 图（§7） ── */
+figure.fig{margin:1.8rem 0;background:var(--surface);border:1px solid var(--line);border-radius:11px;padding:1.1rem}
+figure.fig svg{display:block;width:100%;height:auto;max-width:100%}
+/* 窄屏下不让图无限缩小：viewBox 是 720 宽，缩到手机宽度时图内 10.5 的字
+   实测只剩 4–5 px，根本读不了（T-REV-3 实测：400px 视口下最小渲染 4.4 px）。
+   所以给**所有**图加下限并让容器横向滚动，不只是原先那几张 .fig-scroll。 */
+figure.fig{overflow-x:auto;-webkit-overflow-scrolling:touch}
+/* 2026-11-29（第 4 轮）：这条下限原先只写在 @media (max-width:560px) 里，
+   于是 561–709px（横屏手机、小平板、分屏）落在两边的保护之外——
+   561px 时图宽跌到约 492px，10.5 号字只渲染出 7.2px，又跌破了 9px 的承诺。
+   下限改成无条件生效：40rem≈640px，正好是 audit.py 里 FIG_RENDER_W 的取值，
+   宽屏下正文栏约 667px 比它宽，所以桌面不会因此出现横向滚动。 */
+figure.fig svg{min-width:40rem}
+figure.fig figcaption{margin-top:.9rem;font-size:.88rem;color:var(--muted);border-top:1px solid var(--line);padding-top:.7rem}
+figure.fig figcaption b{color:var(--fg);font-weight:500;font-family:var(--font-m);font-size:.8rem;margin-right:.4rem}
+.fig-read{display:block;margin-top:.35rem}
+.fig-scroll{overflow-x:auto}
+
+/* ── 动手（§8.6 要求标平台/显存/耗时） ── */
+.lab-meta{display:flex;gap:.45rem;flex-wrap:wrap;margin-bottom:1rem}
+.lab-meta span{font:500 .7rem/1 var(--font-m);padding:.4rem .5rem;border-radius:5px;background:var(--surface-2);color:var(--muted)}
+.lab-meta .plat{background:var(--accent-soft);color:var(--accent)}
+.track{background:var(--surface);border:1px solid var(--line);border-radius:11px;padding:1rem 1.1rem;margin-bottom:1rem}
+.track h3{font-size:.95rem;margin-bottom:.5rem}
+.track h3 em{font-style:normal;font:400 .72rem/1 var(--font-m);color:var(--muted);margin-left:.4rem}
+.verify{border-left:3px solid var(--done);padding-left:.9rem;margin:1.2rem 0;font-size:.95rem}
+.verify b{color:var(--done)}
+pre{background:var(--surface-2);border-radius:9px;padding:.9rem 1.1rem;overflow-x:auto;
+  font-family:var(--font-m);font-size:.84rem;line-height:1.7;margin:1rem 0}
+pre code{background:none;padding:0;font-size:1em}
+
+/* ── 源头 ── */
+.s-source ul{list-style:none;padding:0;font-size:.95rem}
+.s-source li{padding:.45rem 0;border-top:1px solid var(--line)}
+.s-source li:first-child{border-top:0}
+/* .why 原先只挂在 .s-source 下，附录 E 去掉那个类之后，三条「相关页面」的
+   说明文字直接和链接挤在同一行（第 6 轮）。改成不限定祖先。 */
+.why{display:block;color:var(--muted);font-size:.86rem}
+
+/* ── 费曼（§10） ── */
+.fey{background:var(--surface);border:1px solid var(--line);border-radius:11px;padding:1.1rem;margin-bottom:1.1rem}
+.fey-q{margin:0 0 .8rem;font-size:.97rem}
+.fey-q b{color:var(--accent)}
+.fey-ban{display:inline-flex;gap:.3rem;flex-wrap:wrap;vertical-align:middle}
+.fey-ban code{background:var(--gate-soft);color:var(--gate);text-decoration:line-through}
+.fey textarea{width:100%;min-height:7rem;resize:vertical;padding:.8rem;border:1px solid var(--line);
+  border-radius:8px;background:var(--bg);color:var(--fg);font:400 .95rem/1.7 var(--font-b)}
+.fey-bar{display:flex;align-items:center;gap:.7rem;margin-top:.6rem;flex-wrap:wrap}
+.fey-count{font:400 .74rem/1 var(--font-m);color:var(--muted);margin-right:auto}
+.fey-count.ok{color:var(--done)}
+.fey-ref{margin-top:.9rem;padding:.9rem 1rem;background:var(--surface-2);border-radius:9px;font-size:.95rem}
+.fey-ref p:last-child{margin-bottom:0}
+.fey-ref::before{content:"一种讲法 —— 你的讲法可以不同";display:block;font:500 .7rem/1 var(--font-m);
+  letter-spacing:.06em;color:var(--muted);margin-bottom:.6rem}
+
+/* ── widget 挂载点（§8.2） ── */
+[data-widget]{background:var(--surface);border:1px solid var(--line);border-radius:11px;padding:1.1rem;margin:1.5rem 0}
+.w-head{font-family:var(--font-d);font-weight:600;font-size:.95rem;margin-bottom:.2rem}
+.w-sub{font-size:.85rem;color:var(--muted);margin-bottom:.9rem}
+.w-row{display:flex;align-items:center;gap:.7rem;flex-wrap:wrap;margin-bottom:.6rem}
+.w-row label{font:400 .78rem/1 var(--font-m);color:var(--muted);min-width:6rem}
+.w-row input[type=range]{flex:1 1 8rem;min-width:6rem;accent-color:var(--accent)}
+.w-out{font:500 .85rem/1 var(--font-m);font-variant-numeric:tabular-nums;color:var(--fg);min-width:5rem;text-align:right}
+.w-miss{font-size:.88rem;color:var(--muted)}
+
+/* ── 内联摘录（app/excerpt.js） ── */
+.excerpt{background:var(--surface-2);border-left:3px solid var(--accent);border-radius:0 10px 10px 0;
+  padding:.9rem 1.1rem;margin:1.4rem 0}
+.ex-head{font:500 .78rem/1.5 var(--font-m);color:var(--accent)}
+.ex-head .ex-sec{color:var(--muted)}
+.ex-body{font-size:.95rem;margin-top:.5rem}
+.ex-body p:last-child{margin-bottom:0}
+.ex-foot{margin-top:.7rem;font:500 .76rem/1 var(--font-m);display:flex;gap:1rem;flex-wrap:wrap}
+.ex-foot a{text-decoration:none}
+
+/* ── 下一章预告（不带段标签） ── */
+.ch-next{background:var(--surface-2);border-radius:11px;padding:1.1rem 1.2rem;margin-bottom:0}
+.ch-next h2{font-size:1.05rem;margin-bottom:.5rem}
+.ch-next p:last-child{margin-bottom:0}
+
+/* ── 章尾翻页 ── */
+.ch-foot{display:flex;gap:.7rem;flex-wrap:wrap;align-items:center;border-top:1px solid var(--line);padding-top:1.5rem;margin-top:2rem}
+.ch-foot a{font:500 .85rem/1 var(--font-m);text-decoration:none;border:1px solid var(--line);border-radius:7px;padding:.6rem .8rem}
+.ch-foot .done-btn{margin-left:auto}
+.ch-foot .done-btn.is-done{color:var(--done);border-color:var(--done)}
+
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+@media (max-width:560px){
+  body{font-size:15px}
+  .nav-ch{flex:1 1 100%;margin-right:0;order:9}
+}
+
+/* ══ 附录共用（T-CHROME-1：原先散在 ch/E-cloud-setup.html 的页内 <style> 里） ══ */
+.apx-table{width:100%;border-collapse:collapse;font-size:.88rem;margin:1rem 0}
+.apx-table th,.apx-table td{border:1px solid var(--line);padding:.5rem .6rem;text-align:left;vertical-align:top}
+.apx-table th{background:var(--surface-2);font:600 .82rem/1.5 var(--font-m);color:var(--muted);white-space:nowrap}
+.apx-table td code{font-size:.84em;word-break:break-word}
+.apx-table tr:nth-child(even) td{background:var(--surface)}
+.apx-scroll{overflow-x:auto;-webkit-overflow-scrolling:touch}
+.chk{font:600 .78rem/1 var(--font-m);white-space:nowrap}
+.chk-ok{color:var(--done)}
+.chk-warn{color:var(--gate)}
+.chk-fix{color:var(--fig-bad)}
+.apx-box{background:var(--surface);border:1px solid var(--line);border-left:3px solid var(--accent);
+  border-radius:0 11px 11px 0;padding:1rem 1.1rem;margin:1.5rem 0}
+.apx-box.warn{border-left-color:var(--fig-warn)}
+.apx-box.bad{border-left-color:var(--fig-bad)}
+.apx-box h3{font:600 .95rem/1.4 var(--font-d);margin:0 0 .5rem}
+.apx-box p:last-child,.apx-box ul:last-child,.apx-box ol:last-child{margin-bottom:0}
+.step-list{counter-reset:s;list-style:none;padding:0;margin:1rem 0}
+.step-list li{position:relative;padding:.1rem 0 1rem 2.4rem;counter-increment:s}
+.step-list li::before{content:counter(s);position:absolute;left:0;top:0;width:1.7rem;height:1.7rem;
+  border-radius:50%;background:var(--accent-soft);color:var(--accent);
+  font:600 .82rem/1.7rem var(--font-m);text-align:center}
+.step-list li:last-child{padding-bottom:0}
+
+/* ── 附录工具条（搜索 / 筛选 / 开关） ── */
+.apx-bar{display:flex;gap:.6rem;flex-wrap:wrap;align-items:center;background:var(--surface-2);
+  border-radius:11px;padding:.8rem .9rem;margin:1.2rem 0;
+  /* #site-nav 是 sticky top:0 / z-index:20，这条也写 top:0 的话就钻到顶栏下面
+     被整条盖住、点不着（第 4 轮）。--navh 由 tutorial.js 实测顶栏高度后写入。 */
+  position:sticky;top:var(--navh,2.6rem);z-index:5}
+.apx-bar input[type=search],.apx-bar select{font:500 .85rem/1 var(--font-b);padding:.5rem .6rem;
+  border:1px solid var(--line);border-radius:7px;background:var(--surface);color:var(--fg)}
+.apx-bar input[type=search]{flex:1 1 12rem;min-width:8rem}
+.apx-bar label{font:500 .82rem/1 var(--font-m);color:var(--muted);display:flex;gap:.35rem;align-items:center}
+.apx-bar .count{font:600 .8rem/1 var(--font-m);color:var(--muted);margin-left:auto}
+.apx-letters{display:flex;flex-wrap:wrap;gap:.3rem;margin:.6rem 0 1.4rem}
+.apx-letters a{font:600 .78rem/1 var(--font-m);text-decoration:none;border:1px solid var(--line);
+  border-radius:5px;padding:.35rem .45rem;color:var(--muted)}
+.apx-letters a.on{color:var(--accent);border-color:var(--accent)}
+.gloss-g{margin:1.8rem 0}
+.gloss-g>h3{font:600 1.3rem/1 var(--font-d);color:var(--accent);border-bottom:1px solid var(--line);
+  padding-bottom:.35rem;margin-bottom:.8rem}
+.gloss-i{padding:.7rem 0;border-bottom:1px solid var(--line)}
+.gloss-i:last-child{border-bottom:0}
+.gloss-t{font:600 .98rem/1.4 var(--font-b)}
+.gloss-t .cn{color:var(--muted);font-weight:500;margin-left:.5rem}
+.gloss-d{font-size:.9rem;margin:.25rem 0 0}
+.gloss-w{font-size:.85rem;color:var(--muted);margin:.2rem 0 0}
+.gloss-m{font:500 .76rem/1 var(--font-m);margin-top:.35rem;display:flex;gap:.5rem;flex-wrap:wrap}
+.gloss-m a{text-decoration:none;border:1px solid var(--line);border-radius:5px;padding:.25rem .4rem}
+.gloss-m .tag{color:var(--muted)}
+.gloss-m .tag-dup{color:var(--gate)}
+
+/* ── 费曼总表（可打印） ── */
+.fey-sheet{margin:2rem 0}
+.fey-sheet h3{font:600 1.15rem/1.4 var(--font-d);margin:2rem 0 .3rem}
+.fey-sheet h3 a{font:500 .78rem/1 var(--font-m);margin-left:.6rem;text-decoration:none}
+.fey-item{border:1px solid var(--line);border-radius:11px;padding:1rem 1.1rem;margin:.9rem 0;
+  background:var(--surface);break-inside:avoid}
+.fey-item .lvl{font:600 .76rem/1 var(--font-m);color:var(--accent);text-transform:uppercase}
+.fey-item .q{margin:.4rem 0 .6rem}
+.fey-item .mine{background:var(--accent-soft);border-radius:7px;padding:.6rem .7rem;font-size:.88rem;
+  white-space:pre-wrap;margin:.6rem 0 0}
+.fey-item .mine em{font:500 .76rem/1 var(--font-m);color:var(--muted);display:block;margin-bottom:.3rem;font-style:normal}
+.fey-item .ref{border-top:1px dashed var(--line);margin-top:.7rem;padding-top:.6rem;font-size:.9rem}
+.fey-blank{height:5.5rem;border:1px dashed var(--line);border-radius:7px;margin-top:.6rem}
+@media print{
+  /* .noprint 原先限定在 .fey-sheet 内，而附录 D 的「打印这一页」按钮在 .apx-box 里，
+     结果按钮被一起印到纸上（第 4 轮）。 */
+  /* .apx-box 整块也要藏：只藏里面那个按钮的话，附录 D 第 3 条会印成
+     「当打印稿——直接 ，打印时会自动隐藏…」这种带窟窿的残句（第 6 轮）。 */
+  #site-nav,.apx-bar,.apx-letters,.ch-foot,.ch-next,.apx-box,.noprint{display:none!important}
+  body{background:#fff;font-size:11.5pt}
+  .fey-item{break-inside:avoid;border-color:#999}
+  a{text-decoration:none;color:#000}
+}
+
+/* ══ Markdown + KaTeX 阅读器与内联摘录共用样式（app/md.js + read.html + excerpt.js） ══ */
+.md-body{font-size:1rem;line-height:1.85;overflow-wrap:break-word}
+.ex-body.md-body{font-size:.95rem;line-height:1.75}
+.md-body h1{font-size:1.65rem;margin:2rem 0 .85rem}
+.md-body h2{font-size:1.32rem;margin:2.1rem 0 .75rem;padding-top:.65rem;border-top:1px solid var(--line)}
+.md-body h3{font-size:1.12rem;margin:1.55rem 0 .55rem}
+.md-body h4{font-size:1rem;margin:1.25rem 0 .45rem;color:var(--muted)}
+.md-body>h1:first-child,.md-body>h2:first-child,.md-body>h3:first-child{margin-top:.3rem;border-top:0;padding-top:0}
+.md-body ul,.md-body ol{margin:.4rem 0 1.05rem;padding-left:1.5rem}
+.md-body li{margin:.32rem 0}
+.md-body li>p{margin:0 0 .55rem}
+.md-body li>p:last-child{margin-bottom:0}
+.md-body li>ul,.md-body li>ol{margin:.3rem 0 .4rem}
+.md-body li.md-task-item{list-style:none;margin-left:-1.25rem}
+.md-body .md-task-cb{vertical-align:middle;margin-right:.35rem;accent-color:var(--accent)}
+.md-body blockquote{border-left:3px solid var(--accent);background:var(--surface-2);border-radius:0 8px 8px 0;
+  margin:1.1rem 0;padding:.65rem 1rem;color:var(--muted)}
+.md-body blockquote p:last-child{margin-bottom:0}
+.md-body pre{background:var(--surface-2);border:1px solid var(--line);border-radius:9px;
+  padding:.9rem 1.05rem;overflow-x:auto;font-family:var(--font-m);font-size:.84rem;line-height:1.65;margin:1.1rem 0}
+.md-body pre code{background:none;padding:0;font-size:1em}
+.md-body img{max-width:100%;height:auto;border-radius:8px}
+.md-body .img-small{max-width:500px;display:block;margin-left:auto;margin-right:auto}
+.md-body :target{background:var(--accent-soft);border-radius:6px;padding:.15rem .35rem;margin:0 -.35rem}
+
+/* 数学公式（KaTeX） */
+.md-math-block{margin:1.15rem 0;padding:.35rem .25rem;overflow-x:auto;overflow-y:hidden;-webkit-overflow-scrolling:touch}
+.md-math-block .katex-display{margin:0}
+.md-math-inline .katex{font-size:1.04em}
+.md-math-fallback{background:var(--surface-2);border-radius:8px;padding:.5rem .7rem}
+
+/* 表格 */
+.md-tablewrap{overflow-x:auto;-webkit-overflow-scrolling:touch;margin:1.15rem 0}
+.md-body table{border-collapse:collapse;font-size:.92rem;min-width:20rem;width:100%}
+.md-body th,.md-body td{border:1px solid var(--line);padding:.48rem .72rem;text-align:left;vertical-align:top}
+.md-body th{background:var(--surface-2);font-weight:600}
+.md-body tbody tr:nth-child(even) td{background:var(--surface)}
+
+/* 图注与图（figure.liquid / <figure> / <Diagram /> / plotly iframe） */
+.md-body figure,.md-body .md-figure{margin:1.45rem 0;padding:.85rem;background:var(--surface);
+  border:1px solid var(--line);border-radius:11px;text-align:center}
+.md-body figure img,.md-body .md-figure img{display:block;margin:0 auto;max-width:100%;height:auto}
+.md-body figcaption{margin-top:.75rem;padding-top:.6rem;border-top:1px solid var(--line);
+  font-size:.87rem;line-height:1.65;color:var(--muted);text-align:left}
+.md-diagram{display:block;text-align:center;margin:1rem 0}
+.md-diagram img{max-width:100%;height:auto}
+.md-diagram .md-img-dark{display:none}
+.md-body figure.plotly-embed iframe{display:block;width:100%;aspect-ratio:16/10;min-height:360px;max-height:540px;border:0;border-radius:6px}
+@media (prefers-color-scheme:dark){
+  :root:not([data-theme="light"]) .md-diagram .md-img-light{display:none}
+  :root:not([data-theme="light"]) .md-diagram .md-img-dark{display:inline-block}
+  :root:not([data-theme="light"]) .md-figure img{background:#fff;padding:6px}
+}
+:root[data-theme="dark"] .md-diagram .md-img-light{display:none}
+:root[data-theme="dark"] .md-diagram .md-img-dark{display:inline-block}
+:root[data-theme="dark"] .md-figure img{background:#fff;padding:6px}
+
+/* scaling-book 特色块：takeaway / algorithm / announce / next-section */
+.md-body .takeaway{background:var(--accent-soft);border-left:3px solid var(--accent);
+  border-radius:0 9px 9px 0;padding:.85rem 1.05rem;margin:1.2rem 0}
+.md-body .announce{background:var(--gate-soft);border-left:3px solid var(--gate);
+  border-radius:0 9px 9px 0;padding:.85rem 1.05rem;margin:1.2rem 0}
+.md-body .algorithm{background:var(--surface);border:1px dashed var(--line);border-left:3px solid var(--fig-c);
+  border-radius:8px;padding:.95rem 1.1rem;margin:1.2rem 0;font-size:.94rem}
+.md-body .algorithm ol{margin:.3rem 0 .6rem;padding-left:1.5rem}
+.md-body .algorithm li{margin:.2rem 0}
+.md-body .next-section{padding:.9rem 1.1rem;border:1px dashed var(--line);border-radius:9px;margin:1.6rem 0;font-size:1.02rem}
+
+/* 折叠答案（{% details %}） */
+.md-details{background:var(--surface);border:1px solid var(--line);border-radius:10px;margin:1.15rem 0;overflow:hidden}
+.md-details>summary{padding:.75rem 1rem;cursor:pointer;font-weight:500;color:var(--accent);
+  background:var(--surface-2);list-style:none;display:flex;align-items:center;gap:.5rem}
+.md-details>summary::-webkit-details-marker{display:none}
+.md-details>summary::before{content:"▸";font-size:.85em;transition:transform .15s}
+.md-details[open]>summary::before{transform:rotate(90deg)}
+.md-details[open]>summary{border-bottom:1px solid var(--line)}
+.md-details-body{padding:.95rem 1.1rem}
+.md-details-body>:last-child{margin-bottom:0}
+
+/* Docusaurus 告示块（:::note / tip / info / warning / caution / danger） */
+.md-admonition{border:1px solid var(--line);border-left:3px solid var(--accent);border-radius:0 10px 10px 0;
+  background:var(--surface);padding:.85rem 1.05rem;margin:1.2rem 0}
+.md-admonition-title{font:600 .78rem/1.3 var(--font-m);letter-spacing:.06em;text-transform:uppercase;
+  color:var(--accent);margin-bottom:.45rem}
+.md-admonition-tip{border-left-color:var(--done)}
+.md-admonition-tip .md-admonition-title{color:var(--done)}
+.md-admonition-warning,.md-admonition-caution{border-left-color:var(--gate);background:var(--gate-soft)}
+.md-admonition-warning .md-admonition-title,.md-admonition-caution .md-admonition-title{color:var(--gate)}
+.md-admonition-danger{border-left-color:var(--fig-bad)}
+.md-admonition-danger .md-admonition-title{color:var(--fig-bad)}
+.md-admonition-body>:last-child{margin-bottom:0}
+
+/* Docusaurus <Tabs> / <LinkList> / <Features> / <ContactCallout> / <DocCardList /> / 在线组件提示 */
+.md-tabs{border:1px solid var(--line);border-radius:10px;background:var(--surface);margin:1.2rem 0;overflow:hidden}
+.md-tab-bar{display:flex;flex-wrap:wrap;gap:.25rem;padding:.45rem .6rem;background:var(--surface-2);border-bottom:1px solid var(--line)}
+.md-tab-btn{font:500 .8rem/1 var(--font-m);color:var(--muted);background:transparent;border:1px solid transparent;
+  border-radius:6px;padding:.45rem .7rem;cursor:pointer}
+.md-tab-btn:hover{color:var(--fg)}
+.md-tab-btn.is-active{color:var(--accent);background:var(--surface);border-color:var(--line)}
+.md-tab-panel{padding:.9rem 1rem}
+.md-tab-panel>pre:first-child{margin-top:0}
+.md-tab-panel>:last-child{margin-bottom:0}
+
+.md-linklist,.md-cardlist{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:.95rem 1.1rem;margin:1.35rem 0}
+.md-linklist h2,.md-linklist h3{margin-top:0;padding-top:0;border-top:0;font-size:1.05rem}
+.md-cardlist b{display:block;font:600 .82rem/1.4 var(--font-m);color:var(--muted);margin-bottom:.5rem}
+.md-cardlist ul{margin:0;padding-left:1.25rem}
+.md-features,.md-callout{background:var(--surface-2);border:1px solid var(--line);border-radius:10px;padding:.9rem 1.05rem;margin:1.2rem 0}
+.md-features>:last-child,.md-callout>:last-child{margin-bottom:0}
+
+.md-widget-note{background:var(--surface-2);border:1px dashed var(--line);border-radius:9px;
+  padding:.75rem 1rem;margin:1.15rem 0;font-size:.86rem;color:var(--muted)}
+.md-widget-links{display:flex;gap:1rem;flex-wrap:wrap;margin-top:.45rem;font:500 .8rem/1.4 var(--font-m)}
+.md-widget-links a{text-decoration:none}
+
+/* 脚注与引用（<d-footnote> / <d-cite>） */
+.md-fn-sup{font-size:.74em;line-height:0;margin-left:.12rem}
+.md-fn-ref{text-decoration:none;font-family:var(--font-m);font-weight:600;
+  padding:.05em .3em;border-radius:4px;background:var(--accent-soft);color:var(--accent)}
+.md-fn-ref:hover{text-decoration:underline}
+.md-footnotes{margin-top:2.4rem;padding-top:1rem;border-top:1px solid var(--line);font-size:.88rem;color:var(--muted)}
+.md-footnotes h2{font-size:.95rem;border-top:0;padding-top:0;margin:0 0 .65rem;color:var(--muted)}
+.md-footnotes ol{padding-left:1.4rem}
+.md-footnotes li{margin:.45rem 0}
+.md-fn-back{text-decoration:none;margin-left:.3rem;font-family:var(--font-m)}
+.md-cite{font:500 .78em/1 var(--font-m);color:var(--accent);background:var(--accent-soft);
+  padding:.12em .35em;border-radius:4px;text-decoration:none;white-space:nowrap}
+a.md-cite:hover{text-decoration:underline}
+

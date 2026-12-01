@@ -1,0 +1,661 @@
+/* ── Container ── */
+
+.container {
+  border: 1px solid var(--Elements-Twilight-20-70);
+  border-radius: 4px;
+  margin: 1.5rem 0;
+  overflow: hidden;
+}
+
+.header {
+  padding: 1.5rem;
+  background: var(--Elements-Twilight-5-90);
+}
+
+.headerTitle {
+  font-size: 1.25rem;
+  font-weight: 400;
+  letter-spacing: -0.025em;
+  color: var(--Elements-Twilight-100-0);
+}
+
+.headerDesc {
+  margin-top: 0.375rem;
+  font-size: 0.875rem;
+  line-height: 1.5;
+  color: var(--Elements-Twilight-70-20);
+}
+
+.body {
+  padding: 1.5rem;
+}
+
+/* ── Legend ── */
+
+.legend {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+  flex-wrap: wrap;
+  margin-bottom: 1.25rem;
+}
+
+.legendItem {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+  padding: 0.25rem 0.625rem;
+  border: 1px solid var(--Elements-Twilight-20-70);
+  border-radius: 4px;
+  background: var(--Elements-Twilight-0-100);
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--Elements-Twilight-70-20);
+  cursor: pointer;
+  transition: all 150ms ease;
+  font-family: inherit;
+}
+
+.legendItem:hover,
+.legendActive {
+  border-color: var(--Elements-Neb-Ultra);
+  background: var(--Elements-Neb-20-Alpha);
+  color: var(--Elements-Neb-Ultra);
+}
+
+.legendDot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.legendArrow {
+  font-size: 0.75rem;
+  color: var(--Elements-Twilight-60-50);
+}
+
+/* ── Diagram ── */
+
+.diagram {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+/* ── Die (on-chip) ── */
+
+.die {
+  border: 2px dashed #a8a29e;
+  border-radius: 4px;
+  padding: 1rem;
+  background: linear-gradient(180deg, #fafaf9 0%, #f5f5f4 100%);
+}
+
+.dieLabel {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.75rem;
+  font-weight: 400;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #78716c;
+}
+
+.dieLabelChip {
+  display: inline-block;
+  padding: 0.125rem 0.5rem;
+  border-radius: 4px;
+  font-size: 0.625rem;
+  font-weight: 400;
+  background: #e7e5e4;
+  color: #57534e;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+/* ── SMs row ── */
+
+.smsRow {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  gap: 0.75rem;
+  margin-top: 0.75rem;
+  align-items: stretch;
+}
+
+.compactSMsColumn {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+@media (max-width: 860px) {
+  .smsRow {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* ── SM card ── */
+
+.sm {
+  border: 1.5px solid #8b5cf6;
+  border-radius: 4px;
+  padding: 0.75rem;
+  background: #faf5ff;
+  transition:
+    box-shadow 200ms ease,
+    border-color 200ms ease,
+    background-color 200ms ease;
+}
+
+.smHighlight {
+  border-color: #6d28d9;
+  background: #f3e8ff;
+  box-shadow: 0 0 0 3px rgba(139, 92, 246, 0.35);
+}
+
+.smCompact {
+  min-width: 180px;
+}
+
+.smHeader {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  margin-bottom: 0.5rem;
+}
+
+.smTitle {
+  font-size: 0.875rem;
+  font-weight: 400;
+  color: #5b21b6;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.smBadge {
+  font-size: 0.625rem;
+  color: #8b5cf6;
+  font-weight: 500;
+}
+
+/* ── Block ── */
+
+.block {
+  border: 1.5px solid var(--Elements-Neb-Ultra-Super);
+  border-radius: 4px;
+  padding: 0.625rem;
+  background: var(--Elements-Neb-20-Alpha);
+  margin-bottom: 0.5rem;
+  transition:
+    box-shadow 200ms ease,
+    border-color 200ms ease,
+    background-color 200ms ease;
+}
+
+.blockHighlight {
+  border-color: var(--Elements-Neb-Ultra);
+  background: var(--Elements-Neb-30-Alpha);
+  box-shadow: 0 0 0 3px rgba(99, 123, 255, 0.35);
+}
+
+.blockHeader {
+  font-size: 0.8125rem;
+  font-weight: 400;
+  color: var(--Elements-Neb-Ultra);
+  margin-bottom: 0.375rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.blockCollapsed {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  border: 1.5px dashed var(--Elements-Neb-Ultra-Super);
+  border-radius: 4px;
+  padding: 0.5rem 0.625rem;
+  background: #f8faff;
+  margin-bottom: 0.5rem;
+  transition:
+    box-shadow 200ms ease,
+    border-color 200ms ease,
+    background-color 200ms ease;
+}
+
+.blockCollapsedTitle {
+  font-size: 0.75rem;
+  font-weight: 400;
+  color: var(--Elements-Neb-Ultra);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.blockCollapsedNote {
+  font-size: 0.6875rem;
+  color: var(--Elements-Twilight-60-40);
+}
+
+/* ── Warp ── */
+
+.warp {
+  border: 1.5px solid var(--Elements-Neb-Ultra);
+  border-radius: 4px;
+  padding: 0.5rem;
+  background: var(--Elements-Neb-20-Alpha);
+  margin-bottom: 0.375rem;
+  transition:
+    box-shadow 200ms ease,
+    border-color 200ms ease,
+    background-color 200ms ease;
+}
+
+.warpHighlight {
+  border-color: var(--Elements-Neb-Ultra);
+  background: var(--Elements-Neb-30-Alpha);
+  box-shadow: 0 0 0 3px rgba(99, 123, 255, 0.45);
+}
+
+.warpHeader {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  margin-bottom: 0.375rem;
+}
+
+.warpTitle {
+  font-size: 0.75rem;
+  font-weight: 400;
+  color: var(--Elements-Neb-Ultra);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.warpMeta {
+  font-size: 0.625rem;
+  color: var(--Elements-Twilight-60-40);
+}
+
+.warpCollapsed {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  border: 1.5px dashed var(--Elements-Neb-Ultra);
+  border-radius: 4px;
+  padding: 0.375rem 0.5rem;
+  background: var(--Elements-Neb-20-Alpha);
+  margin-bottom: 0.375rem;
+  transition:
+    box-shadow 200ms ease,
+    border-color 200ms ease,
+    background-color 200ms ease;
+}
+
+/* ── Thread grid: 32 cells in 16 columns ── */
+
+.threadGrid {
+  display: grid;
+  grid-template-columns: repeat(16, 1fr);
+  gap: 2px;
+}
+
+@media (max-width: 640px) {
+  .threadGrid {
+    grid-template-columns: repeat(8, 1fr);
+  }
+}
+
+.threadCell {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  aspect-ratio: 1;
+  border-radius: 2px;
+  background: var(--Elements-Neb-30-Alpha);
+  border: 1px solid var(--Elements-Neb-Ultra);
+  color: var(--Elements-Neb-Ultra);
+  font-size: 0.5rem;
+  font-weight: 400;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  transition: all 200ms ease;
+  min-width: 0;
+}
+
+.threadHighlight {
+  background: var(--Elements-Neb-Ultra);
+  border-color: var(--Elements-Neb-Ultra);
+  color: var(--Elements-Twilight-0-100);
+}
+
+/* ── More indicator ── */
+
+.moreIndicator {
+  text-align: center;
+  font-size: 0.6875rem;
+  color: var(--Elements-Twilight-60-50);
+  padding: 0.25rem 0;
+  letter-spacing: 0.01em;
+}
+
+/* ── SM resources ── */
+
+.smResources {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 0.375rem;
+  margin-top: 0.5rem;
+}
+
+@media (max-width: 640px) {
+  .smResources {
+    grid-template-columns: 1fr;
+  }
+}
+
+.resourceCard {
+  border: 1px solid #ddd6fe;
+  border-radius: 4px;
+  padding: 0.375rem 0.5rem;
+  background: #faf5ff;
+}
+
+.resourceTitle {
+  font-size: 0.6875rem;
+  font-weight: 400;
+  color: #5b21b6;
+}
+
+.resourceMeta {
+  font-size: 0.5625rem;
+  color: #7c3aed;
+  margin-top: 0.125rem;
+}
+
+.smResourcesCompact {
+  font-size: 0.625rem;
+  color: #7c3aed;
+  padding: 0.375rem 0.5rem;
+  border: 1px solid #ddd6fe;
+  border-radius: 4px;
+  background: #faf5ff;
+  text-align: center;
+  margin-top: 0.375rem;
+}
+
+/* ── More SMs ── */
+
+.moreSMs {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.375rem;
+  padding: 0 0.5rem;
+}
+
+.moreSMsDots {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.moreSMsDots span {
+  display: block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #a8a29e;
+}
+
+.moreSMsLabel {
+  font-size: 0.625rem;
+  color: #78716c;
+  text-align: center;
+  line-height: 1.4;
+}
+
+/* ── L2 cache ── */
+
+.l2 {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin-top: 0.75rem;
+  border: 1.5px solid #fbbf24;
+  border-radius: 4px;
+  padding: 0.625rem 0.875rem;
+  background: #fefce8;
+  transition:
+    box-shadow 200ms ease,
+    border-color 200ms ease;
+}
+
+.l2Highlight {
+  border-color: #d97706;
+  box-shadow: none;
+}
+
+.l2Title {
+  font-size: 0.8125rem;
+  font-weight: 400;
+  color: var(--Elements-Twilight-70-20);
+  white-space: nowrap;
+}
+
+.l2Meta {
+  font-size: 0.6875rem;
+  color: #a16207;
+}
+
+/* ── Bus separator ── */
+
+.busSeparator {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.5rem 0;
+}
+
+.busLine {
+  flex: 1;
+  height: 1px;
+  background: repeating-linear-gradient(
+    90deg,
+    #d6d3d1 0px,
+    #d6d3d1 4px,
+    transparent 4px,
+    transparent 8px
+  );
+}
+
+.busTag {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  font-size: 0.6875rem;
+  font-weight: 400;
+  color: #78716c;
+  white-space: nowrap;
+}
+
+.busIcon {
+  font-size: 0.875rem;
+}
+
+/* ── HBM (off-chip) ── */
+
+.hbm {
+  border: 1.5px solid #fb923c;
+  border-radius: 4px;
+  padding: 0.875rem;
+  background: #fff7ed;
+  transition:
+    box-shadow 200ms ease,
+    border-color 200ms ease;
+}
+
+.hbmHighlight {
+  border-color: #ea580c;
+  box-shadow: none;
+}
+
+.hbmHeader {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+  margin-bottom: 0.625rem;
+}
+
+.hbmTitle {
+  font-size: 0.875rem;
+  font-weight: 400;
+  color: #9a3412;
+  margin-left: 0.375rem;
+}
+
+.hbmSpec {
+  font-size: 0.6875rem;
+  font-weight: 400;
+  color: #c2410c;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.hbmItems {
+  display: flex;
+  gap: 0.375rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.5rem;
+}
+
+.hbmItem {
+  padding: 0.25rem 0.625rem;
+  border-radius: 4px;
+  background: #fed7aa;
+  color: #9a3412;
+  font-size: 0.6875rem;
+  font-weight: 400;
+}
+
+.hbmNote {
+  font-size: 0.6875rem;
+  color: #9a3412;
+  line-height: 1.5;
+  opacity: 0.8;
+}
+
+/* ── Dark mode ──────────────────────────────────────────────────────────────
+   Light mode keeps the original tinted "circuit board" palette. In dark mode
+   the light fills are swapped for translucent tints of the same hue and the
+   dark hierarchy text is lightened so each level (gray die / purple SM /
+   nebula block / green warp / amber L2 / orange HBM) stays legible. */
+
+:global(html[data-theme='dark']) .die {
+  border-color: #57534e;
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.03) 0%,
+    rgba(255, 255, 255, 0.05) 100%
+  );
+}
+:global(html[data-theme='dark']) .dieLabel {
+  color: #a8a29e;
+}
+:global(html[data-theme='dark']) .dieLabelChip {
+  background: #44403c;
+  color: #d6d3d1;
+}
+
+:global(html[data-theme='dark']) .sm {
+  background: rgba(139, 92, 246, 0.12);
+}
+:global(html[data-theme='dark']) .smTitle {
+  color: #c4b5fd;
+}
+:global(html[data-theme='dark']) .smBadge {
+  color: #a78bfa;
+}
+
+:global(html[data-theme='dark']) .blockCollapsed {
+  background: var(--Elements-Neb-20-Alpha);
+}
+
+:global(html[data-theme='dark']) .warp {
+  background: rgba(99, 123, 255, 0.12);
+}
+:global(html[data-theme='dark']) .warpTitle {
+  color: #a5b4fc;
+}
+:global(html[data-theme='dark']) .warpCollapsed {
+  background: rgba(99, 123, 255, 0.08);
+}
+:global(html[data-theme='dark']) .threadCell {
+  background: rgba(99, 123, 255, 0.15);
+  color: #a5b4fc;
+}
+
+:global(html[data-theme='dark']) .resourceCard,
+:global(html[data-theme='dark']) .smResourcesCompact {
+  border-color: rgba(139, 92, 246, 0.35);
+  background: rgba(139, 92, 246, 0.1);
+}
+:global(html[data-theme='dark']) .resourceTitle {
+  color: #c4b5fd;
+}
+:global(html[data-theme='dark']) .resourceMeta,
+:global(html[data-theme='dark']) .smResourcesCompact {
+  color: #a78bfa;
+}
+
+:global(html[data-theme='dark']) .moreSMsDots span {
+  background: #78716c;
+}
+:global(html[data-theme='dark']) .moreSMsLabel,
+:global(html[data-theme='dark']) .busTag {
+  color: #a8a29e;
+}
+:global(html[data-theme='dark']) .busLine {
+  background: repeating-linear-gradient(
+    90deg,
+    #57534e 0px,
+    #57534e 4px,
+    transparent 4px,
+    transparent 8px
+  );
+}
+
+:global(html[data-theme='dark']) .l2 {
+  background: rgba(251, 191, 36, 0.1);
+}
+:global(html[data-theme='dark']) .l2Meta {
+  color: #fcd34d;
+}
+
+:global(html[data-theme='dark']) .hbm {
+  background: rgba(251, 146, 60, 0.12);
+}
+:global(html[data-theme='dark']) .hbmTitle,
+:global(html[data-theme='dark']) .hbmNote {
+  color: #fdba74;
+}
+:global(html[data-theme='dark']) .hbmSpec {
+  color: #fb923c;
+}
+:global(html[data-theme='dark']) .hbmItem {
+  background: rgba(251, 146, 60, 0.2);
+  color: #fed7aa;
+}
+
+/* Dark-mode highlight states — must come after the dark background rules
+   above so the highlighted fill wins the cascade. */
+:global(html[data-theme='dark']) .smHighlight {
+  background: rgba(139, 92, 246, 0.28);
+  box-shadow: 0 0 0 3px rgba(139, 92, 246, 0.45);
+}
+:global(html[data-theme='dark']) .blockHighlight {
+  background: rgba(99, 123, 255, 0.2);
+  box-shadow: 0 0 0 3px rgba(99, 123, 255, 0.45);
+}
+:global(html[data-theme='dark']) .warpHighlight {
+  background: rgba(99, 123, 255, 0.28);
+  box-shadow: 0 0 0 3px rgba(99, 123, 255, 0.55);
+}

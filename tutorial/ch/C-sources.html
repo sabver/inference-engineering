@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>附录 C · 本地资料索引</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../app/tutorial.css">
+</head>
+<body>
+<nav id="site-nav"></nav>
+
+<main class="chapter wrap" data-ch="C">
+
+<header class="ch-head">
+  <p class="ch-kicker">附录 C</p>
+  <h1>本地资料索引</h1>
+  <p class="ch-question">本附录回答：这份资料被哪几章引用了、引到哪一页，以及反过来——这一章到底靠什么材料立论？</p>
+</header>
+
+<div class="apx-box">
+  <h3>这页是从引用里长出来的</h3>
+  <p>它<b>不是一份手写清单</b>，而是运行时把 15 章正文抓回来、把所有指向本地资料的链接扫一遍得到的结果：
+  Markdown 走 <code>read.html?src=…</code>、PDF 走 <code>…pdf#page=N</code>。所以</p>
+  <ul>
+    <li><b>页码是各章真正引用的那一页</b>，不是我凭记忆列的</li>
+    <li><b>某份资料一次都没被引用，这里就看不到它</b>——那本身就是个信号</li>
+    <li>某一章引用条数特别少，说明它的论断更多靠推导和判断，<b>读它时要更警惕</b></li>
+  </ul>
+  <p>切到「按章节看」那一栏，可以当成<b>每章的依据清单</b>来用。</p>
+</div>
+
+<div class="apx-bar">
+  <input type="search" id="q" placeholder="搜文件名或路径…" autocomplete="off">
+  <select id="view">
+    <option value="src">按资料看（哪几章引了它）</option>
+    <option value="ch">按章节看（这一章引了什么）</option>
+  </select>
+  <select id="kind">
+    <option value="">全部类型</option>
+    <option value="paper">只看论文（papers/）</option>
+    <option value="book">只看书（books/，含 PDF 教材与在线书）</option>
+    <option value="other">只看其他（README、CLOUD.md 这类）</option>
+  </select>
+  <span class="count" id="count">加载中…</span>
+</div>
+
+<div id="out"><p>正在从各章读取引用…</p></div>
+
+<section class="ch-next">
+  <h2>相关</h2>
+  <p>想按「第几周读哪一节」的路径直接读原始资料，去项目根目录的
+  <a href="../../map.html">阅读地图</a>；想看公式去 <a href="B-formulas.html">附录 B</a>。</p>
+</section>
+
+</main>
+
+<script src="../app/toc.js"></script>
+<script src="../app/aggregate.js"></script>
+<script src="../app/tutorial.js"></script>
+<script>
+(function () {
+  "use strict";
+  var out = document.getElementById("out"), qEl = document.getElementById("q"),
+      vEl = document.getElementById("view"), kEl = document.getElementById("kind"),
+      cntEl = document.getElementById("count");
+  var REFS = [];   /* {src, kind, isPdf, ch, file, page, sec, label} */
+
+  /* 类型按**路径**分，不按扩展名猜。原先只看 .pdf 后缀，于是
+     「只看论文 PDF」混进了 books/free/*.pdf 这几本教材，
+     「只看 Markdown 书」混进了 papers/README.md 和 CLOUD.md（第 4 轮）。 */
+  function classify(src) {
+    if (/^papers\//.test(src)) return /\.pdf$/i.test(src) ? "paper" : "other";
+    if (/^books\//.test(src)) return "book";
+    return "other";
+  }
+
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"]/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c];
+    });
+  }
+
+  function parse(href) {
+    /* read.html?src=<项目根相对路径>&sec=<小节>（注意：这是 JS 字符串，
+       而 readerHref 的结果会再过一道 esc()，所以这里必须留裸 &，
+       写成 &amp; 会被二次转义成 &amp;amp;，链接会坏） */
+    var m = /read\.html\?([^"']+)/.exec(href);
+    if (m) {
+      var qs = m[1].replace(/&amp;/g, "&").split("&"), o = {};
+      qs.forEach(function (kv) {
+        var i = kv.indexOf("=");
+        if (i > 0) o[kv.slice(0, i)] = decodeURIComponent(kv.slice(i + 1));
+      });
+      if (!o.src) return null;
+      return { src: o.src, kind: classify(o.src), isPdf: false, sec: o.sec || "", page: "" };
+    }
+    /* ../../books/... 或 ../../papers/....pdf#page=N */
+    var p = /((?:books|papers)\/[^"'#]+)(?:#page=(\d+))?/.exec(href);
+    if (p) return { src: p[1], kind: classify(p[1]), isPdf: /\.pdf$/i.test(p[1]), page: p[2] || "", sec: "" };
+    return null;
+  }
+
+  function shortName(src) {
+    var parts = src.split("/");
+    return parts[parts.length - 1];
+  }
+
+  function readerHref(r) {
+    if (r.isPdf) return "../../" + r.src + (r.page ? "#page=" + r.page : "");
+    return "../read.html?src=" + encodeURIComponent(r.src) + (r.sec ? "&sec=" + encodeURIComponent(r.sec) : "");
+  }
+
+  function collect(docs) {
+    docs.forEach(function (d) {
+      if (!d.doc) return;
+      var seen = {};
+      Array.prototype.forEach.call(d.doc.querySelectorAll('a[href]'), function (a) {
+        var r = parse(a.getAttribute("href") || "");
+        if (!r) return;
+        var key = r.src + "|" + r.page + "|" + r.sec;
+        if (seen[key]) { seen[key].hits++; return; }
+        var rec = { src: r.src, kind: r.kind, isPdf: r.isPdf, page: r.page, sec: r.sec,
+                    ch: d.ch, file: d.file, title: d.title, hits: 1 };
+        seen[key] = rec; REFS.push(rec);
+      });
+    });
+  }
+
+  function render() {
+    var q = qEl.value.trim().toLowerCase(), kind = kEl.value, view = vEl.value;
+    var list = REFS.filter(function (r) {
+      if (kind && r.kind !== kind) return false;
+      if (q && r.src.toLowerCase().indexOf(q) < 0) return false;
+      return true;
+    });
+
+    var srcs = {}, chs = {};
+    list.forEach(function (r) {
+      (srcs[r.src] || (srcs[r.src] = [])).push(r);
+      (chs[r.ch] || (chs[r.ch] = [])).push(r);
+    });
+    /* 两个数不是一回事，以前只报前一个、而卡片上报的是后一个，看着像自相矛盾（第 4 轮）：
+       list.length 是去重后的「引用位置」数（同一章同一页算一处），
+       hits 之和是各章指向本地资料的链接总次数（含「本章依据」、正文 [源] 与「想深入的话」，所以改称「处引用」更准确，P2 打磨）。 */
+    var hits = list.reduce(function (a, r) { return a + (r.hits || 1); }, 0);
+    cntEl.textContent = Object.keys(srcs).length + " 份资料 · " +
+      list.length + " 个引用位置 · 共 " + hits + " 处引用";
+
+    if (!list.length) { out.innerHTML = "<p>没有匹配的资料。</p>"; return; }
+
+    /* 「材料偏薄」必须按每章未筛选全集的真资料数判定，否则选「只看论文」时
+       会把全章有 8 份真资料的 Ch13 误标成「材料偏薄（真资料 1 份）」（P2 打磨）。 */
+    var allRealByCh = {};
+    REFS.forEach(function (r) {
+      if (classify(r.src) === "other") return;
+      (allRealByCh[r.ch] || (allRealByCh[r.ch] = {}))[r.src] = 1;
+    });
+
+    if (view === "src") {
+      out.innerHTML = Object.keys(srcs).sort().map(function (src) {
+        var rs = srcs[src];
+        var chset = {};
+        rs.forEach(function (r) { chset[r.ch] = (chset[r.ch] || 0) + r.hits; });
+        var spots = rs.slice().sort(function (a, b) {
+          return (parseInt(a.page || 0, 10) - parseInt(b.page || 0, 10)) ||
+                 a.sec.localeCompare(b.sec);
+        }).map(function (r) {
+          var what = r.page ? "p." + r.page : (r.sec ? "§" + r.sec : "整篇");
+          return '<a href="' + esc(readerHref(r)) + '">' + esc(what) +
+            " <span class=\"tag\">第 " + r.ch + " 章</span></a>";
+        });
+        return '<div class="gloss-g"><h3>' + esc(shortName(src)) + "</h3>" +
+          '<div class="gloss-i">' +
+            '<p class="gloss-w"><code>' + esc(src) + "</code></p>" +
+            '<p class="gloss-d">被 <b>' + Object.keys(chset).length + "</b> 章引用：" +
+              rs.length + " 个位置、共 " +
+              rs.reduce(function (a, r) { return a + r.hits; }, 0) + " 处引用</p>" +
+            '<div class="gloss-m">' + spots.join("") + "</div>" +
+          "</div></div>";
+      }).join("");
+    } else {
+      var order = Object.keys(chs).sort();
+      var filtered = !!(kind || q);
+      out.innerHTML = order.map(function (ch) {
+        var rs = chs[ch], byFile = {};
+        rs.forEach(function (r) { (byFile[r.src] || (byFile[r.src] = [])).push(r); });
+        var n = Object.keys(byFile).length;
+        /* 「偏薄」只数真资料（论文与书），且按未筛选全集统计。 */
+        var realShown = Object.keys(byFile).filter(function (f) {
+          return classify(f) !== "other";
+        }).length;
+        var realTotal = Object.keys(allRealByCh[ch] || {}).length;
+        var thin = realTotal <= 2 ? ' <span class="tag tag-dup">材料偏薄（全章真资料 ' +
+          realTotal + " 份）</span>" : "";
+        var summary = filtered
+          ? "当前筛选 " + n + " 份（本章全部论文/书共 " + realTotal + " 份）"
+          : "共 " + n + " 份，其中论文/书 " + realShown + " 份";
+        return '<div class="gloss-g"><h3>第 ' + ch + " 章 · " + esc(rs[0].title) +
+          "</h3>" + Object.keys(byFile).sort().map(function (src) {
+            var spots = byFile[src].map(function (r) {
+              var what = r.page ? "p." + r.page : (r.sec ? "§" + r.sec : "整篇");
+              return '<a href="' + esc(readerHref(r)) + '">' + esc(what) + "</a>";
+            });
+            return '<div class="gloss-i"><div class="gloss-t">' + esc(shortName(src)) +
+              "</div><div class=\"gloss-m\">" + spots.join("") + "</div></div>";
+          }).join("") +
+          '<p class="gloss-w">' + summary + thin + "</p></div>";
+      }).join("");
+    }
+  }
+
+  IEAgg.fetchDocs("./").then(function (docs) {
+    collect(docs.filter(function (d) { return /^\d\d$/.test(d.ch); }));
+    render();
+    [qEl, vEl, kEl].forEach(function (el) {
+      el.addEventListener("input", render); el.addEventListener("change", render);
+    });
+  }).catch(function (e) {
+    out.innerHTML = "<p>读取失败：" + esc(e && e.message ? e.message : e) +
+      "。<b>这一页必须通过本地服务器打开</b>，直接用 file:// 会被浏览器拦住。</p>";
+  });
+})();
+</script>
+</body>
+</html>

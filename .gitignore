@@ -1,0 +1,16 @@
+# ---- 本地自备的受版权保护材料，不随仓库分发 ----
+# 原书（Baseten Books 付费书）与其有声书版本
+Inference Engineering.pdf
+Inference_Engineering.m4b
+# 商业书籍 PDF（仅在 ROADMAP 中作为书目引用，不是教程依赖的资源）
+books/commercial/
+
+# ---- 常规忽略 ----
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+node_modules/
+.venv/
+venv/
+*.log

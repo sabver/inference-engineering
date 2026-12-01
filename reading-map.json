@@ -1,0 +1,220 @@
+{
+  "meta": {
+    "title": "推理工程 · 原始资料阅读地图",
+    "version": "1.0",
+    "generated": "2026-11-28",
+    "purpose": "不读教程、直接读原始材料时用。精确到小节和页码，不是文件级链接。",
+    "grounding": "md 的小节标题是从本地文件实际解析出来的；论文的章节名和页码是用 pdftotext 从 PDF 里抽的。没抽到结构的，如实写成通读。",
+    "serve": "在项目根目录运行 python -m http.server 8778 --bind 127.0.0.1，打开 http://127.0.0.1:8778/map.html",
+    "linkKinds": {
+      "reader": "本地 Markdown，经阅读器渲染；带 sec 时直接跳到该小节",
+      "pdf": "PDF 带页码锚点，点开即在那一页",
+      "web": "公开网址，不在本地库里，新标签打开",
+      "note": "没有可直接跳转的目标，说明怎么找或说明缺口在哪"
+    }
+  },
+
+  "weeks": [
+    {
+      "n": 1, "title": "词汇与基线", "phase": "定量基础",
+      "goal": "先把这个领域的词认全，并测出自己环境的第一组数",
+      "gate": "能解释为什么 prefill 和 decode 的瓶颈类型相反",
+      "must": [
+        { "kind": "reader", "src": "books/web-books/llm-inference-handbook/docs/llm-inference-basics/what-is-llm-inference.md", "label": "Handbook · 什么是 LLM 推理", "why": "整条路线的词汇起点", "size": "约 10 分钟" },
+        { "kind": "reader", "src": "books/web-books/llm-inference-handbook/docs/llm-inference-basics/how-does-llm-inference-work.md", "label": "Handbook · 推理是怎么跑的", "why": "prefill / decode 两阶段的分界，本周过关题就靠它", "size": "约 15 分钟" },
+        { "kind": "reader", "src": "books/web-books/llm-inference-handbook/docs/llm-inference-basics/training-inference-differences.md", "label": "Handbook · 训练与推理的差别", "why": "想清楚为什么训练的经验在这里不适用", "size": "约 10 分钟" },
+        { "kind": "reader", "src": "books/web-books/llm-inference-handbook/docs/llm-inference-basics/llm-inference-metrics.md", "label": "Handbook · 推理指标", "why": "TTFT / TPOT / 吞吐的准确定义，后面每周都要用", "size": "约 15 分钟" }
+      ],
+      "extra": [
+        { "kind": "reader", "src": "books/web-books/llm-inference-handbook/docs/getting-started/choosing-the-right-inference-framework.md", "label": "Handbook · 怎么选推理引擎", "why": "动手前先知道自己在用什么" }
+      ],
+      "skip": ["Handbook 的 model-interaction 整个目录——那是应用层，和推理机制无关"]
+    },
+    {
+      "n": 2, "title": "roofline", "phase": "定量基础",
+      "goal": "建立这条路线最重要的定量直觉：什么时候受算力限制，什么时候受带宽限制",
+      "gate": "手算结果和实测在同一量级，差异能解释",
+      "must": [
+        { "kind": "reader", "src": "books/web-books/scaling-book/roofline.md", "sec": "Where Does the Time Go?", "label": "Rooflines · 时间都去哪了", "why": "整个方法论的出发点", "size": "约 20 分钟" },
+        { "kind": "reader", "src": "books/web-books/scaling-book/roofline.md", "sec": "Visualizing rooflines", "label": "Rooflines · 画出屋顶线", "why": "看懂那张图，后面所有优化都在这张图上移动", "size": "约 15 分钟" },
+        { "kind": "reader", "src": "books/web-books/scaling-book/roofline.md", "sec": "Matrix multiplication", "label": "Rooflines · 矩阵乘的例子", "why": "把抽象的比值落到一个真实算子上" },
+        { "kind": "reader", "src": "books/web-books/scaling-book/transformers.md", "sec": "Transformer Accounting", "label": "Transformers · 算账", "why": "一个 Transformer 到底做多少次运算、读多少字节" },
+        { "kind": "pdf", "src": "papers/01-foundations/efficiently-scaling-transformer-inference.pdf", "page": 2, "label": "Efficiently Scaling · §2 推理的成本权衡", "why": "论文视角的同一套分析，和上面互为正反面", "size": "约 25 分钟" }
+      ],
+      "extra": [
+        { "kind": "reader", "src": "books/web-books/scaling-book/transformers.md", "sec": "Global FLOPs and Params Calculation", "label": "Transformers · FLOPs 与参数量的完整算式" },
+        { "kind": "reader", "src": "books/web-books/scaling-book/roofline.md", "sec": "A Few Problems to Work", "label": "Rooflines · 习题", "why": "想验证自己真会算就做这几道" }
+      ],
+      "skip": ["roofline.md 的《Network communication rooflines》——留到第 9 周讲并行时再读，现在读会分散注意力"]
+    },
+    {
+      "n": 3, "title": "硬件", "phase": "定量基础",
+      "goal": "知道规格表上哪几个数字真正决定推理性能",
+      "gate": "知道自己的卡在什么 batch size 以下是 memory bound",
+      "must": [
+        { "kind": "reader", "src": "books/web-books/scaling-book/gpus.md", "sec": "What Is a GPU?", "label": "GPUs · GPU 是什么", "why": "计算单元的构成", "size": "约 15 分钟" },
+        { "kind": "reader", "src": "books/web-books/scaling-book/gpus.md", "sec": "Memory", "label": "GPUs · 显存与带宽", "why": "本周的核心，ops:byte 比就从这里来" },
+        { "kind": "reader", "src": "books/web-books/scaling-book/gpus.md", "sec": "Summary of GPU specs", "label": "GPUs · 规格表怎么读", "why": "直接对着自己那张卡的规格看" }
+      ],
+      "extra": [
+        { "kind": "pdf", "src": "books/free/Machine-Learning-Systems-Vol1.pdf", "page": 457, "label": "MLSysBook Vol I · 硬件加速（p.457 起）", "why": "想把 GPU 放回加速器的大图景里看" },
+        { "kind": "pdf", "src": "books/free/Sze-Efficient-Processing-of-DNNs-Tutorial-Survey.pdf", "page": 1, "label": "Sze survey · 前两章", "why": "硬件—dataflow—能耗的视角。**2017 年 CNN 时代文献**，建立视角即停，别深挖" }
+      ],
+      "skip": [
+        "gpus.md 的《GPUs vs. TPUs at the chip level》——除非你要上 TPU",
+        "Sze survey 的 CNN 加速器细节（脉动阵列、dataflow 分类）——那套和 Transformer 关系不大"
+      ]
+    },
+    {
+      "n": 4, "title": "CUDA 基本功", "phase": "硬件与 kernel",
+      "goal": "能读懂一个 kernel，知道它为什么快或慢",
+      "gate": "能说清 coalescing 和 occupancy 怎么影响你写的那个 kernel",
+      "must": [
+        { "kind": "pdf", "src": "books/free/NVIDIA-CUDA-C-Programming-Guide.pdf", "page": 1, "label": "CUDA Guide · 前 6 章", "why": "执行模型、内存层级、线程层次的权威定义", "size": "约 3 小时" },
+        { "kind": "reader", "src": "books/web-books/llm-inference-handbook/docs/kernel-optimization/index.mdx", "label": "Handbook · kernel 优化总览", "why": "知道有哪几类手段" }
+      ],
+      "extra": [
+        { "kind": "web", "url": "https://cs336.stanford.edu/", "label": "CS336 · Lec 6 Kernels, Triton", "where": "用 Spring 2026 页面；录播在它链出的 YouTube playlist 里", "why": "Triton 入门最快的一讲" },
+        { "kind": "web", "url": "https://github.com/gpu-mode/lectures", "label": "GPU MODE · 讲座仓库", "where": "slides 和代码都在仓库里，视频在同名 YouTube 频道", "why": "讲者基本都是项目作者本人。先看 GPU 基础那几期" },
+        { "kind": "web", "url": "https://docs.vllm.ai/en/stable/configuration/optimization/", "label": "vLLM · 优化与调参文档", "why": "**V1 默认已开 prefix caching 和 chunked prefill**，做对照实验前先确认基线" }
+      ],
+      "skip": ["PMPP 第 1 版的架构章节和 OpenCL 章——2010 年的内容，没有 Tensor Core，架构部分已作废"]
+    },
+    {
+      "n": 5, "title": "FlashAttention", "phase": "硬件与 kernel",
+      "goal": "看懂注意力这几代优化每一步省掉了什么",
+      "gate": "能画出 FlashAttention 为什么省显存带宽",
+      "must": [
+        { "kind": "pdf", "src": "papers/02-attention-kernels/online-softmax.pdf", "page": 1, "label": "Online softmax · 全文", "why": "只有几页，但它是 FlashAttention 的数学前提。跳过它后面看不懂", "size": "约 30 分钟" },
+        { "kind": "pdf", "src": "papers/02-attention-kernels/flashattention.pdf", "page": 3, "label": "FlashAttention · §2 Background（p.3）", "why": "先看清标准实现的访存问题" },
+        { "kind": "pdf", "src": "papers/02-attention-kernels/flashattention.pdf", "page": 4, "label": "FlashAttention · §3 算法、分析与扩展（p.4）", "why": "本周的核心，分块与重计算", "size": "约 1 小时" },
+        { "kind": "pdf", "src": "papers/02-attention-kernels/flashattention-2.pdf", "page": 1, "label": "FlashAttention-2 · 全文", "why": "并行与工作划分的改进。CS336 的 A2 就是复现这篇" }
+      ],
+      "extra": [
+        { "kind": "pdf", "src": "papers/02-attention-kernels/flashattention-3.pdf", "page": 1, "label": "FlashAttention-3", "why": "Hopper 专属的异步与低精度。手上没有 H100 就当读论文" },
+        { "kind": "pdf", "src": "papers/02-attention-kernels/flashinfer.pdf", "page": 1, "label": "FlashInfer", "why": "vLLM 和 SGLang 都在用的 attention engine" }
+      ],
+      "skip": ["各篇的 Evaluation 章节细节——知道结论即可，除非你要复现它们的基准"]
+    },
+    {
+      "n": 6, "title": "量化", "phase": "硬件与 kernel",
+      "goal": "搞清楚少用几个 bit 省的到底是显存还是时间，以及代价是什么",
+      "gate": "能说出量化 KV cache 什么时候反而更慢",
+      "must": [
+        { "kind": "reader", "src": "books/web-books/llm-inference-handbook/docs/model-preparation/index.mdx", "label": "Handbook · 上线前处理总览", "why": "先有工程全貌再读论文" },
+        { "kind": "pdf", "src": "papers/05-quantization/llm-int8.pdf", "page": 1, "label": "LLM.int8()", "why": "离群值问题的发现——后面所有工作都在处理它", "size": "约 1 小时" },
+        { "kind": "pdf", "src": "papers/05-quantization/smoothquant.pdf", "page": 1, "label": "SmoothQuant", "why": "把量化难度在激活和权重之间迁移，已进 TensorRT-LLM" },
+        { "kind": "pdf", "src": "papers/05-quantization/awq.pdf", "page": 1, "label": "AWQ", "why": "激活感知的权重量化，本地跑 4-bit 模型多半用它" },
+        { "kind": "pdf", "src": "books/free/Machine-Learning-Systems-Vol1.pdf", "page": 566, "label": "MLSysBook Vol I · 量化（p.566 起）", "why": "教科书视角的系统梳理" }
+      ],
+      "extra": [
+        { "kind": "pdf", "src": "papers/05-quantization/gptq.pdf", "page": 1, "label": "GPTQ", "why": "权重量化的二阶方法" },
+        { "kind": "pdf", "src": "papers/05-quantization/fp8-formats.pdf", "page": 1, "label": "FP8 Formats", "why": "Hopper 和 Ada 起的硬件基础" },
+        { "kind": "web", "url": "https://huggingface.co/docs/transformers/main/en/kv_cache", "label": "HF Transformers · KV cache 策略", "where": "**只认 /main/ 路径**，旧版本页的 API 已变", "why": "量化 KV 在什么情况下反而更慢，官方文档写得很直白" }
+      ],
+      "skip": ["MIT 6.5940 的 Pruning / NAS / MCUNet 几讲——TinyML 血统，在 LLM 推理里不是主流手段"]
+    },
+    {
+      "n": 7, "title": "批处理与缓存", "phase": "serving 核心",
+      "goal": "搞清楚一个请求从入队到吐字，中间经过哪些调度决策",
+      "gate": "能解释 PagedAttention 的块表解决了什么浪费",
+      "must": [
+        { "kind": "pdf", "src": "papers/03-serving-scheduling/orca-continuous-batching.pdf", "page": 5, "label": "Orca · §3 挑战与方案（p.5）", "why": "iteration-level 调度的动机说得最清楚", "size": "约 40 分钟" },
+        { "kind": "pdf", "src": "papers/03-serving-scheduling/orca-continuous-batching.pdf", "page": 8, "label": "Orca · §4.2 调度算法（p.8）", "why": "continuous batching 的原始定义就在这一节" },
+        { "kind": "pdf", "src": "papers/03-serving-scheduling/vllm-pagedattention.pdf", "page": 4, "label": "vLLM · §3 显存挑战（p.4）", "why": "先看清碎片和浪费的来源" },
+        { "kind": "pdf", "src": "papers/03-serving-scheduling/vllm-pagedattention.pdf", "page": 5, "label": "vLLM · §4 方法（p.5）", "why": "块表设计，本周过关题就考这个", "size": "约 1 小时" },
+        { "kind": "reader", "src": "books/web-books/llm-inference-handbook/docs/inference-optimization/static-dynamic-continuous-batching.md", "label": "Handbook · 三种批处理", "why": "工程视角的对照，读完论文再看会很快" },
+        { "kind": "reader", "src": "books/web-books/llm-inference-handbook/docs/inference-optimization/pagedattention.md", "label": "Handbook · PagedAttention" }
+      ],
+      "extra": [
+        { "kind": "pdf", "src": "papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf", "page": 4, "label": "Sarathi-Serve · §2.5 调度策略（p.4）", "why": "prefill 阻塞 decode 的问题，书里没展开" },
+        { "kind": "reader", "src": "books/web-books/llm-inference-handbook/docs/inference-optimization/prefix-caching.md", "label": "Handbook · 前缀缓存" }
+      ],
+      "skip": ["Orca 和 vLLM 的 Evaluation 章——数字是 2022/2023 年的硬件，参考价值有限"]
+    },
+    {
+      "n": 8, "title": "投机解码", "phase": "serving 核心",
+      "goal": "理解为什么用小模型猜，输出分布还能保持不变",
+      "gate": "能说出什么负载下投机解码反而变慢",
+      "must": [
+        { "kind": "pdf", "src": "papers/04-speculative-decoding/speculative-decoding-leviathan.pdf", "page": 1, "label": "Speculative Decoding（Leviathan）· 通读", "why": "原始论文，篇幅不长。**这篇我没能自动抽出章节结构，直接从头读**", "size": "约 1 小时" },
+        { "kind": "pdf", "src": "papers/04-speculative-decoding/speculative-sampling-deepmind.pdf", "page": 1, "label": "Speculative Sampling（DeepMind）· 通读", "why": "同期独立工作。**和上一篇对读**，才看得清采样校正的数学保证" },
+        { "kind": "reader", "src": "books/web-books/llm-inference-handbook/docs/inference-optimization/speculative-decoding.md", "label": "Handbook · 投机解码", "why": "工程参数怎么调，论文不讲这个" }
+      ],
+      "extra": [
+        { "kind": "pdf", "src": "papers/04-speculative-decoding/eagle.pdf", "page": 1, "label": "EAGLE", "why": "目前接受率最高的一类" },
+        { "kind": "pdf", "src": "papers/04-speculative-decoding/medusa.pdf", "page": 1, "label": "Medusa", "why": "不需要独立草稿模型的做法" }
+      ],
+      "skip": ["Lookahead decoding——方向有意思，但先把 draft-target 这条主线吃透"]
+    },
+    {
+      "n": 9, "title": "并行与分离", "phase": "serving 核心",
+      "goal": "搞清楚多卡为什么常常不是线性加速",
+      "gate": "能解释 PD 分离为什么需要足够流量才划算",
+      "must": [
+        { "kind": "reader", "src": "books/web-books/scaling-book/roofline.md", "sec": "Network communication rooflines", "label": "Rooflines · 通信的屋顶线", "why": "第 2 周跳过的那一节，现在正是时候" },
+        { "kind": "reader", "src": "books/web-books/scaling-book/sharding.md", "sec": "Partitioning Notation and Collective Operations", "label": "Sharding · 分片记法与集合通信", "why": "先把语言统一，后面才能讨论切法" },
+        { "kind": "reader", "src": "books/web-books/scaling-book/sharding.md", "sec": "Computation With Sharded Arrays", "label": "Sharding · 分片数组上的计算", "why": "三种 case 决定了通信量", "size": "约 40 分钟" },
+        { "kind": "pdf", "src": "papers/01-foundations/efficiently-scaling-transformer-inference.pdf", "page": 3, "label": "Efficiently Scaling · §3 推理的分区（p.3）", "why": "推理侧并行最系统的一篇", "size": "约 1 小时" },
+        { "kind": "reader", "src": "books/web-books/scaling-book/applied-inference.md", "sec": "Visualizing the Latency Throughput Tradeoff", "label": "Applied Inference · 延迟与吞吐的权衡图", "why": "本周所有取舍都落在这张图上" }
+      ],
+      "extra": [
+        { "kind": "pdf", "src": "papers/03-serving-scheduling/distserve-pd-disaggregation.pdf", "page": 1, "label": "DistServe", "why": "PD 分离，按 goodput 优化" },
+        { "kind": "pdf", "src": "papers/03-serving-scheduling/splitwise.pdf", "page": 1, "label": "Splitwise", "why": "和 DistServe 对读，看两种取舍" },
+        { "kind": "pdf", "src": "papers/07-parallelism/megatron-lm.pdf", "page": 1, "label": "Megatron-LM · 只读张量并行那一节", "why": "推理的 TP 就是从这里来的" }
+      ],
+      "skip": [
+        "ZeRO 和 Switch Transformer——训练侧，推理用不到优化器状态分片",
+        "Ultra-Scale Playbook 的训练专属章节，只取 TP / PP 那部分"
+      ]
+    },
+    {
+      "n": 10, "title": "长上下文与缓存层级", "phase": "生产",
+      "goal": "知道 KV 该放显存、CPU 还是远端，依据是什么",
+      "gate": "能说出判断依据，而不是背结论",
+      "must": [
+        { "kind": "reader", "src": "books/web-books/llm-inference-handbook/docs/inference-optimization/kv-cache-offloading.md", "label": "Handbook · KV cache offload", "why": "分层存储的工程取舍" },
+        { "kind": "reader", "src": "books/web-books/llm-inference-handbook/docs/inference-optimization/inference-routing.md", "label": "Handbook · 推理路由", "why": "缓存感知路由，多实例时才显出价值" },
+        { "kind": "pdf", "src": "papers/06-long-context-kv/streamingllm.pdf", "page": 1, "label": "StreamingLLM", "why": "attention sink 现象，长上下文的基础认知" }
+      ],
+      "extra": [
+        { "kind": "pdf", "src": "papers/06-long-context-kv/kivi.pdf", "page": 1, "label": "KIVI", "why": "KV cache 的 2-bit 量化，对应 HF 文档里的 quantized cache" },
+        { "kind": "pdf", "src": "papers/06-long-context-kv/h2o.pdf", "page": 1, "label": "H2O", "why": "KV 淘汰策略" },
+        { "kind": "pdf", "src": "papers/03-serving-scheduling/mooncake.pdf", "page": 1, "label": "Mooncake", "why": "唯一讲了真实生产规模的一篇" }
+      ],
+      "skip": []
+    },
+    {
+      "n": 11, "title": "多模态", "phase": "生产",
+      "goal": "知道换成语音和图像后，前面学的还剩多少能用",
+      "gate": "能说清为什么 TTS 不该量 TTFT",
+      "must": [
+        { "kind": "note", "label": "本地资料在这一块是空的", "where": "books/ 和 papers/ 里没有覆盖 VLM / ASR / TTS / 扩散推理的材料", "why": "**这是整张地图唯一的缺口。** 公开课也基本不讲。下面几条是补缺用的公开资料，不在你的本地库里" },
+        { "kind": "web", "url": "https://docs.vllm.ai/en/stable/features/multimodal_inputs/", "label": "vLLM · 多模态输入", "why": "VLM 实际怎么喂进去：图像、视频、音频的输入形式和批处理", "size": "约 30 分钟" },
+        { "kind": "web", "url": "https://picovoice.ai/blog/text-to-speech-latency/", "label": "TTS 延迟：怎么读懂厂商宣称的数字", "where": "**厂商博客，带立场**，但它把指标定义掰得最清楚", "why": "**直接对着本周过关题**：各家的「首字节」定义互不相同——是模型延迟、首个音频字节、还是真正出声？前导静音算不算？读完就知道为什么 TTS 不该照搬 TTFT", "size": "约 20 分钟" }
+      ],
+      "extra": [
+        { "kind": "web", "url": "https://docs.vllm.ai/en/latest/contributing/model/multimodal/", "label": "vLLM · 多模态模型支持（贡献者文档）", "why": "想看清视觉 embedding 怎么并进文本序列，看这篇" },
+        { "kind": "web", "url": "https://arxiv.org/abs/2412.10117", "label": "CosyVoice 2 · 流式语音合成", "why": "流式 TTS 的架构实例，看它怎么把生成切成块来压低首声延迟" },
+        { "kind": "reader", "src": "books/web-books/llm-inference-handbook/docs/model-interaction/index.mdx", "label": "Handbook · 模型交互", "why": "沾边但不对口，聊胜于无" }
+      ],
+      "skip": []
+    },
+    {
+      "n": 12, "title": "生产", "phase": "生产",
+      "goal": "把单实例性能换算成「需要多少卡、每百万 token 多少钱」",
+      "gate": "成本估算能拆到「卡时 × 利用率 × token 速率」三项",
+      "must": [
+        { "kind": "reader", "src": "books/web-books/llm-inference-handbook/docs/infrastructure-and-operations/index.mdx", "label": "Handbook · 基础设施与运维总览", "why": "本地资料里唯一系统讲生产的，这 10 篇是本周主线", "size": "约 2 小时" },
+        { "kind": "reader", "src": "books/web-books/llm-inference-handbook/docs/infrastructure-and-operations/fast-scaling.md", "label": "Handbook · 快速扩缩" },
+        { "kind": "reader", "src": "books/web-books/llm-inference-handbook/docs/infrastructure-and-operations/build-and-maintenance-cost.md", "label": "Handbook · 建设与维护成本", "why": "过关题要用的成本拆解" },
+        { "kind": "reader", "src": "books/web-books/llm-inference-handbook/docs/infrastructure-and-operations/comprehensive-observability.md", "label": "Handbook · 可观测性", "why": "该埋哪些点" }
+      ],
+      "extra": [
+        { "kind": "pdf", "src": "books/free/Machine-Learning-Systems-Vol1.pdf", "page": 891, "label": "MLSysBook Vol I · MLOps（p.891 起）", "why": "放回 ML 系统运维的大图景" },
+        { "kind": "reader", "src": "books/web-books/scaling-book/profiling.md", "sec": "A Thousand-Foot View of the TPU Software Stack", "label": "Profiling · 软件栈全景", "why": "TPU 视角，但 profiling 的思路通用" }
+      ],
+      "skip": ["MLSysBook Vol2 的大部分——它是 preview 状态，内容还在变"]
+    }
+  ]
+}

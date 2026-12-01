@@ -1,0 +1,443 @@
+<title>推理工程学习路线</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+/* 布局：单列纵向时间线，四个阶段分段；顶部常驻进度条，右栏在宽屏并入卡片内 */
+:root{
+  --bg:#f6f7f9;
+  --surface:#ffffff;
+  --surface-2:#eef1f5;
+  --fg:#111622;
+  --muted:#5c6675;
+  --line:#dde2ea;
+  --accent:#2a55c8;
+  --accent-soft:#e8edfb;
+  --gate:#9a6206;
+  --gate-soft:#fdf3e2;
+  --done:#1a7a4c;
+  --done-soft:#e5f3ec;
+  --font-display:"Space Grotesk","IBM Plex Sans",system-ui,sans-serif;
+  --font-body:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;
+  --font-mono:"IBM Plex Mono",ui-monospace,"Cascadia Code",Consolas,monospace;
+  color-scheme:light;
+}
+@media (prefers-color-scheme:dark){
+  :root:not([data-theme="light"]){
+    --bg:#0e1116;
+    --surface:#161a21;
+    --surface-2:#1d222b;
+    --fg:#e4e8ef;
+    --muted:#95a0b0;
+    --line:#262d38;
+    --accent:#7295f7;
+    --accent-soft:#1a2340;
+    --gate:#d79b3c;
+    --gate-soft:#2a2113;
+    --done:#4cc289;
+    --done-soft:#12291e;
+    color-scheme:dark;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#0e1116;
+  --surface:#161a21;
+  --surface-2:#1d222b;
+  --fg:#e4e8ef;
+  --muted:#95a0b0;
+  --line:#262d38;
+  --accent:#7295f7;
+  --accent-soft:#1a2340;
+  --gate:#d79b3c;
+  --gate-soft:#2a2113;
+  --done:#4cc289;
+  --done-soft:#12291e;
+  color-scheme:dark;
+}
+
+body{background:var(--bg);color:var(--fg);font-family:var(--font-body);line-height:1.6;-webkit-font-smoothing:antialiased}
+body::before{content:"";position:fixed;inset:0 0 auto;height:env(safe-area-inset-top,0px);z-index:20;background:var(--surface)}
+*{box-sizing:border-box}
+h1,h2,h3{font-family:var(--font-display);text-wrap:balance;margin:0;line-height:1.25}
+p{margin:0}
+ul{margin:0;padding:0;list-style:none}
+a{color:var(--accent)}
+
+.wrap{max-width:62rem;margin:0 auto;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
+
+/* ── 顶部进度条 ── */
+.bar{position:sticky;top:env(safe-area-inset-top,0px);z-index:19;background:var(--surface);border-bottom:1px solid var(--line)}
+.bar-in{display:flex;align-items:center;gap:1.25rem;flex-wrap:wrap;padding-block:.7rem}
+.bar-title{font-family:var(--font-display);font-size:.95rem;font-weight:600;letter-spacing:-.01em;margin-right:auto}
+.bar-title span{display:block;font-family:var(--font-mono);font-size:.68rem;font-weight:400;color:var(--muted);letter-spacing:.04em;text-transform:uppercase}
+.stat{font-family:var(--font-mono);font-variant-numeric:tabular-nums;font-size:.78rem;color:var(--muted);white-space:nowrap}
+.stat b{color:var(--fg);font-weight:500;font-size:.95rem}
+.meter{flex:1 1 9rem;min-width:7rem;height:6px;background:var(--surface-2);border-radius:99px;overflow:hidden}
+.meter i{display:block;height:100%;width:0;background:var(--accent);border-radius:99px;transition:width .35s ease}
+.ghost{font:500 .72rem/1 var(--font-mono);color:var(--muted);background:none;border:1px solid var(--line);border-radius:6px;padding:.45rem .6rem;cursor:pointer}
+.ghost:hover{color:var(--fg);border-color:var(--muted)}
+.ghost:focus-visible,input:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+
+/* ── 开场 ── */
+.hero{padding-block:2.5rem 1.75rem;border-bottom:1px solid var(--line)}
+.hero h1{font-size:clamp(1.7rem,5vw,2.4rem);letter-spacing:-.02em}
+.hero .lede{margin-top:.7rem;color:var(--muted);max-width:60ch;font-size:.95rem}
+.chain{margin-top:1.5rem;padding:.85rem 1rem;background:var(--surface);border:1px solid var(--line);border-radius:10px;font-family:var(--font-mono);font-size:.75rem;color:var(--muted);overflow-x:auto;white-space:nowrap}
+.chain b{color:var(--fg);font-weight:500}
+.chain-note{margin-top:.6rem;font-size:.84rem;color:var(--muted)}
+
+/* ── 阶段 ── */
+.phase{padding-block:2rem .5rem}
+.phase-head{display:flex;align-items:baseline;gap:.75rem;flex-wrap:wrap;margin-bottom:1.1rem}
+.phase-head h2{font-size:1.1rem;letter-spacing:-.01em}
+.phase-weeks{font-family:var(--font-mono);font-size:.72rem;color:var(--muted);letter-spacing:.04em}
+.phase-prog{flex:1 1 6rem;min-width:5rem;height:4px;background:var(--surface-2);border-radius:99px;overflow:hidden}
+.phase-prog i{display:block;height:100%;width:0;background:var(--done);border-radius:99px;transition:width .35s ease}
+
+/* ── 周卡片 ── */
+.weeks{display:flex;flex-direction:column;gap:.85rem}
+.wk{background:var(--surface);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.wk.is-done{border-color:var(--done)}
+.wk-head{display:flex;align-items:center;gap:.8rem;padding:.9rem 1rem;border-bottom:1px solid var(--line)}
+.wk-n{flex:none;width:2.1rem;height:2.1rem;display:grid;place-items:center;border-radius:7px;background:var(--surface-2);color:var(--muted);font:500 .8rem/1 var(--font-mono);font-variant-numeric:tabular-nums}
+.wk.is-done .wk-n{background:var(--done-soft);color:var(--done)}
+.wk-t{font-family:var(--font-display);font-size:1rem;font-weight:600;min-width:0}
+.wk-c{margin-left:auto;flex:none;font:400 .7rem/1 var(--font-mono);font-variant-numeric:tabular-nums;color:var(--muted)}
+.pill{display:none;flex:none;font:500 .68rem/1 var(--font-mono);padding:.3rem .45rem;border-radius:5px;background:var(--done-soft);color:var(--done);letter-spacing:.03em}
+.wk.is-done .pill{display:block}
+.wk.is-done .wk-c{display:none}
+
+.wk-body{padding:.35rem 1rem 1rem}
+.grp{padding-top:.75rem}
+.grp-l{font:500 .68rem/1 var(--font-mono);letter-spacing:.09em;text-transform:uppercase;color:var(--muted);margin-bottom:.4rem}
+.item{display:flex;gap:.6rem;align-items:flex-start;padding:.3rem 0;min-width:0}
+.item input{flex:none;width:1.05rem;height:1.05rem;margin:.28rem 0 0;accent-color:var(--accent);cursor:pointer}
+.item label{font-size:.9rem;cursor:pointer;min-width:0}
+.item input:checked+label{color:var(--muted);text-decoration:line-through;text-decoration-color:var(--line)}
+.item code{font-family:var(--font-mono);font-size:.82em;background:var(--surface-2);padding:.08em .32em;border-radius:4px}
+.none{font-size:.88rem;color:var(--muted);font-style:normal}
+
+.gate{margin-top:.9rem;padding:.7rem .8rem;background:var(--gate-soft);border:1px solid color-mix(in srgb,var(--gate) 30%,transparent);border-radius:9px}
+.gate .grp-l{color:var(--gate);margin-bottom:.3rem}
+.gate .item{padding:0}
+.gate .item input{accent-color:var(--gate)}
+
+/* ── 交付物 / 跳过 ── */
+.panel{margin-block:1.1rem;background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:1.1rem 1rem}
+.panel h2{font-size:1.05rem;margin-bottom:.2rem}
+.panel .sub{font-size:.88rem;color:var(--muted);margin-bottom:.8rem}
+.dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(15rem,1fr));gap:.1rem 1.25rem}
+.dl .item label span{display:block;font:400 .72rem/1.4 var(--font-mono);color:var(--muted)}
+.star{color:var(--accent)}
+
+details{margin-block:1.1rem;background:var(--surface);border:1px solid var(--line);border-radius:12px}
+summary{padding:.9rem 1rem;cursor:pointer;font-family:var(--font-display);font-weight:600;font-size:1rem;list-style:none}
+summary::-webkit-details-marker{display:none}
+summary::after{content:"＋";float:right;color:var(--muted);font-family:var(--font-mono);font-weight:400}
+details[open] summary::after{content:"−"}
+.skip{padding:0 1rem 1rem}
+.skip h3{font:500 .68rem/1 var(--font-mono);letter-spacing:.09em;text-transform:uppercase;color:var(--muted);margin:.9rem 0 .5rem}
+.skip li{font-size:.88rem;padding:.3rem 0;border-top:1px solid var(--line);display:flex;gap:.6rem;flex-wrap:wrap}
+.skip li b{font-weight:500;flex:none}
+.skip li i{font-style:normal;color:var(--muted);min-width:0}
+
+footer{padding-block:2rem 2.5rem;color:var(--muted);font-size:.82rem;border-top:1px solid var(--line);margin-top:1.5rem}
+.save{font-family:var(--font-mono);font-size:.72rem}
+
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+@media (max-width:560px){
+  .bar-in{gap:.6rem .9rem}
+  .bar-title{flex:1 1 100%;margin-right:0}
+  .wk-head{flex-wrap:wrap}
+  .wk-t{flex:1 1 auto}
+}
+</style>
+
+<div class="bar">
+  <div class="wrap bar-in">
+    <div class="bar-title">推理工程学习路线<span>12 weeks · inference engineering</span></div>
+    <div class="stat">周 <b id="s-wk">0</b>/12</div>
+    <div class="stat">条目 <b id="s-it">0</b>/<span id="s-tot">0</span></div>
+    <div class="meter"><i id="s-bar"></i></div>
+    <div class="stat"><b id="s-pct">0%</b></div>
+    <button class="ghost" id="reset" type="button">清空进度</button>
+  </div>
+</div>
+
+<div class="wrap">
+  <header class="hero">
+    <h1>把推理工程学成一套手艺</h1>
+    <p class="lede">四个阶段、12 周。每周三件事：<b>读</b>建立概念、<b>看</b>补深度、<b>做</b>证明学会了。最后一行是过关标准——答不上来就别进下一周。</p>
+    <div class="chain"><b>书</b> ←1~2年← <b>论文</b> ←3~6月← <b>课程 slides</b> ←同步← <b>引擎源码 / GPU MODE</b></div>
+    <p class="chain-note">这条链决定了分工：术语和判断看书，系统设计看课程 slides，最前沿看源码。只看书会落后一年，只看源码会没有框架。</p>
+  </header>
+
+  <main id="phases"></main>
+
+  <section class="panel">
+    <h2>六个交付物</h2>
+    <p class="sub">学完的证据不是看完了多少，是这六样东西在不在。带 <span class="star">★</span> 的最值得拿出去给人看。</p>
+    <div class="dl" id="deliverables"></div>
+  </section>
+
+  <details>
+    <summary>该跳过什么</summary>
+    <div class="skip" id="skip"></div>
+  </details>
+
+  <footer class="wrap" style="padding-left:0;padding-right:0">
+    <p>资料清单见 <code>books/README.md</code>，论文阅读顺序见 <code>papers/README.md</code>。路线状态截至 2026-11-27。</p>
+    <p class="save" id="save-note" style="margin-top:.5rem"></p>
+  </footer>
+</div>
+
+<script>
+const PHASES = [
+  { id:"p1", name:"建立定量直觉", weeks:"W1–W3", note:"第 2 周是整条路线的地基，宁可多花一周" },
+  { id:"p2", name:"下到 kernel 层", weeks:"W4–W6", note:"" },
+  { id:"p3", name:"serving 系统核心", weeks:"W7–W9", note:"这三周是推理工程的真正主体" },
+  { id:"p4", name:"长上下文、多模态、生产", weeks:"W10–W12", note:"" }
+];
+
+const WEEKS = [
+  { n:1, p:"p1", t:"词汇与基线",
+    read:["书 Ch0 + Ch1","handbook <code>llm-inference-basics/</code>、<code>getting-started/</code>"],
+    watch:[],
+    do:["装 vLLM 跑通一个模型，测出 TTFT / TPOT / 吞吐三个数，存成基线"],
+    gate:"能解释为什么 prefill 和 decode 的瓶颈类型相反" },
+  { n:2, p:"p1", t:"roofline",
+    read:["scaling-book <code>roofline.md</code> + <code>transformers.md</code>","书 Ch2 的 ops:byte 节","论文 <code>efficiently-scaling-transformer-inference</code>"],
+    watch:["CS336 Lec 2（资源核算）"],
+    do:["写脚本：输入模型配置和 batch/seq，输出 KV cache 显存、算术强度、瓶颈判定","和第 1 周的实测对比"],
+    gate:"手算结果和实测在同一量级，差异能解释" },
+  { n:3, p:"p1", t:"硬件",
+    read:["书 Ch3","scaling-book <code>gpus.md</code>"],
+    watch:[],
+    do:["查自己那张卡的官方规格，算出它的 ops:byte 比"],
+    gate:"知道自己的卡在什么 batch size 以下是 memory bound" },
+  { n:4, p:"p2", t:"CUDA 基本功",
+    read:["<code>NVIDIA-CUDA-C-Programming-Guide.pdf</code> 前 6 章","PMPP 第 1 版只读并行基本功那几章"],
+    watch:["CS336 Lec 6 Kernels, Triton","GPU MODE 的 GPU 基础几期"],
+    do:["写一个 fused kernel（RMSNorm 或 softmax），和 PyTorch 原生对比"],
+    gate:"能说清 coalescing 和 occupancy 怎么影响你那个 kernel" },
+  { n:5, p:"p2", t:"FlashAttention",
+    read:["书 Ch2「优化注意力」节","论文 <code>02-attention-kernels/</code> 按顺序读完五篇"],
+    watch:["GPU MODE Lec 36 CUTLASS + FlashAttention 3"],
+    do:["CS336 Assignment 2：用 Triton 写 FlashAttention-2"],
+    gate:"自己的实现正确，且能画出它为什么省显存带宽" },
+  { n:6, p:"p2", t:"量化",
+    read:["书 Ch5 量化节","handbook <code>model-preparation/</code>","论文 <code>05-quantization/</code> 按时间顺序"],
+    watch:["MIT 6.5940 Quantization I/II","MIT 6.5940 LLM Quantization and Deployment"],
+    do:["MIT Lab 4（量化）+ Lab 5（LLM 部署到笔记本）","按 HF <code>kv_cache</code> 文档实测量化 KV cache 的延迟拐点"],
+    gate:"做出 FP16 / INT8 / INT4 的「质量—显存—延迟」三角对比表，并能说出量化 KV 什么时候反而更慢" },
+  { n:7, p:"p3", t:"批处理与缓存",
+    read:["handbook <code>static-dynamic-continuous-batching</code>、<code>pagedattention</code>、<code>prefix-caching</code>","论文 orca → vllm → sglang → sarathi-serve"],
+    watch:["15-442 Week 9 slides（Continuous Batching / PagedAttention / RadixAttention）"],
+    do:["读 vLLM scheduler 源码，画出一个 request 从入队到吐出第一个 token 的完整路径"],
+    gate:"能解释 PagedAttention 的块表解决了什么浪费，以及 RadixAttention 和前缀缓存的区别" },
+  { n:8, p:"p3", t:"投机解码",
+    read:["书 Ch5 投机解码节（draft-target / Medusa / EAGLE / n-gram）","论文 <code>04-speculative-decoding/</code>"],
+    watch:["15-442 Week 10（Speculative Decoding）","GPU MODE Lec 35 SGLang + Lec 40 FlashInfer"],
+    do:["在自己环境开投机解码，测 accept rate 和端到端收益"],
+    gate:"能说出什么负载下投机解码反而变慢" },
+  { n:9, p:"p3", t:"并行与分离",
+    read:["书 Ch5 并行 / 分离节","scaling-book <code>inference.md</code> + <code>applied-inference.md</code> + <code>sharding.md</code>","论文 distserve / splitwise / mooncake，megatron-lm 只读张量并行节"],
+    watch:["Ultra-Scale Playbook 的 TP / PP 章节"],
+    do:["跑 TP=2 和 TP=4，测 scaling 效率，找出通信开始吃掉收益的点"],
+    gate:"能解释 PD 分离为什么需要足够流量才划算" },
+  { n:10, p:"p4", t:"长上下文与缓存层级",
+    read:["书 Ch5 长上下文 / KV 存哪儿 / 缓存感知路由","handbook <code>kv-cache-offloading</code>、<code>inference-routing</code>","论文 <code>06-long-context-kv/</code>"],
+    watch:["MIT 6.5940 Long Context LLM"],
+    do:["把 KV cache offload 到 CPU，测长上下文下的延迟代价"],
+    gate:"知道 KV 该放显存、CPU 还是远端，依据是什么" },
+  { n:11, p:"p4", t:"多模态",
+    read:["书 Ch6（本地无替代资料，公开课也不讲）"],
+    watch:[],
+    do:["选一个方向（VLM 或 TTS）部署一遍，重新设计它的延迟指标"],
+    gate:"能说清为什么 TTS 不该量 TTFT" },
+  { n:12, p:"p4", t:"生产",
+    read:["书 Ch7","handbook <code>infrastructure-and-operations/</code> 全部 10 篇"],
+    watch:["MIT 6.5940 Guest Lecture II: Efficient Inference in Production","Stanford MLSys Seminar 挑 2–3 期"],
+    do:["写一份容量规划文档：给定 QPS 和 SLO，算出需要多少卡、什么配置、每百万 token 成本"],
+    gate:"成本估算能拆到「卡时 × 利用率 × token 速率」三项" }
+];
+
+const DELIVERABLES = [
+  { id:"d1", t:"瓶颈估算脚本", w:"第 2 周 · 输入配置输出 roofline 判定", star:true },
+  { id:"d2", t:"一个自己写的 fused kernel", w:"第 4 周", star:false },
+  { id:"d3", t:"Triton 版 FlashAttention-2", w:"第 5 周 · CS336 A2", star:true },
+  { id:"d4", t:"量化三角对比表", w:"第 6 周", star:false },
+  { id:"d5", t:"vLLM 请求生命周期图", w:"第 7 周", star:false },
+  { id:"d6", t:"容量规划文档", w:"第 12 周", star:true }
+];
+
+const SKIP = [
+  { h:"真过时", items:[
+    ["PMPP 第 1 版的架构章节","Tesla / Fermi 时代，没有 Tensor Core。只留 thread/block、shared memory、coalescing、occupancy"],
+    ["同书 OpenCL 章节","今天的 NVIDIA 推理栈里不用"],
+    ["Sze 残本","59 页停在第 2 章，已被免费 survey 完全覆盖"],
+    ["HF 文档 v4.41 / v4.47 / v4.51 页","API 已变，只认 /main/ 路径"],
+    ["CS336 Spring 2025 页面","无录播，Lec 3 之后顺序标题都变了。用 Spring 2026"]
+  ]},
+  { h:"不过时但不对口", items:[
+    ["Sze survey 的 CNN 加速器细节","2017 年 CNN 时代文献，没有 Transformer / attention / KV cache。读第 2–3 章建立能耗视角就停"],
+    ["MIT 6.5940 的 Pruning、NAS、MCUNet、TinyEngine","TinyML 血统，剪枝和 NAS 在 LLM 推理里不是主流手段"],
+    ["CS336 的 A1 / A3 / A4 / A5 与 Lec 9、11、13–17","训练侧内容，和推理无关。只做 A2"],
+    ["CMU 11-868 的 Minitorch 作业","耗时极大；HW7 还需要 TPU v5e"],
+    ["Ultra-Scale Playbook 的训练专属部分","ZeRO 优化器状态分片、梯度累积推理用不到"],
+    ["Berkeley LLM Agents / Agentic AI MOOC","是 agent 方向，不是推理系统"]
+  ]},
+  { h:"状态提醒", items:[
+    ["MLSysBook Vol2","preview 状态，内容还在改。Vol1 稳定"],
+    ["CMU 15-442 Spring 2026","已结课，slides 全公开，但从来没有录播"],
+    ["MIT 6.5940 Fall 2026","正在进行，部分 slides 未放。2024 存档没有 LLM Quantization 和 Long Context 两讲"],
+    ["书的 Ch3","写在 Blackwell 刚发、Rubin 未发的时点，会最先过时"]
+  ]}
+];
+
+const KEY = "ie-roadmap-progress-v1";
+let state = {};
+let storageOK = true;
+
+function load(){
+  try{
+    const raw = localStorage.getItem(KEY);
+    state = raw ? JSON.parse(raw) : {};
+    if(typeof state !== "object" || state === null) state = {};
+  }catch(e){ state = {}; storageOK = false; }
+}
+function save(){
+  try{ localStorage.setItem(KEY, JSON.stringify(state)); }
+  catch(e){ storageOK = false; note(); }
+}
+function note(){
+  const el = document.getElementById("save-note");
+  el.textContent = storageOK
+    ? "进度自动保存在这台设备的浏览器里，换设备不会同步。"
+    : "这个浏览器不让存数据（无痕窗口或站点数据被清），进度只在本次浏览有效。";
+}
+
+const esc = s => s.replace(/&/g,"&amp;").replace(/</g,"&lt;");
+const ids = w => {
+  const a = [];
+  w.read.forEach((_,i)=>a.push(`w${w.n}r${i}`));
+  w.watch.forEach((_,i)=>a.push(`w${w.n}v${i}`));
+  w.do.forEach((_,i)=>a.push(`w${w.n}d${i}`));
+  a.push(`w${w.n}g`);
+  return a;
+};
+const TOTAL = WEEKS.reduce((n,w)=>n+ids(w).length,0);
+
+function itemHTML(id,text,extra){
+  return `<div class="item"><input type="checkbox" id="${id}" data-k="${id}"><label for="${id}">${text}${extra||""}</label></div>`;
+}
+function groupHTML(label,arr,prefix,n){
+  if(!arr.length) return `<div class="grp"><div class="grp-l">${label}</div><p class="none">这周没有</p></div>`;
+  return `<div class="grp"><div class="grp-l">${label}</div>`
+    + arr.map((t,i)=>itemHTML(`w${n}${prefix}${i}`,t)).join("") + `</div>`;
+}
+
+function render(){
+  document.getElementById("s-tot").textContent = TOTAL;
+  document.getElementById("phases").innerHTML = PHASES.map(p=>{
+    const ws = WEEKS.filter(w=>w.p===p.id);
+    return `<section class="phase">
+      <div class="phase-head">
+        <h2>${p.name}</h2>
+        <span class="phase-weeks">${p.weeks}</span>
+        <span class="phase-prog"><i data-prog="${p.id}"></i></span>
+      </div>
+      ${p.note?`<p class="chain-note" style="margin:-.5rem 0 1rem">${p.note}</p>`:""}
+      <div class="weeks">${ws.map(weekHTML).join("")}</div>
+    </section>`;
+  }).join("");
+
+  document.getElementById("deliverables").innerHTML = DELIVERABLES.map(d=>
+    itemHTML(d.id, `${d.star?'<span class="star">★</span> ':""}${d.t}`, `<span>${d.w}</span>`)
+  ).join("");
+
+  document.getElementById("skip").innerHTML = SKIP.map(g=>
+    `<h3>${g.h}</h3><ul>${g.items.map(([a,b])=>`<li><b>${a}</b><i>${b}</i></li>`).join("")}</ul>`
+  ).join("");
+}
+
+function weekHTML(w){
+  const n = ids(w).length;
+  return `<article class="wk" data-wk="${w.n}">
+    <div class="wk-head">
+      <span class="wk-n">${String(w.n).padStart(2,"0")}</span>
+      <span class="wk-t">${w.t}</span>
+      <span class="wk-c" data-count="${w.n}">0/${n}</span>
+      <span class="pill">已过关</span>
+    </div>
+    <div class="wk-body">
+      ${groupHTML("读",w.read,"r",w.n)}
+      ${groupHTML("看",w.watch,"v",w.n)}
+      ${groupHTML("做",w.do,"d",w.n)}
+      <div class="gate">
+        <div class="grp-l">过关标准</div>
+        ${itemHTML(`w${w.n}g`, w.gate)}
+      </div>
+    </div>
+  </article>`;
+}
+
+function sync(){
+  document.querySelectorAll("input[data-k]").forEach(el=>{ el.checked = !!state[el.dataset.k]; });
+  let doneItems = 0, doneWeeks = 0;
+  const perPhase = {};
+  PHASES.forEach(p=>perPhase[p.id]={d:0,t:0});
+
+  WEEKS.forEach(w=>{
+    const list = ids(w);
+    const d = list.filter(k=>state[k]).length;
+    doneItems += d;
+    perPhase[w.p].d += d;
+    perPhase[w.p].t += list.length;
+    const card = document.querySelector(`.wk[data-wk="${w.n}"]`);
+    const full = d === list.length;
+    if(full) doneWeeks++;
+    card.classList.toggle("is-done", full);
+    card.querySelector(`[data-count="${w.n}"]`).textContent = `${d}/${list.length}`;
+  });
+
+  PHASES.forEach(p=>{
+    const {d,t} = perPhase[p.id];
+    document.querySelector(`[data-prog="${p.id}"]`).style.width = t ? (d/t*100)+"%" : "0";
+  });
+
+  const pct = TOTAL ? Math.round(doneItems/TOTAL*100) : 0;
+  document.getElementById("s-wk").textContent = doneWeeks;
+  document.getElementById("s-it").textContent = doneItems;
+  document.getElementById("s-pct").textContent = pct + "%";
+  document.getElementById("s-bar").style.width = pct + "%";
+}
+
+document.addEventListener("change", e=>{
+  const el = e.target;
+  if(!el.dataset || !el.dataset.k) return;
+  if(el.checked) state[el.dataset.k] = 1; else delete state[el.dataset.k];
+  save();
+  sync();
+});
+
+document.getElementById("reset").addEventListener("click", ()=>{
+  const btn = document.getElementById("reset");
+  if(btn.dataset.armed !== "1"){
+    btn.dataset.armed = "1";
+    btn.textContent = "再点一次确认";
+    setTimeout(()=>{ btn.dataset.armed=""; btn.textContent="清空进度"; }, 4000);
+    return;
+  }
+  state = {};
+  save();
+  sync();
+  btn.dataset.armed = "";
+  btn.textContent = "已清空";
+  setTimeout(()=>{ btn.textContent = "清空进度"; }, 1500);
+});
+
+load();
+render();
+sync();
+note();
+</script>

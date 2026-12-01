@@ -1,0 +1,562 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>第 09 章 · 批处理与调度</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../app/tutorial.css">
+</head>
+<body>
+<nav id="site-nav"></nav>
+
+<main class="chapter wrap" data-ch="09">
+
+<header class="ch-head">
+  <p class="ch-kicker">第 09 章</p>
+  <h1>批处理与调度</h1>
+  <p class="ch-question">本章回答：为什么一个长请求能拖垮整批人？</p>
+</header>
+
+<section class="s-basis" id="s-basis">
+  <h2>本章依据</h2>
+  <ul>
+    <li><a href="../../papers/03-serving-scheduling/orca-continuous-batching.pdf#page=5">Orca §3 挑战与方案（p.5）</a> 与 <a href="../../papers/03-serving-scheduling/orca-continuous-batching.pdf#page=8">§4.2 调度算法（p.8）</a> —— 按迭代调度的原始出处</li>
+    <li><a href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=7">Sarathi-Serve §4.1（p.7）</a> —— 分块预填充本体（§2.5 p.4 是既有调度器的综述，不是这个方法的出处）</li>
+    <li><a href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=2">Sarathi-Serve §1（p.2）</a>、<a href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=6">图 7（p.6）</a>、<a href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=7">§4.1（p.7）</a>、<a href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=8">图 9（p.8）</a> —— <b>「搭车」而不是「时间分片」这个机制，本章图 9-4 原先画错了</b>，以及 token 预算这个真正的旋钮</li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fstatic-dynamic-continuous-batching.md">Handbook · 三种批处理</a> —— 工程视角</li>
+    <li><a href="https://docs.vllm.ai/en/stable/configuration/optimization/" target="_blank" rel="noopener">vLLM 优化文档</a> —— 当前默认值</li>
+  </ul>
+  <p class="basis-note">本章有 <b>2</b> 处 <code>[判断]</code>。<b>注意：本章的对照实验方向和直觉相反</b>，见动手一节。</p>
+</section>
+
+<section class="s-scene" id="s-scene">
+  <h2>九个人陪一个人等</h2>
+  <p>十条请求同时到达。九条要生成 50 个 token，一条要生成 2000 个。</p>
+  <p>如果把它们当作一批一起处理，会发生这样的事：</p>
+  <div class="calc">
+    第 50 步：九条已经答完了<br>
+    第 51 到 2000 步：<b>这九个位置空着，但没人能用</b><br>
+    第 2000 步：整批结束，九个人的结果这才一起返回
+  </div>
+  <p>九个本来 1 秒就能答完的人，等了 40 秒。而且这段时间里，卡上十个位置只有一个在干活——<b>算力和显存同时浪费</b>。</p>
+  <p>第 2 章告诉你批要开大，第 3 章告诉你能开多大。这一章讲<b>怎么把批真正用满</b>——因为按上面这种做法，你写的批大小和实际在跑的完全是两回事。</p>
+  <p>本章要修的两个毛病都有正式名字。第一个是上面这种<b>整批同生同死</b>（静态批处理）；第二个叫<b>生成停顿</b>（generation stall）——论文给的定义是<b>在某条请求的两次连续 decode 迭代之间插进了一个或多个 prefill</b> <a class="mk mk-src" href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=6">[源 Sarathi-Serve 图 7 图注 p.6]</a>。记住这个定义，本章后半全是在躲它。</p>
+</section>
+
+<section class="s-mech" id="s-mech">
+  <h2>三种拼批方式</h2>
+
+  <figure class="fig" id="fig-09-1">
+  <div class="fig-scroll">
+  <svg viewBox="0 0 720 330" role="img" aria-label="静态批、动态批与按迭代调度三种方式的时间线对比">
+    <text x="30" y="24" font-size="12.5" fill="var(--fig-bad)">静态批：凑齐一批，一起进，一起出</text>
+    <g>
+      <rect x="30" y="34" width="60" height="16" rx="3" fill="var(--fig-a)" opacity="0.5"/>
+      <rect x="30" y="54" width="60" height="16" rx="3" fill="var(--fig-a)" opacity="0.5"/>
+      <rect x="30" y="74" width="420" height="16" rx="3" fill="var(--fig-a)" opacity="0.5"/>
+      <rect x="30" y="94" width="60" height="16" rx="3" fill="var(--fig-a)" opacity="0.5"/>
+      <g fill="var(--fig-bad)" opacity="0.18">
+        <rect x="90" y="34" width="360" height="16"/><rect x="90" y="54" width="360" height="16"/>
+        <rect x="90" y="94" width="360" height="16"/>
+      </g>
+      <line x1="450" y1="28" x2="450" y2="116" stroke="var(--fig-bad)" stroke-width="2"/>
+      <text x="462" y="74" font-size="11.5" fill="var(--fig-bad)">全部在此刻才返回</text>
+    </g>
+    <text x="250" y="128" text-anchor="middle" font-size="11" fill="var(--fig-bad)">浅色 = 占着位置却没在算</text>
+
+    <text x="30" y="160" font-size="12.5" fill="var(--fig-warn)">动态批：等一小会儿再凑，但一旦开跑还是整批走完</text>
+    <g>
+      <rect x="30" y="170" width="60" height="16" rx="3" fill="var(--fig-a)" opacity="0.5"/>
+      <rect x="30" y="190" width="420" height="16" rx="3" fill="var(--fig-a)" opacity="0.5"/>
+      <rect x="30" y="210" width="60" height="16" rx="3" fill="var(--fig-a)" opacity="0.5"/>
+      <g fill="var(--fig-bad)" opacity="0.18">
+        <rect x="90" y="170" width="360" height="16"/><rect x="90" y="210" width="360" height="16"/>
+      </g>
+      <line x1="450" y1="164" x2="450" y2="232" stroke="var(--fig-warn)" stroke-width="2"/>
+      <text x="462" y="200" font-size="11.5" fill="var(--fig-warn)">浪费没有根本改变</text>
+    </g>
+
+    <text x="30" y="252" font-size="12.5" fill="var(--fig-good)">按迭代调度：每走一步都重新编队</text>
+    <g>
+      <rect x="30" y="262" width="60" height="16" rx="3" fill="var(--fig-good)" opacity="0.5"/>
+      <rect x="92" y="262" width="80" height="16" rx="3" fill="var(--fig-c)" opacity="0.5"/>
+      <rect x="174" y="262" width="70" height="16" rx="3" fill="var(--fig-c)" opacity="0.5"/>
+      <rect x="246" y="262" width="90" height="16" rx="3" fill="var(--fig-c)" opacity="0.5"/>
+      <rect x="338" y="262" width="112" height="16" rx="3" fill="var(--fig-c)" opacity="0.5"/>
+      <rect x="30" y="282" width="420" height="16" rx="3" fill="var(--fig-a)" opacity="0.5"/>
+      <rect x="30" y="302" width="60" height="16" rx="3" fill="var(--fig-good)" opacity="0.5"/>
+      <rect x="92" y="302" width="76" height="16" rx="3" fill="var(--fig-c)" opacity="0.5"/>
+      <rect x="170" y="302" width="100" height="16" rx="3" fill="var(--fig-c)" opacity="0.5"/>
+      <rect x="272" y="302" width="88" height="16" rx="3" fill="var(--fig-c)" opacity="0.5"/>
+      <rect x="362" y="302" width="88" height="16" rx="3" fill="var(--fig-c)" opacity="0.5"/>
+    </g>
+    <text x="462" y="290" font-size="11.5" fill="var(--fig-good)">答完就走，新人立刻补位</text>
+    <text x="30" y="326" font-size="11.5" fill="var(--fig-muted)">同一张卡、同样的请求——差别只在「什么时候允许换人」</text>
+  </svg>
+  </div>
+  <figcaption>
+    <b>图 9-1</b> 三种拼批方式
+    <span class="fig-read">这张图在说：浪费不是来自批太小，而是来自「必须等整批跑完才能换人」这条约束。</span>
+  </figcaption>
+  </figure>
+
+  <p>第三种做法的关键，在于<b>把调度的时间粒度从"一整条请求"降到"一步生成"</b> <a class="mk mk-src" href="../../papers/03-serving-scheduling/orca-continuous-batching.pdf#page=8">[源 Orca §4.2]</a>。</p>
+
+  <figure class="fig" id="fig-09-2">
+  <svg viewBox="0 0 720 260" role="img" aria-label="每一步生成之后调度器都有一次重新编队的机会">
+    <line x1="40" y1="120" x2="680" y2="120" stroke="var(--fig-line)" stroke-width="2"/>
+    <g>
+      <rect x="60" y="104" width="70" height="32" rx="5" fill="var(--fig-a)" opacity="0.4" stroke="var(--fig-a)" stroke-width="1.2"/>
+      <rect x="160" y="104" width="70" height="32" rx="5" fill="var(--fig-a)" opacity="0.4" stroke="var(--fig-a)" stroke-width="1.2"/>
+      <rect x="260" y="104" width="70" height="32" rx="5" fill="var(--fig-a)" opacity="0.4" stroke="var(--fig-a)" stroke-width="1.2"/>
+      <rect x="360" y="104" width="70" height="32" rx="5" fill="var(--fig-a)" opacity="0.4" stroke="var(--fig-a)" stroke-width="1.2"/>
+      <text x="95" y="125" text-anchor="middle" font-size="11" fill="var(--fig-ink)">一步</text>
+      <text x="195" y="125" text-anchor="middle" font-size="11" fill="var(--fig-ink)">一步</text>
+      <text x="295" y="125" text-anchor="middle" font-size="11" fill="var(--fig-ink)">一步</text>
+      <text x="395" y="125" text-anchor="middle" font-size="11" fill="var(--fig-ink)">一步</text>
+      <text x="470" y="125" font-size="11" fill="var(--fig-muted)">…</text>
+    </g>
+    <g stroke="var(--fig-good)" stroke-width="2">
+      <line x1="145" y1="94" x2="145" y2="146"/><line x1="245" y1="94" x2="245" y2="146"/>
+      <line x1="345" y1="94" x2="345" y2="146"/><line x1="445" y1="94" x2="445" y2="146"/>
+    </g>
+    <text x="295" y="78" text-anchor="middle" font-size="12" fill="var(--fig-good)">每个绿线处，调度器都可以：</text>
+    <text x="295" y="172" text-anchor="middle" font-size="11.5" fill="var(--fig-good)">踢掉已完成的 · 放进排队的 · 重排优先级</text>
+
+    <rect x="500" y="60" width="180" height="120" rx="9" fill="var(--fig-c)" opacity="0.12" stroke="var(--fig-c)" stroke-width="1.5"/>
+    <text x="590" y="84" text-anchor="middle" font-size="12" fill="var(--fig-c)">为什么能这么做</text>
+    <text x="516" y="106" font-size="11" fill="var(--fig-ink)">每一步在数学上是独立的：</text>
+    <text x="516" y="126" font-size="11" fill="var(--fig-ink)">读各自的缓存、算一个 token。</text>
+    <text x="516" y="146" font-size="11" fill="var(--fig-ink)">批里是谁，不影响结果，</text>
+    <text x="516" y="166" font-size="11" fill="var(--fig-ink)">只影响这一步有多划算。</text>
+
+    <text x="40" y="214" font-size="12.5" fill="var(--fig-c)">于是「批大小」不再是一个固定值，而是每一步都在变的瞬时值。</text>
+    <text x="40" y="236" font-size="11.5" fill="var(--fig-muted)">第 2 章说的算术强度，用的正是这个瞬时值——所以填不满批，强度就上不去。</text>
+  </svg>
+  <figcaption>
+    <b>图 9-2</b> 按迭代调度的切换点
+    <span class="fig-read">这张图在说：每一步结束都是一次换人机会，正是这个粒度让位置不再空等。</span>
+  </figcaption>
+  </figure>
+
+  <aside class="misconception">
+    <h3>常见误解</h3>
+    <p><b>很多人以为</b>把 <code>max-num-seqs</code> 设大就等于批大。<b>其实</b>那只是上限。<b>因为</b>真实批大小取决于<b>同一时刻有多少请求在跑</b>——如果请求稀疏、或者显存只够装几条（第 3 章），实际批可能只有个位数。你以为算术强度是 128，实际是 6。</p>
+    <p><b>很多人以为</b>这些调度优化需要自己开启。<b>其实</b>主流引擎的新版本<b>默认就开着</b>。<b>因为</b>它们早已成为标准做法——所以本章的实验方向是反的：要关掉它们才能看到差别，见动手一节。</p>
+  </aside>
+</section>
+
+<section class="s-quant" id="s-quant">
+  <h2>第二个麻烦：prefill 会打断 decode</h2>
+
+  <p>换人机制解决了"答完的人占着位置"。但还有一类浪费来自<b>两个阶段的工作量差异</b>（第 1 章）。</p>
+
+  <p><b>先把这件事写成式子</b>，否则后面那个「旋钮」只能靠感觉拧。调度器每一步真正在分配的，
+  是一个<b>token 预算</b>——论文管它叫 token budget，一批里的 token 总数被它卡住 <a class="mk mk-src" href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=8">[源 Sarathi-Serve §4.2 p.8；怎么定这个预算在 §4.3 p.9]</a>：</p>
+
+  <div class="calc">
+    设每步的 token 预算 = <b>B</b>，正在生成的请求数 = <b>D</b>（每条每步恰好 1 个 token）<br>
+    <span>前提是 <b>D &lt; B</b>——decode 先占额度，<b>D 一旦顶到 B，这一步一个 prefill token 都搭不上</b>，
+    新请求只能干等，式子里的分母变成 0 也正是这个意思</span><br>
+    一步里留给预填充搭车的额度 = <b>B − D</b><br>
+    一条长度 P 的提示词需要的步数 = <b>⌈P ÷ (B − D)⌉</b> <a class="mk mk-calc">[算]</a><br>
+    它的首字延迟 ≈ <b>⌈P ÷ (B − D)⌉ × 每步时间</b> <a class="mk mk-calc">[算]</a>
+  </div>
+
+  <p>代进具体数（论文给 Mistral-7B 在单张 A100 上用的预算就是 <b>256</b><a class="mk mk-src" href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=8">[源 Sarathi-Serve 图 9 p.8]</a>）：</p>
+
+  <div class="calc">
+    B = 256、D = 32、P = 4000　→　每步能搭 224 个 prefill token，需要 <b>18 步</b> <a class="mk mk-calc">[算]</a><br>
+    按每步 20 ms 算，首字 ≈ <b>360 ms</b>；而不切的话这 4000 个 token 挤在一步里，
+    那一步会长到让所有在跑的请求都卡住 <a class="mk mk-calc">[算]</a><br>
+    <span><b>那个 20 ms 是为了算得下去才按住不动的</b>：混合批里多搭了 prefill token，一步会比纯 decode 的一步慢一些，
+    论文图 9 整张图就是在量这个「搭车的增量成本」，并说明 naive 的整条 prefill 混批能把单步延迟推高到 28.3 倍，
+    而切块把它压回一个紧得多的界内 <a class="mk mk-src" href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=8">[源 Sarathi-Serve §4.2 与图 9 p.8]</a>。
+    <b>所以这里算出来的 360 ms 是个下限</b>，真机上会偏大</span><br>
+    <span>→ <b>注意 D 在分母上</b>：正在生成的请求越多，留给预填充的额度越小，新请求的首字越慢。
+    这就是「并发一高，新用户等得更久」的算术来源，也是论文说
+    <b>Sarathi 对延迟的相对影响会随 decode 批大小和上下文长度变小</b>的另一面 <a class="mk mk-src" href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=8">[源 Sarathi-Serve 图 9 图注 p.8]</a></span>
+  </div>
+
+  <figure class="fig" id="fig-09-3">
+  <div class="fig-scroll">
+  <svg viewBox="0 0 720 280" role="img" aria-label="一个长提示词的预填充插入后，正在生成的请求全部被迫等待">
+    <text x="30" y="24" font-size="12.5" fill="var(--fig-muted)">三条请求正在平稳地逐字生成：</text>
+    <g>
+      <g fill="var(--fig-good)" opacity="0.5">
+        <rect x="30" y="36" width="26" height="14" rx="2"/><rect x="60" y="36" width="26" height="14" rx="2"/>
+        <rect x="90" y="36" width="26" height="14" rx="2"/><rect x="120" y="36" width="26" height="14" rx="2"/>
+        <rect x="30" y="56" width="26" height="14" rx="2"/><rect x="60" y="56" width="26" height="14" rx="2"/>
+        <rect x="90" y="56" width="26" height="14" rx="2"/><rect x="120" y="56" width="26" height="14" rx="2"/>
+        <rect x="30" y="76" width="26" height="14" rx="2"/><rect x="60" y="76" width="26" height="14" rx="2"/>
+        <rect x="90" y="76" width="26" height="14" rx="2"/><rect x="120" y="76" width="26" height="14" rx="2"/>
+      </g>
+      <text x="160" y="68" font-size="11" fill="var(--fig-good)">每步约 20 ms，稳定</text>
+    </g>
+
+    <rect x="300" y="30" width="190" height="66" rx="6" fill="var(--fig-bad)" opacity="0.35" stroke="var(--fig-bad)" stroke-width="2"/>
+    <text x="395" y="56" text-anchor="middle" font-size="12" fill="var(--fig-ink)">新请求的预填充</text>
+    <text x="395" y="76" text-anchor="middle" font-size="11" fill="var(--fig-ink)">4000 token，一次要算完</text>
+
+    <g fill="var(--fig-bad)" opacity="0.18">
+      <rect x="300" y="36" width="190" height="14"/><rect x="300" y="56" width="190" height="14"/>
+      <rect x="300" y="76" width="190" height="14"/>
+    </g>
+
+    <g fill="var(--fig-good)" opacity="0.5">
+      <rect x="500" y="36" width="26" height="14" rx="2"/><rect x="530" y="36" width="26" height="14" rx="2"/>
+      <rect x="500" y="56" width="26" height="14" rx="2"/><rect x="530" y="56" width="26" height="14" rx="2"/>
+      <rect x="500" y="76" width="26" height="14" rx="2"/><rect x="530" y="76" width="26" height="14" rx="2"/>
+    </g>
+
+    <line x1="300" y1="106" x2="490" y2="106" stroke="var(--fig-bad)" stroke-width="2"/>
+    <text x="395" y="126" text-anchor="middle" font-size="12" fill="var(--fig-bad)">这段时间里，三条请求一个字都吐不出来</text>
+    <text x="395" y="146" text-anchor="middle" font-size="11.5" fill="var(--fig-muted)">对用户表现为：说得好好的，突然卡住一下</text>
+
+    <line x1="30" y1="170" x2="690" y2="170" stroke="var(--fig-line)" stroke-width="1"/>
+    <text x="30" y="196" font-size="12.5" fill="var(--fig-ink)">为什么插一下这么久？第 1 章算过：预填充的工作量正比于提示词长度。</text>
+    <text x="30" y="218" font-size="12.5" fill="var(--fig-ink)">4000 token 的预填充，工作量相当于几千步生成。</text>
+    <text x="30" y="246" font-size="12.5" fill="var(--fig-c)">这就是尾延迟的主要来源之一——而且它和「谁先来」无关，纯粹由请求长短决定。</text>
+    <text x="30" y="268" font-size="11.5" fill="var(--fig-muted)">第 4 章说 p99 由排队主导，这张图就是其中一种排队。</text>
+  </svg>
+  </div>
+  <figcaption>
+    <b>图 9-3</b> 预填充打断生成
+    <span class="fig-read">这张图在说：用户感到的「突然卡一下」，多半是别人的长提示词正在插队。</span>
+  </figcaption>
+  </figure>
+
+  <p>对策是<b>把长预填充切成小块，和正在进行的生成拼进同一个批里</b> <a class="mk mk-src" href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=7">[源 Sarathi-Serve §4.1 p.7]</a>。
+  <b>这里的措辞很要紧，差一点意思就全变了。</b>论文的原话是：
+  <b>把所有正在进行的 decode 和一（或多）个 prefill 块「合并」成一个批，直到这个批填满预先设定的 token 预算</b>，
+  从而让新请求加入时<b>不必暂停正在进行的 decode</b> <a class="mk mk-src" href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=2">[源 Sarathi-Serve §1 p.2]</a>。
+  §4.1 把这件事的理由讲得更透：<b>decode 批严重受内存限制、算术强度很低，这份「强度余量」正好可以让额外的计算搭车</b>
+  <a class="mk mk-src" href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=7">[源 Sarathi-Serve §4.1 p.7]</a>——
+  所以它不是「这一步做生成、下一步做预填充」的轮流，而是<b>同一步里两件事一起做</b>（论文称之为 hybrid batch）。
+  这个区别决定了逐字节奏能不能保住：轮流的话 decode 照样会隔几步停一次，搭车才真的不停。</p>
+
+  <figure class="fig" id="fig-09-4">
+  <div class="fig-scroll">
+  <svg viewBox="0 0 720 300" role="img" aria-label="分块预填充：每一步是一个混合批，正在进行的 decode 与一块 prefill 在同一步里一起算，而不是两者轮流占用不同的步">
+    <text x="30" y="24" font-size="12.5" fill="var(--fig-bad)">切之前：整条预填充挤在同一步里，这一步长到所有人都在等</text>
+    <g>
+      <rect x="40" y="40" width="36" height="34" rx="3" fill="var(--fig-good)" opacity="0.55"/>
+      <rect x="86" y="40" width="36" height="34" rx="3" fill="var(--fig-good)" opacity="0.55"/>
+      <rect x="132" y="40" width="250" height="34" rx="3" fill="var(--fig-bad)" opacity="0.45"/>
+      <rect x="388" y="40" width="36" height="34" rx="3" fill="var(--fig-good)" opacity="0.55"/>
+      <rect x="434" y="40" width="36" height="34" rx="3" fill="var(--fig-good)" opacity="0.55"/>
+      <text x="257" y="61" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)">预填充 4000 token，全在这一步</text>
+    </g>
+    <line x1="132" y1="82" x2="382" y2="82" stroke="var(--fig-bad)" stroke-width="1.5"/>
+    <text x="132" y="100" font-size="11.5" fill="var(--fig-bad)">生成停顿：这段时间里没有任何请求吐出 token</text>
+
+    <text x="30" y="128" font-size="12.5" fill="var(--fig-good)">切之后：每一步仍然是<tspan font-weight="600">一个批</tspan>，但这个批里同时装着 decode 和一块 prefill</text>
+    <g>
+      <rect x="40" y="140" width="36" height="34" rx="3" fill="none" stroke="var(--fig-line)" stroke-width="1.2"/>
+      <rect x="40" y="140.6" width="34.8" height="21" rx="2" fill="var(--fig-c)" opacity="0.5"/>
+      <rect x="40" y="161.6" width="34.8" height="11.8" fill="var(--fig-good)" opacity="0.55"/>
+      <rect x="86" y="140" width="36" height="34" rx="3" fill="none" stroke="var(--fig-line)" stroke-width="1.2"/>
+      <rect x="86" y="140.6" width="34.8" height="21" rx="2" fill="var(--fig-c)" opacity="0.5"/>
+      <rect x="86" y="161.6" width="34.8" height="11.8" fill="var(--fig-good)" opacity="0.55"/>
+      <rect x="132" y="140" width="36" height="34" rx="3" fill="none" stroke="var(--fig-line)" stroke-width="1.2"/>
+      <rect x="132" y="140.6" width="34.8" height="21" rx="2" fill="var(--fig-c)" opacity="0.5"/>
+      <rect x="132" y="161.6" width="34.8" height="11.8" fill="var(--fig-good)" opacity="0.55"/>
+      <rect x="178" y="140" width="36" height="34" rx="3" fill="none" stroke="var(--fig-line)" stroke-width="1.2"/>
+      <rect x="178" y="140.6" width="34.8" height="21" rx="2" fill="var(--fig-c)" opacity="0.5"/>
+      <rect x="178" y="161.6" width="34.8" height="11.8" fill="var(--fig-good)" opacity="0.55"/>
+      <rect x="224" y="140" width="36" height="34" rx="3" fill="none" stroke="var(--fig-line)" stroke-width="1.2"/>
+      <rect x="224" y="140.6" width="34.8" height="21" rx="2" fill="var(--fig-c)" opacity="0.5"/>
+      <rect x="224" y="161.6" width="34.8" height="11.8" fill="var(--fig-good)" opacity="0.55"/>
+      <rect x="270" y="140" width="36" height="34" rx="3" fill="none" stroke="var(--fig-line)" stroke-width="1.2"/>
+      <rect x="270" y="140.6" width="34.8" height="21" rx="2" fill="var(--fig-c)" opacity="0.5"/>
+      <rect x="270" y="161.6" width="34.8" height="11.8" fill="var(--fig-good)" opacity="0.55"/>
+      <rect x="316" y="140" width="36" height="34" rx="3" fill="none" stroke="var(--fig-line)" stroke-width="1.2"/>
+      <rect x="316" y="140.6" width="34.8" height="21" rx="2" fill="var(--fig-c)" opacity="0.5"/>
+      <rect x="316" y="161.6" width="34.8" height="11.8" fill="var(--fig-good)" opacity="0.55"/>
+    </g>
+    <text x="40" y="192" font-size="11.5" fill="var(--fig-good)">每一步都照常吐出 token —— 逐字节奏不中断</text>
+
+    <g font-size="10.5">
+      <rect x="400" y="138" width="14" height="12" fill="var(--fig-c)" opacity="0.5"/>
+      <text x="420" y="148" fill="var(--fig-muted)">这一步里搭车的 prefill token</text>
+      <rect x="400" y="156" width="14" height="12" fill="var(--fig-good)" opacity="0.55"/>
+      <text x="420" y="166" fill="var(--fig-muted)">这一步里在跑的 decode token（每条 1 个）</text>
+      <text x="400" y="186" fill="var(--fig-ink)">两者加起来 ≤ 每步的 token 预算 B</text>
+    </g>
+
+    <rect x="30" y="212" width="660" height="72" rx="8" fill="var(--fig-warn)" opacity="0.12" stroke="var(--fig-warn)" stroke-width="1.5"/>
+    <text x="46" y="234" font-size="12" fill="var(--fig-warn)">代价：那条新请求的首字来得更慢了——它的预填充被摊到 ⌈P ÷ (B − D)⌉ 步里。</text>
+    <text x="46" y="256" font-size="11.5" fill="var(--fig-muted)">于是你得到一个旋钮：预算切得越小，老用户越顺畅，新用户等首字越久。</text>
+    <text x="46" y="276" font-size="11.5" fill="var(--fig-muted)">注意 D 在分母上：在跑的请求越多，留给预填充的额度越少。</text>
+  </svg>
+  </div>
+  <figcaption>
+    <b>图 9-4</b> 分块预填充：搭车，不是轮流
+    <span class="fig-read">这张图在说：它没有消灭工作量，只是把一次长卡顿摊成许多次小延迟——而关键在于那些小块是<b>和生成挤在同一步里</b>算的，不是和生成轮流占步。</span>
+  </figcaption>
+  </figure>
+
+  <p class="basis-note"><b>这张图这一轮重画过，原先画错了机制。</b>原图把切之后的时间轴画成
+  「生成一步 → 预填充一小块 → 生成一步 → 预填充一小块」的<b>交替方块</b>，
+  那是<b>时间分片</b>（time-slicing）。<b>但论文做的不是分片，是搭车。</b>
+  原话是把所有正在进行的 decode 与一（或多）个 prefill 块<b>合并进同一个批</b>，
+  直到填满预设的 token 预算 <a class="mk mk-src" href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=2">[源 Sarathi-Serve §1 p.2]</a>，
+  §4.1 还给了为什么能这么干的理由——<b>decode 批的算术强度低得有余量，正好让额外计算搭车</b>
+  <a class="mk mk-src" href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=7">[源 Sarathi-Serve §4.1 p.7]</a>。
+  <b>这个区别不是画法问题，它决定结论对不对</b>：如果真是交替占步，那么每插一个预填充块，
+  decode 就还是会停一步，逐字间隔照样有规律的毛刺；只有「同一步里一起算」才真的做到
+  论文说的<b>不暂停正在进行的 decode</b>。
+  顺带一提，Orca 也支持混合批，但它<b>不切块</b>，所以含长提示词的那一步执行时间依然很长、
+  停顿依然存在——<b>混合批只是必要条件，切块才是充分条件</b> <a class="mk mk-src" href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=6">[源 Sarathi-Serve 图 7 图注 p.6]</a>。</p>
+
+  <figure class="fig" id="fig-09-5">
+  <svg viewBox="0 0 720 330" role="img" aria-label="分块大小对首字延迟与逐字间隔的反向影响">
+    <line x1="80" y1="260" x2="660" y2="260" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <line x1="80" y1="40" x2="80" y2="260" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <text x="370" y="302" text-anchor="middle" font-size="13" fill="var(--fig-muted)">每步允许塞多少预填充 token（块大小）</text>
+
+    <g font-size="11" fill="var(--fig-muted)">
+      <text x="80" y="278" text-anchor="middle">128</text>
+      <text x="225" y="278" text-anchor="middle">512</text>
+      <text x="370" y="278" text-anchor="middle">1024</text>
+      <text x="515" y="278" text-anchor="middle">2048</text>
+      <text x="655" y="278" text-anchor="middle">不切</text>
+    </g>
+
+    <path d="M80,70 C200,110 300,160 450,200 C540,222 600,232 655,236"
+          fill="none" stroke="var(--fig-a)" stroke-width="2.5"/>
+    <text x="96" y="62" font-size="12" fill="var(--fig-a)">新请求的首字延迟：块越小越慢</text>
+
+    <path d="M80,240 C200,236 300,228 450,200 C540,170 600,110 655,60"
+          fill="none" stroke="var(--fig-b)" stroke-width="2.5" stroke-dasharray="7 5"/>
+    <text x="470" y="100" font-size="12" fill="var(--fig-b)">在跑请求的逐字抖动：块越大越差</text>
+
+    <rect x="400" y="40" width="110" height="220" fill="var(--fig-good)" opacity="0.10"/>
+    <line x1="455" y1="40" x2="455" y2="260" stroke="var(--fig-good)" stroke-width="1.5" stroke-dasharray="4 4"/>
+    <text x="455" y="32" text-anchor="middle" font-size="12" fill="var(--fig-good)">甜区：两边都还能接受</text>
+
+    <text x="80" y="318" font-size="11.5" fill="var(--fig-muted)">具体位置取决于你的提示词长度分布和 SLO——必须自己测，没有通用值。</text>
+  </svg>
+  <figcaption>
+    <b>图 9-5</b> 块大小的两难
+    <span class="fig-read">这张图在说：这个旋钮在新用户和老用户之间分配痛苦，往哪拧取决于你的产品更在乎谁。</span>
+  </figcaption>
+  </figure>
+
+  <p class="basis-note"><b>左端不是「越小越好」，它有自己的代价。</b>手册写得很直接：
+  <b>块切得过小会降低 GPU 利用率，还会额外增加注意力的开销</b> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fstatic-dynamic-continuous-batching.md&amp;sec=Chunked%20prefill">[源 Handbook · 三种批处理 §分块预填充]</a>——
+  因为同一段上下文会被反复读进来算注意力。所以这条曲线左端会翘起来，甜区才是中间那一段。
+  <b>收益有多大也有实测可参照</b>：在尾延迟约束下，Sarathi-Serve 相对 vLLM 把服务容量提到
+  <b>Mistral-7B 单卡 2.6 倍、Yi-34B 双卡最高 3.7 倍、Falcon-180B 配流水并行最高 5.6 倍</b>
+  <a class="mk mk-src" href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=1">[源 Sarathi-Serve 摘要 p.1]</a>。
+  <b>注意这是「容量」而不是「延迟」</b>——同一个 SLO 下能多接多少请求，口径和第 4 章的 goodput 是一回事。</p>
+
+  <div data-widget="W4"></div>
+
+  <p class="verify"><b>验证点：</b>构造一组混合负载——大量短请求持续在跑，中途插入一条超长提示词的请求。<b>记录在跑请求的逐字间隔</b>。关掉分块预填充时，插入的那一刻应该出现一个明显的尖峰；打开后尖峰应该变矮变宽。<b>这个尖峰的高度就是你的 p99 来源之一。</b></p>
+</section>
+
+<section class="s-tradeoff" id="s-tradeoff">
+  <h2>调度器每一步在决定什么</h2>
+
+  <figure class="fig" id="fig-09-6">
+  <div class="fig-scroll">
+  <svg viewBox="0 0 720 300" role="img" aria-label="调度器在每一步要做的几项决策">
+    <rect x="24" y="30" width="200" height="240" rx="10" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <text x="124" y="54" text-anchor="middle" font-size="12.5" fill="var(--fig-muted)">候选池</text>
+    <g font-size="11" fill="var(--fig-ink)">
+      <text x="40" y="80">· 正在生成的请求</text>
+      <text x="40" y="104">· 等待预填充的新请求</text>
+      <text x="40" y="128">· 被挤出去等着恢复的</text>
+      <text x="40" y="152">· 刚到还没排上的</text>
+    </g>
+    <text x="40" y="190" font-size="11" fill="var(--fig-muted)">约束：</text>
+    <text x="40" y="212" font-size="11" fill="var(--fig-bad)">显存装不下更多了（第 3 章）</text>
+    <text x="40" y="234" font-size="11" fill="var(--fig-bad)">这一步的 token 预算有限</text>
+
+    <text x="248" y="150" font-size="18" fill="var(--fig-muted)">→</text>
+
+    <rect x="280" y="30" width="200" height="240" rx="10" fill="var(--fig-surface)" stroke="var(--fig-a)" stroke-width="2"/>
+    <text x="380" y="54" text-anchor="middle" font-size="12.5" fill="var(--fig-a)">每一步要决定</text>
+    <g font-size="11" fill="var(--fig-ink)">
+      <text x="296" y="80">① 这一步带谁</text>
+      <text x="296" y="104">② 给预填充留多少额度</text>
+      <text x="296" y="128">③ 显存不够时踢谁</text>
+      <text x="296" y="152">④ 踢掉的缓存扔还是留</text>
+      <text x="296" y="176">⑤ 被踢的什么时候恢复</text>
+    </g>
+    <text x="296" y="214" font-size="11" fill="var(--fig-muted)">③④⑤ 是抢占策略，</text>
+    <text x="296" y="234" font-size="11" fill="var(--fig-muted)">扔掉要重算，留着要占地方</text>
+
+    <text x="504" y="150" font-size="18" fill="var(--fig-muted)">→</text>
+
+    <rect x="536" y="30" width="160" height="240" rx="10" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <text x="616" y="54" text-anchor="middle" font-size="12.5" fill="var(--fig-muted)">后果</text>
+    <text x="552" y="82" font-size="11" fill="var(--fig-good)">批填得满 → 强度高</text>
+    <text x="552" y="106" font-size="11" fill="var(--fig-good)">节奏稳 → 抖动小</text>
+    <text x="552" y="136" font-size="11" fill="var(--fig-bad)">填不满 → 白跑一趟</text>
+    <text x="552" y="160" font-size="11" fill="var(--fig-bad)">频繁抢占 → 来回重算</text>
+    <text x="552" y="196" font-size="11" fill="var(--fig-muted)">第 2 章的算术强度，</text>
+    <text x="552" y="216" font-size="11" fill="var(--fig-muted)">其实是调度器的产物</text>
+  </svg>
+  </div>
+  <figcaption>
+    <b>图 9-6</b> 调度器的决策点
+    <span class="fig-read">这张图在说：前几章算出的那个理想批大小，能不能变成现实，全看这五个决策做得好不好。</span>
+  </figcaption>
+  </figure>
+
+  <div data-widget="W3"></div>
+
+  <figure class="fig" id="fig-09-7">
+  <svg viewBox="0 0 720 270" role="img" aria-label="请求长度越不均匀，调度带来的收益越大">
+    <line x1="80" y1="210" x2="660" y2="210" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <line x1="80" y1="36" x2="80" y2="210" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <text x="370" y="236" text-anchor="middle" font-size="13" fill="var(--fig-muted)">请求长度的不均匀程度</text>
+    <text x="24" y="123" font-size="12.5" fill="var(--fig-muted)" transform="rotate(-90 24 123)" text-anchor="middle">按迭代调度的收益</text>
+
+    <path d="M80,200 C200,185 320,140 460,95 C540,70 600,56 660,48"
+          fill="none" stroke="var(--fig-good)" stroke-width="3"/>
+
+    <circle cx="110" cy="196" r="5" fill="var(--fig-muted)"/>
+    <text x="104" y="124" font-size="11.5" fill="var(--fig-muted)">全都差不多长：收益很小</text>
+    <text x="104" y="140" font-size="11" fill="var(--fig-muted)">静态批也不会浪费多少</text>
+
+    <circle cx="520" cy="78" r="6" fill="var(--fig-good)"/>
+    <text x="656" y="124" text-anchor="end" font-size="11.5" fill="var(--fig-good)">长短混杂：收益巨大</text>
+    <text x="656" y="142" text-anchor="end" font-size="11" fill="var(--fig-muted)">真实的对话负载就在这一带</text>
+
+    <text x="80" y="266" font-size="11.5" fill="var(--fig-c)">所以用等长请求做压测，会系统性低估这些调度优化的价值（第 4 章也提过这个坑）。</text>
+  </svg>
+  <figcaption>
+    <b>图 9-7</b> 收益取决于负载的不均匀程度
+    <span class="fig-read">这张图在说：调度优化的价值由你的负载形状决定，等长压测看不出它好在哪。</span>
+  </figcaption>
+  </figure>
+</section>
+
+<section class="s-limits" id="s-limits">
+  <h2>调度解决不了的事</h2>
+  <ul>
+    <li><b>显存不够时，调度只能决定谁等。</b>第 3 章的上限是硬的；调度器能做的是让等待更公平、更少浪费，不能变出空间</li>
+    <li><b>负载本身均匀时收益很小。</b>如果你的请求长度高度一致（比如固定模板的分类任务），这一章的大部分内容收益有限</li>
+    <li><b>抢占不是免费的。</b>把请求踢出去，它的缓存要么丢弃（恢复时重算）要么占着地方。频繁抢占会让系统在来回倒腾上耗掉大量算力 <a class="mk mk-judge">[判断]</a></li>
+    <li><b>它改善不了单条请求的最好情况。</b>空载时发一条请求，这一章的所有优化都不起作用——它们优化的是「很多人同时来」的情况</li>
+    <li><b>参数需要按负载调。</b>块大小、批上限这些没有通用最优值，换个负载形状就要重调 <a class="mk mk-judge">[判断]</a></li>
+  </ul>
+</section>
+
+<section class="s-lab" id="s-lab">
+  <h2>动手：关掉它们，看退化</h2>
+  <div class="lab-meta">
+    <span class="plat">本地或 Colab</span><span>约 1 小时</span>
+  </div>
+  <p>动手前先过一遍 <a href="E-cloud-setup.html">附录 E · 云环境搭建</a>——选卡、建 pod、参数默认值的核对状态都在那里。</p>
+
+  <p style="padding:.9rem 1.1rem;background:var(--warn-soft);border-radius:9px">
+    <b>本章实验的方向和前几章相反。</b> 主流引擎的新版本<b>默认已经开启</b>按迭代调度和分块预填充，
+    所以不存在「打开它看提升」这回事——照那个思路做，你会发现开关前后没区别，然后怀疑自己测错了。
+    <b>正确做法是关掉它们，观察性能退化。</b> 具体开关名随版本变化，<b>先跑 <code>vllm serve --help</code> 确认当前默认值</b>。
+  </p>
+
+  <div class="track">
+    <h3>纯算轨 <em>先做这个</em></h3>
+    <p>回到开头那个场景：九条 50 token、一条 2000 token。算出两种做法下的<b>总 GPU 步数</b>和<b>九条短请求的平均完成时间</b>：(a) 整批一起走完；(b) 每步可换人。<b>预测两者的差距</b>。</p>
+  </div>
+
+  <div class="track">
+    <h3>有卡轨 <em>验证</em></h3>
+    <p>用<b>长短混合</b>的负载压测，这是本实验成立的前提——等长请求看不出差别：</p>
+    <pre><code># 1. 先看当前默认开了什么
+vllm serve --help | grep -i -E "chunked|prefill|num-seqs|scheduling"
+
+# 2. 基线：默认配置
+vllm serve &lt;模型&gt; --max-model-len 4096
+vllm bench serve --model &lt;模型&gt; --max-concurrency 16 \
+  --dataset-name sharegpt --dataset-path ./ShareGPT_V3_unfiltered_cleaned_split.json
+# ↑ 必须显式指定混合长度的数据集。**默认的 random 是等长请求**，
+#   而等长正是本实验看不出差别的那种负载——不换数据集，这一步必然得到「没区别」。
+# ShareGPT 数据集要自己下，--dataset-name sharegpt 不会帮你下：
+# wget https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered/resolve/main/ShareGPT_V3_unfiltered_cleaned_split.json
+
+# 3. 关掉分块预填充再测一次（参数名以 --help 为准）
+# 4. 对比两次的 TTFT p99 和 逐字间隔 p99，而不是均值</code></pre>
+  </div>
+
+  <p class="verify"><b>验证点：</b>关掉之后，<b>均值可能变化不大，但 p99 应该明显变差</b>——这正是第 4 章说的「均值掩盖尾部」。如果 p99 也没变，检查两件事：负载是不是太均匀（图 9-7），以及并发是不是太低根本没形成排队。<b>两种情况下这一章的优化本来就不该有收益</b>，这也是一个有价值的结论。</p>
+</section>
+
+<section class="s-source" id="s-source">
+  <h2>想深入的话</h2>
+  <ul>
+    <li><a href="../../papers/03-serving-scheduling/orca-continuous-batching.pdf#page=5">Orca §3（p.5）</a>
+      <span class="why">按迭代调度的动机，讲得比任何二手材料都清楚</span></li>
+    <li><a href="../../papers/03-serving-scheduling/orca-continuous-batching.pdf#page=8">Orca §4.2（p.8）</a>
+      <span class="why">调度算法本体。工程实现早被超越，但思路的原始表述在这里</span></li>
+    <li><a href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=7">Sarathi-Serve §4.1–4.3（p.7–9）</a>
+      <span class="why">分块预填充本体、无停顿批处理，以及 token 预算该怎么定</span></li>
+    <li><a href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=4">Sarathi-Serve §2.5（p.4）</a>
+      <span class="why">既有调度器的分类（优先 prefill / 优先 decode），读它是为了知道这个方法在反对什么</span></li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fstatic-dynamic-continuous-batching.md">Handbook · 三种批处理</a>
+      <span class="why">工程视角的对照，读完论文再看会很快</span></li>
+  </ul>
+</section>
+
+<section class="s-feynman" id="s-feynman">
+  <h2>讲给别人听</h2>
+
+  <div class="fey" data-fey="09-1" data-min="120">
+    <p class="fey-q"><b>L1 讲机制</b>　不用这几个词——<span class="fey-ban"><code>批处理</code><code>调度</code><code>并发</code></span>——解释为什么一个要写长文的用户，会让另外九个只问一句话的用户等上几十秒。</p>
+    <textarea placeholder="绕开术语讲清楚。"></textarea>
+    <div class="fey-bar"><span class="fey-count">0 / 120 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
+    <div class="fey-ref" hidden>
+      <p>把卡想成一辆班车，一趟能坐十个人。老办法是：十个人一起上车，车要等所有人都到站了才回总站，中途谁到了也不能下。</p>
+      <p>九个人在第一站就到了，可车还得载着他们跑完最后那位的全程。他们既下不去，空出来的座位也接不了新乘客——座位明明空着，站台上的人却只能干等。</p>
+      <p>新办法是允许随时上下客：每到一站都停一下，到站的下车，等着的上车。路程一点没少，但没人再陪着别人兜圈子，车也始终坐得满。</p>
+    </div>
+  </div>
+
+  <div class="fey" data-fey="09-2" data-min="80">
+    <p class="fey-q"><b>L2 做预测</b>　先写预测再验算：九条请求各生成 50 个 token，一条生成 2000 个，同时到达。(a) 整批一起走完，需要多少 GPU 步？(b) 每步可换人，需要多少步？(c) 九条短请求的平均完成时间各是多少步？(d) 哪个指标改善最明显？</p>
+    <textarea placeholder="四问分开算，注意 (a)(b) 的答案可能出乎意料。"></textarea>
+    <div class="fey-bar"><span class="fey-count">0 / 80 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
+    <div class="fey-ref" hidden>
+      <p>(a) <b>2000 步。</b>受最长那条支配。</p>
+      <p>(b) <b>还是 2000 步。</b>这一点最容易答错——换人机制<b>不能让最长那条变快</b>，总步数不变。</p>
+      <p>(c) 整批方式下，九条都是 <b>2000 步</b>才拿到结果；可换人方式下是 <b>50 步</b>。<b>差 40 倍。</b></p>
+      <p>(d) <b>短请求的完成时间，以及整体吞吐</b>（因为空出的位置能接新人）。最长那条请求的延迟<b>几乎没有改善</b>。</p>
+      <p>要点：这类优化改善的是<b>其他人受到的牵连</b>，不是重活本身。弄混这一点，就会对它抱有错误的期待。</p>
+    </div>
+  </div>
+
+  <div class="fey" data-fey="09-3" data-min="80">
+    <p class="fey-q"><b>L3 讲边界</b>　你把引擎升级到默认开启这些调度优化的版本，压测显示性能几乎没变。给出至少三种解释，并说明每种该怎么验证。</p>
+    <textarea placeholder="想想什么样的负载看不出这些优化的价值。"></textarea>
+    <div class="fey-bar"><span class="fey-count">0 / 80 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
+    <div class="fey-ref" hidden>
+      <p>一，<b>压测用的请求等长</b>。长度一致时静态批也不浪费多少（图 9-7）。验证：换成长短混合再测。</p>
+      <p>二，<b>并发太低</b>，根本没形成排队。空载时这些优化不起作用。验证：加大并发。</p>
+      <p>三，<b>只看了均值</b>。这类优化主要改善尾部。验证：看 p99 而不是 p50。</p>
+      <p>四，<b>旧版本其实也开着</b>。这些早已是默认行为，"升级后才有"的假设可能一开始就不成立。验证：查两个版本的默认值。</p>
+      <p>五，<b>瓶颈在显存</b>。批被第 3 章的上限卡死在个位数，调度再好也填不满。验证：看启动日志里的缓存容量。</p>
+    </div>
+  </div>
+</section>
+
+<section class="ch-next">
+  <h2>下一章</h2>
+  <p>本章反复撞到同一堵墙：<b>显存不够，调度器只能决定谁等</b>。而显存里最大的那块是 KV 缓存。</p>
+  <p>第 10 章专门管它：怎么分配才不浪费、相同前缀怎么共享、装不下时往哪儿挪。做好了，第 3 章算出的那个并发上限还能往上抬一截。</p>
+</section>
+
+</main>
+
+<script src="../app/toc.js"></script>
+<script src="../app/tutorial.js"></script>
+<script src="../app/md.js"></script>
+<script src="../app/excerpt.js"></script>
+<script src="../app/widgets/w3.js"></script>
+<script src="../app/widgets/w4.js"></script>
+</body>
+</html>

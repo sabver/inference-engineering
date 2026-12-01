@@ -1,0 +1,277 @@
+.calculator {
+  border: 1px solid var(--Elements-Twilight-20-70);
+  border-radius: 4px;
+  margin-bottom: 1.5rem;
+}
+
+.header {
+  padding: 1.5rem;
+  border-top-left-radius: 6px;
+  border-top-right-radius: 6px;
+  background: var(--Elements-Twilight-5-90);
+}
+
+.headerTitle {
+  font-size: 1.25rem;
+  line-height: 1.75rem;
+  font-weight: 400;
+  letter-spacing: -0.025em;
+  color: var(--Elements-Twilight-100-0);
+}
+
+.headerDescription {
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  color: var(--Elements-Twilight-70-20);
+  margin-top: 0.375rem;
+}
+
+.body {
+  padding: 1.5rem;
+}
+
+/* ── Preset selector ── */
+
+.presetSelector {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.presetLabel {
+  font-size: 0.875rem;
+  font-weight: 400;
+  color: var(--Elements-Twilight-70-20);
+  white-space: nowrap;
+  padding-top: 0.3125rem;
+}
+
+.presetList {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+}
+
+.presetList button {
+  padding: 0.25rem 0.625rem;
+  border-radius: 4px;
+  border: 1px solid var(--Elements-Twilight-30-60);
+  background: transparent;
+  font-size: 0.75rem;
+  line-height: 1rem;
+  font-weight: 500;
+  color: var(--Elements-Twilight-60-40);
+  cursor: pointer;
+  font-family: inherit;
+  transition-property: all;
+  transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1);
+  transition-duration: 150ms;
+  white-space: nowrap;
+}
+
+.presetList button:hover:not(.presetActive) {
+  border-color: var(--Elements-Twilight-60-50);
+  color: var(--Elements-Twilight-70-20);
+}
+
+.presetActive {
+  background: var(--Elements-Neb-Ultra) !important;
+  border-color: var(--Elements-Neb-Ultra) !important;
+  color: var(--Elements-Twilight-0-100) !important;
+}
+
+/* ── Body layout ── */
+
+.bodyContent {
+  display: flex;
+  gap: 1.5rem;
+  margin-top: 1.5rem;
+}
+
+.input,
+.output {
+  flex: 1;
+}
+
+.input .title {
+  color: var(--Elements-Twilight-100-0);
+  font-size: 1.125rem;
+  line-height: 1.75rem;
+  font-weight: 400;
+  margin-bottom: 1rem;
+}
+
+/* ── Output panel ── */
+
+.result {
+  color: var(--Elements-Twilight-100-0);
+  font-size: 1.125rem;
+  line-height: 1.75rem;
+  font-weight: 400;
+  margin-bottom: 1rem;
+}
+
+.result span {
+  color: var(--Elements-Neb-Ultra);
+}
+
+.description {
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  color: var(--Elements-Twilight-70-20);
+}
+
+.formula {
+  background: var(--Elements-Neb-20-Alpha);
+  border: 1px solid var(--Elements-Neb-40);
+  margin-top: 1.5rem;
+  padding: 1rem;
+  border-radius: 4px;
+  color: var(--Elements-Twilight-70-20);
+}
+
+.note {
+  border: 1px solid var(--Elements-Twilight-30-60);
+  background: #fffbeb;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  margin-top: 1.5rem;
+  padding: 1rem;
+  border-radius: 4px;
+  color: var(--Elements-Twilight-70-20);
+}
+
+.label {
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  margin-bottom: 0.5rem;
+  font-weight: 500;
+  color: var(--Elements-Twilight-100-0);
+}
+
+.code {
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono',
+    'Courier New', monospace;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  margin-top: 0.5rem;
+}
+
+/* ── GPU recommendations ── */
+
+.gpuSection {
+  margin-top: 1.5rem;
+}
+
+.gpuSectionLabel {
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  margin-bottom: 0.625rem;
+  font-weight: 500;
+  color: var(--Elements-Twilight-100-0);
+}
+
+.gpuGrid {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.gpuCard {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.625rem 0.875rem;
+  border-radius: 4px;
+  border: 1px solid;
+}
+
+.gpuCard1 {
+  background: var(--Elements-Twilight-10-90);
+  border-color: var(--Elements-Twilight-20-70);
+}
+
+.gpuCard2 {
+  background: var(--Elements-Neb-20-Alpha);
+  border-color: var(--Elements-Neb-40);
+}
+
+.gpuCard4 {
+  background: #fffbeb;
+  border-color: var(--Elements-Twilight-30-60);
+}
+
+.gpuCard8 {
+  background: #fff7ed;
+  border-color: #fed7aa;
+}
+
+.gpuCount {
+  font-size: 0.875rem;
+  font-weight: 400;
+  color: var(--Elements-Twilight-70-20);
+  min-width: 1.75rem;
+  text-align: center;
+}
+
+.gpuInfo {
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+  flex: 1;
+}
+
+.gpuName {
+  font-size: 0.875rem;
+  font-weight: 400;
+  color: var(--Elements-Twilight-100-0);
+}
+
+.gpuVram {
+  font-size: 0.75rem;
+  color: var(--Elements-Twilight-60-40);
+}
+
+.gpuTotal {
+  font-size: 0.75rem;
+  font-weight: 400;
+  color: var(--Elements-Twilight-70-20);
+  white-space: nowrap;
+}
+
+.noGpu {
+  font-size: 0.875rem;
+  color: var(--Elements-Twilight-60-40);
+  padding: 1rem;
+  background: var(--Elements-Twilight-1-90);
+  border-radius: 4px;
+  border: 1px solid var(--Elements-Twilight-20-70);
+}
+
+@media (max-width: 768px) {
+  .bodyContent {
+    display: block;
+  }
+
+  .output {
+    margin-top: 1.5rem;
+  }
+}
+
+/* ── Dark mode ──────────────────────────────────────────────────────────────
+   Light mode keeps the original tints; in dark mode the light note/scale-card
+   fills become translucent tints of the same hue so they read on a dark panel.
+   The GPU-count scale (neutral → nebula → amber → orange) is preserved. */
+
+:global(html[data-theme='dark']) .note,
+:global(html[data-theme='dark']) .gpuCard4 {
+  background: rgba(245, 158, 11, 0.1);
+}
+:global(html[data-theme='dark']) .gpuCard1 {
+  background: rgba(255, 255, 255, 0.05);
+}
+:global(html[data-theme='dark']) .gpuCard8 {
+  background: rgba(251, 146, 60, 0.12);
+}

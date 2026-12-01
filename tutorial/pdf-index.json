@@ -1,0 +1,80 @@
+{
+ "books/free/Machine-Learning-Systems-Vol1.pdf": {
+  "pages": 1090,
+  "topics": {
+   "model-serving": {
+    "page": 762,
+    "hits": 5
+   },
+   "inference-latency": {
+    "page": 719,
+    "hits": 3
+   },
+   "quantization": {
+    "page": 566,
+    "hits": 16
+   },
+   "model-compression": {
+    "page": 543,
+    "hits": 17
+   },
+   "benchmarking": {
+    "page": 686,
+    "hits": 8
+   },
+   "mlops": {
+    "page": 891,
+    "hits": 7
+   },
+   "hardware-acceleration": {
+    "page": 457,
+    "hits": 17
+   },
+   "memory-hierarchy": {
+    "page": 90,
+    "hits": 5
+   }
+  }
+ },
+ "books/free/Machine-Learning-Systems-Vol2.pdf": {
+  "pages": 1250,
+  "topics": {
+   "model-serving": {
+    "page": 40,
+    "hits": 3
+   },
+   "inference-latency": {
+    "page": 221,
+    "hits": 3
+   },
+   "quantization": {
+    "page": 618,
+    "hits": 12
+   },
+   "model-compression": {
+    "page": 1005,
+    "hits": 5
+   },
+   "benchmarking": {
+    "page": 24,
+    "hits": 1
+   },
+   "mlops": {
+    "page": 714,
+    "hits": 2
+   },
+   "hardware-acceleration": {
+    "page": 229,
+    "hits": 15
+   },
+   "distributed-inference": {
+    "page": 575,
+    "hits": 2
+   },
+   "memory-hierarchy": {
+    "page": 677,
+    "hits": 5
+   }
+  }
+ }
+}

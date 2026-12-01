@@ -1,0 +1,514 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>第 10 章 · KV cache 管理</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../app/tutorial.css">
+</head>
+<body>
+<nav id="site-nav"></nav>
+
+<main class="chapter wrap" data-ch="10">
+
+<header class="ch-head">
+  <p class="ch-kicker">第 10 章</p>
+  <h1>KV cache 管理</h1>
+  <p class="ch-question">本章回答：显存里最大的那块东西，怎么管才不浪费？</p>
+</header>
+
+<section class="s-basis" id="s-basis">
+  <h2>本章依据</h2>
+  <ul>
+    <li><a href="../../papers/03-serving-scheduling/vllm-pagedattention.pdf#page=4">vLLM §3 显存挑战（p.4）</a> 与 <a href="../../papers/03-serving-scheduling/vllm-pagedattention.pdf#page=5">§4 方法（p.5）</a> —— 分页管理的原始出处</li>
+    <li><a href="../../papers/03-serving-scheduling/sglang-radixattention.pdf">SGLang</a> —— 前缀共享的树结构做法</li>
+    <li><a href="../../papers/06-long-context-kv/kivi.pdf">KIVI</a> 与 <a href="../../papers/06-long-context-kv/streamingllm.pdf">StreamingLLM</a> —— 压缩与淘汰两条路线</li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fkv-cache-offloading.md">Handbook · KV cache offload</a> 与 <a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Finference-routing.md">· 推理路由</a></li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fprefix-caching.md&amp;sec=Adoption%20and%20performance">Handbook · 前缀缓存</a> —— 各引擎的默认值与参数名、收益量级、以及它的局限</li>
+    <li>第 3 章的显存算式 —— 本章要把那个上限再往上抬</li>
+  </ul>
+  <p class="basis-note">本章有 <b>4</b> 处 <code>[判断]</code>，均已标出。
+  <b>这一轮新增了一处</b>：图 10-5 那条「命中率随显存预算饱和」的曲线是示意图，
+  手册明确说前缀缓存的命中率应当<b>按负载分别看，不存在一个全局数字</b>
+  <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fprefix-caching.md&amp;sec=Limitations">[源 Handbook · 前缀缓存 §局限]</a>，
+  所以那条曲线的形状只能标成判断。</p>
+</section>
+
+<section class="s-scene" id="s-scene">
+  <h2>算出来 28 条，实际能跑的远不止</h2>
+  <p>第 3 章用公式算出：12 GB 卡、4-bit 的 7B 模型、2048 上下文，大约能装 28 条并发。</p>
+  <p>可那个算法有个隐含假设——<b>每条请求都真的用满 2048 个 token</b>。</p>
+  <p>真实负载不是这样。大多数对话只有几百 token，偶尔有一条很长。如果按"每条都可能用满"去预留，<b>绝大部分预留的空间从头到尾空着</b>，而新请求却被挡在门外。</p>
+  <p>这一章讲怎么把这部分浪费挤出来。做到位的话，同样的显存能多服务一倍以上的请求——<b>这是本教程里投入产出比最高的一章</b> <a class="mk mk-judge">[判断]</a>。</p>
+</section>
+
+<section class="s-mech" id="s-mech">
+  <h2>浪费从哪来</h2>
+
+  <figure class="fig" id="fig-10-1">
+  <svg viewBox="0 0 720 260" role="img" aria-label="按最大长度预留时，三类浪费同时发生">
+    <text x="30" y="24" font-size="12.5" fill="var(--fig-muted)">给每条请求预留一整段连续空间（按 max-model-len）：</text>
+
+    <g>
+      <rect x="30" y="38" width="420" height="26" rx="4" fill="none" stroke="var(--fig-line)" stroke-width="1.3"/>
+      <rect x="30" y="38" width="76" height="26" fill="var(--fig-good)" opacity="0.5"/>
+      <text x="470" y="56" font-size="11" fill="var(--fig-muted)">A：用了 380 / 2048</text>
+
+      <rect x="30" y="72" width="420" height="26" rx="4" fill="none" stroke="var(--fig-line)" stroke-width="1.3"/>
+      <rect x="30" y="72" width="320" height="26" fill="var(--fig-good)" opacity="0.5"/>
+      <text x="470" y="90" font-size="11" fill="var(--fig-muted)">B：用了 1560 / 2048</text>
+
+      <rect x="30" y="106" width="420" height="26" rx="4" fill="none" stroke="var(--fig-line)" stroke-width="1.3"/>
+      <rect x="30" y="106" width="42" height="26" fill="var(--fig-good)" opacity="0.5"/>
+      <text x="470" y="124" font-size="11" fill="var(--fig-muted)">C：用了 190 / 2048</text>
+    </g>
+
+    <text x="240" y="156" text-anchor="middle" font-size="11.5" fill="var(--fig-bad)">空白处 = 预留了但没用，别人也拿不走</text>
+
+    <line x1="30" y1="174" x2="690" y2="174" stroke="var(--fig-line)" stroke-width="1"/>
+    <g font-size="11.5">
+      <text x="30" y="198" fill="var(--fig-bad)">① 预留浪费</text>
+      <text x="130" y="198" fill="var(--fig-muted)">按最长算，实际用不到</text>
+      <text x="30" y="220" fill="var(--fig-bad)">② 增长预留</text>
+      <text x="130" y="220" fill="var(--fig-muted)">还要给「可能继续生成」留余地</text>
+      <text x="30" y="242" fill="var(--fig-bad)">③ 外部碎片</text>
+      <text x="130" y="242" fill="var(--fig-muted)">剩余空间零散，凑不出一整段连续的</text>
+    </g>
+    <text x="430" y="220" font-size="12" fill="var(--fig-c)">三类浪费叠加，</text>
+    <text x="430" y="242" font-size="12" fill="var(--fig-c)">实际可用率可能只有标称的一小半。</text>
+  </svg>
+  <figcaption>
+    <b>图 10-1</b> 连续预留的三类浪费
+    <span class="fig-read">这张图在说：第 3 章算出的上限之所以保守，是因为它默认了这种最笨的分配方式。</span>
+  </figcaption>
+  </figure>
+
+  <p>解法是操作系统用了几十年的老办法：<b>别要连续的整段，改成按固定大小的小块按需分配</b> <a class="mk mk-src" href="../../papers/03-serving-scheduling/vllm-pagedattention.pdf#page=5">[源 vLLM §4]</a>。</p>
+
+  <figure class="fig" id="fig-10-2">
+  <div class="fig-scroll">
+  <svg viewBox="0 0 720 240" role="img" aria-label="同一批请求在连续分配与分块分配下的显存占用对比">
+    <text x="30" y="24" font-size="12.5" fill="var(--fig-bad)">连续分配：三条请求就占满了</text>
+    <g>
+      <rect x="30" y="34" width="640" height="24" rx="4" fill="none" stroke="var(--fig-line)" stroke-width="1.3"/>
+      <rect x="30" y="34" width="213" height="24" fill="var(--fig-a)" opacity="0.2"/>
+      <rect x="30" y="34" width="38" height="24" fill="var(--fig-good)" opacity="0.5"/>
+      <rect x="243" y="34" width="213" height="24" fill="var(--fig-a)" opacity="0.2"/>
+      <rect x="243" y="34" width="160" height="24" fill="var(--fig-good)" opacity="0.5"/>
+      <rect x="456" y="34" width="213" height="24" fill="var(--fig-a)" opacity="0.2"/>
+      <rect x="456" y="34" width="21" height="24" fill="var(--fig-good)" opacity="0.5"/>
+    </g>
+    <text x="350" y="76" text-anchor="middle" font-size="11.5" fill="var(--fig-bad)">实际只用了约三分之一，但第四条请求进不来</text>
+    <text x="30" y="116" font-size="12.5" fill="var(--fig-good)">分块分配：用多少占多少</text>
+    <g>
+      <rect x="30" y="126" width="640" height="24" rx="4" fill="none" stroke="var(--fig-line)" stroke-width="1.3"/>
+      <g opacity="0.55">
+        <rect x="32" y="128" width="16" height="20" fill="var(--fig-good)"/><rect x="50" y="128" width="16" height="20" fill="var(--fig-good)"/>
+        <rect x="68" y="128" width="16" height="20" fill="var(--fig-b)"/><rect x="86" y="128" width="16" height="20" fill="var(--fig-b)"/>
+        <rect x="104" y="128" width="16" height="20" fill="var(--fig-b)"/><rect x="122" y="128" width="16" height="20" fill="var(--fig-b)"/>
+        <rect x="140" y="128" width="16" height="20" fill="var(--fig-b)"/><rect x="158" y="128" width="16" height="20" fill="var(--fig-b)"/>
+        <rect x="176" y="128" width="16" height="20" fill="var(--fig-b)"/><rect x="194" y="128" width="16" height="20" fill="var(--fig-b)"/>
+        <rect x="212" y="128" width="16" height="20" fill="var(--fig-c)"/>
+        <rect x="230" y="128" width="16" height="20" fill="var(--fig-a)"/><rect x="248" y="128" width="16" height="20" fill="var(--fig-a)"/>
+        <rect x="266" y="128" width="16" height="20" fill="var(--fig-a)"/>
+      </g>
+      <text x="420" y="143" font-size="11" fill="var(--fig-muted)">← 剩下的全部可用，随时能接新请求</text>
+    </g>
+    <text x="30" y="178" font-size="11.5" fill="var(--fig-muted)">不同颜色 = 不同请求的块。它们在物理上<tspan font-weight="600">不必相邻</tspan>，这是整个办法成立的关键。</text>
+
+    <rect x="30" y="196" width="640" height="36" rx="8" fill="var(--fig-c)" opacity="0.12" stroke="var(--fig-c)" stroke-width="1.5"/>
+    <text x="46" y="219" font-size="12" fill="var(--fig-c)">浪费从「整段预留」降到「最后一块没填满」——每条请求最多浪费不到一个块。</text>
+  </svg>
+  </div>
+  <figcaption>
+    <b>图 10-2</b> 连续分配与分块分配
+    <span class="fig-read">这张图在说：同样的显存，换个分配方式就能多装好几倍的请求——这是本章收益的主要来源。</span>
+  </figcaption>
+  </figure>
+
+  <p>块在物理上不相邻，计算时怎么找得到？靠一张<b>映射表</b>：</p>
+
+  <figure class="fig" id="fig-10-3">
+  <svg viewBox="0 0 720 250" role="img" aria-label="每条请求用一张表记录它的逻辑块对应哪些物理块">
+    <rect x="24" y="40" width="250" height="170" rx="9" fill="var(--fig-surface)" stroke="var(--fig-a)" stroke-width="1.8"/>
+    <text x="149" y="64" text-anchor="middle" font-size="12.5" fill="var(--fig-a)">请求 B 看到的（逻辑）</text>
+    <g font-size="11">
+      <rect x="44" y="78" width="210" height="22" rx="3" fill="var(--fig-b)" opacity="0.35"/>
+      <text x="54" y="94" fill="var(--fig-ink)">第 0 块：token 1–16</text>
+      <rect x="44" y="106" width="210" height="22" rx="3" fill="var(--fig-b)" opacity="0.35"/>
+      <text x="54" y="122" fill="var(--fig-ink)">第 1 块：token 17–32</text>
+      <rect x="44" y="134" width="210" height="22" rx="3" fill="var(--fig-b)" opacity="0.35"/>
+      <text x="54" y="150" fill="var(--fig-ink)">第 2 块：token 33–48</text>
+      <text x="54" y="180" fill="var(--fig-muted)">连续的、按顺序的</text>
+    </g>
+
+    <text x="292" y="130" font-size="16" fill="var(--fig-muted)">映射</text>
+    <g stroke="var(--fig-muted)" stroke-width="1.3" stroke-dasharray="4 3">
+      <line x1="276" y1="89" x2="440" y2="152"/>
+      <line x1="276" y1="117" x2="440" y2="76"/>
+      <line x1="276" y1="145" x2="440" y2="190"/>
+    </g>
+
+    <rect x="446" y="40" width="250" height="170" rx="9" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1.8"/>
+    <text x="571" y="64" text-anchor="middle" font-size="12.5" fill="var(--fig-muted)">显存里实际的位置（物理）</text>
+    <g font-size="11">
+      <rect x="466" y="68" width="210" height="18" rx="3" fill="var(--fig-b)" opacity="0.35"/>
+      <text x="476" y="81" fill="var(--fig-ink)">物理块 #91</text>
+      <rect x="466" y="90" width="210" height="18" rx="3" fill="var(--fig-muted)" opacity="0.2"/>
+      <text x="476" y="103" fill="var(--fig-muted)">别人的</text>
+      <rect x="466" y="112" width="210" height="18" rx="3" fill="var(--fig-muted)" opacity="0.2"/>
+      <text x="476" y="125" fill="var(--fig-muted)">空闲</text>
+      <rect x="466" y="144" width="210" height="18" rx="3" fill="var(--fig-b)" opacity="0.35"/>
+      <text x="476" y="157" fill="var(--fig-ink)">物理块 #7</text>
+      <rect x="466" y="182" width="210" height="18" rx="3" fill="var(--fig-b)" opacity="0.35"/>
+      <text x="476" y="195" fill="var(--fig-ink)">物理块 #52</text>
+    </g>
+
+    <text x="360" y="236" text-anchor="middle" font-size="12.5" fill="var(--fig-c)">多了一次查表，换来了「随用随取、用完归还」——这笔交易非常划算</text>
+  </svg>
+  <figcaption>
+    <b>图 10-3</b> 逻辑块到物理块的映射
+    <span class="fig-read">这张图在说：请求以为自己拿到的是连续空间，实际是一张表把零散的块拼了起来。</span>
+  </figcaption>
+  </figure>
+
+  <aside class="misconception">
+    <h3>常见误解</h3>
+    <p><b>很多人以为</b>分块会让注意力计算变慢，因为数据不连续了。<b>其实</b>开销很小。<b>因为</b>块内仍然是连续的（第 6 章说的访存合并在块内成立），而块的数量相对 token 数少得多，查表开销摊薄后可以忽略——但<b>这要求注意力算子支持按块读取</b>，这正是第 7 章那个「可定制」方向要解决的事。</p>
+    <p><b>很多人以为</b>有了分页管理，第 3 章的算法就没用了。<b>其实</b>它仍然是正确的<b>下界</b>。<b>因为</b>按满算得出的是"最坏情况下能装几条"，而分块让你在平均情况下装得更多。规划容量时用下界，报告实际能力时用实测——两个数都有用。</p>
+  </aside>
+</section>
+
+<section class="s-quant" id="s-quant">
+  <h2>第二件事：很多内容是重复的</h2>
+
+  <p>分块解决了"占着不用"。还有一类浪费更隐蔽：<b>不同请求之间存了一模一样的东西</b>。</p>
+
+  <p>想想典型场景——同一个系统提示词、同一份文档、同一段对话历史，被几十上百条请求共用。它们的前缀完全相同，<b>算出来的缓存也完全相同</b>，却各存了一份。</p>
+
+  <figure class="fig" id="fig-10-4">
+  <div class="fig-scroll">
+  <svg viewBox="0 0 720 270" role="img" aria-label="多条请求共享相同前缀，缓存组织成一棵树">
+    <rect x="250" y="30" width="220" height="34" rx="6" fill="var(--fig-good)" opacity="0.4" stroke="var(--fig-good)" stroke-width="1.8"/>
+    <text x="360" y="52" text-anchor="middle" font-size="12" fill="var(--fig-ink)">系统提示词（800 token）</text>
+    <text x="490" y="52" font-size="11" fill="var(--fig-good)">只存一份</text>
+
+    <g stroke="var(--fig-muted)" stroke-width="1.5" fill="none">
+      <path d="M330,64 L240,96"/><path d="M360,64 L360,96"/><path d="M390,64 L480,96"/>
+    </g>
+
+    <rect x="150" y="96" width="180" height="32" rx="6" fill="var(--fig-a)" opacity="0.35" stroke="var(--fig-a)" stroke-width="1.5"/>
+    <text x="240" y="117" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)">文档 X（3000 token）</text>
+    <rect x="390" y="96" width="180" height="32" rx="6" fill="var(--fig-a)" opacity="0.35" stroke="var(--fig-a)" stroke-width="1.5"/>
+    <text x="480" y="117" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)">文档 Y（2000 token）</text>
+    <text x="344" y="117" font-size="11" fill="var(--fig-muted)">…</text>
+
+    <g stroke="var(--fig-muted)" stroke-width="1.3" fill="none">
+      <path d="M200,128 L160,160"/><path d="M240,128 L240,160"/><path d="M280,128 L320,160"/>
+      <path d="M440,128 L430,160"/><path d="M510,128 L540,160"/>
+    </g>
+
+    <g font-size="10.5">
+      <rect x="110" y="160" width="100" height="26" rx="4" fill="var(--fig-c)" opacity="0.3"/>
+      <text x="160" y="177" text-anchor="middle" fill="var(--fig-ink)">提问 1</text>
+      <rect x="214" y="160" width="100" height="26" rx="4" fill="var(--fig-c)" opacity="0.3"/>
+      <text x="264" y="177" text-anchor="middle" fill="var(--fig-ink)">提问 2</text>
+      <rect x="318" y="160" width="100" height="26" rx="4" fill="var(--fig-c)" opacity="0.3"/>
+      <text x="368" y="177" text-anchor="middle" fill="var(--fig-ink)">提问 3</text>
+      <rect x="430" y="160" width="100" height="26" rx="4" fill="var(--fig-c)" opacity="0.3"/>
+      <text x="480" y="177" text-anchor="middle" fill="var(--fig-ink)">提问 4</text>
+      <rect x="534" y="160" width="100" height="26" rx="4" fill="var(--fig-c)" opacity="0.3"/>
+      <text x="584" y="177" text-anchor="middle" fill="var(--fig-ink)">提问 5</text>
+    </g>
+
+    <text x="360" y="214" text-anchor="middle" font-size="12.5" fill="var(--fig-c)">五条请求，系统提示词只算一次、只存一份</text>
+    <text x="360" y="236" text-anchor="middle" font-size="11.5" fill="var(--fig-muted)">省的不只是显存——命中的那部分前缀<tspan font-weight="600">连预填充都不用做</tspan>，首字延迟直接下降</text>
+    <text x="360" y="258" text-anchor="middle" font-size="11.5" fill="var(--fig-muted)">这是第 9 章那个「预填充打断生成」问题的釜底抽薪之策</text>
+  </svg>
+  </div>
+  <figcaption>
+    <b>图 10-4</b> 前缀共享的树结构
+    <span class="fig-read">这张图在说：共享前缀同时省下显存和预填充时间，所以它对首字延迟的改善往往比对容量的改善更明显。</span>
+  </figcaption>
+  </figure>
+
+  <p>算一笔账。系统提示词 800 token，并发 20 条，用第 3 章的单价（分组查询注意力，0.125 MB/token）：</p>
+
+  <div class="calc">
+    各存一份：800 × 20 × 0.125 MB = <b>2000 MB</b> <a class="mk mk-calc">[算]</a><br>
+    共享一份：800 × 1 × 0.125 MB = <b>100 MB</b> <a class="mk mk-calc">[算]</a><br>
+    省下 <b>1.9 GB</b>——在 12 GB 的卡上，这是留给缓存那部分的四分之一还多
+  </div>
+
+  <figure class="fig" id="fig-10-5">
+  <svg viewBox="0 0 720 312" role="img" aria-label="缓存命中率随可用显存预算增长，但存在饱和点">
+    <line x1="80" y1="240" x2="660" y2="240" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <line x1="80" y1="40" x2="80" y2="240" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <text x="370" y="282" text-anchor="middle" font-size="13" fill="var(--fig-muted)">留给前缀缓存的显存</text>
+    <text x="24" y="140" font-size="12.5" fill="var(--fig-muted)" transform="rotate(-90 24 140)" text-anchor="middle">命中率</text>
+
+    <path d="M80,236 C160,170 240,110 360,80 C470,58 560,52 660,50"
+          fill="none" stroke="var(--fig-good)" stroke-width="3"/>
+    <text x="150" y="150" font-size="11.5" fill="var(--fig-good)">一开始涨得很快</text>
+    <text x="420" y="100" font-size="11.5" fill="var(--fig-muted)">很快就饱和了</text>
+
+    <circle cx="300" cy="92" r="6" fill="var(--fig-c)"/>
+    <line x1="300" y1="92" x2="300" y2="240" stroke="var(--fig-c)" stroke-width="1.5" stroke-dasharray="4 4"/>
+    <text x="300" y="76" text-anchor="middle" font-size="11.5" fill="var(--fig-c)">拐点：再加显存收益很小</text>
+
+    <text x="430" y="150" font-size="11.5" fill="var(--fig-bad)">而这部分显存是从并发那里抢来的</text>
+    <text x="430" y="170" font-size="11.5" fill="var(--fig-muted)">超过拐点继续加，等于白白减少并发</text>
+
+    <text x="80" y="300" font-size="11.5" fill="var(--fig-muted)">示意图：两根轴都故意不给刻度——命中率按负载而定，没有通用曲线。</text>
+  </svg>
+  <figcaption>
+    <b>图 10-5</b> 命中率与显存预算（示意）
+    <span class="fig-read">这张图在说：缓存预算有个拐点，过了之后多给的显存不如还给并发——<b>但拐点在哪要你自己测</b>，这张图只给形状。</span>
+  </figcaption>
+  </figure>
+
+  <p class="basis-note"><b>这张图是本章唯一一张没有刻度的图，原因写在这里。</b>
+  「命中率随显存预算先快涨、后饱和」这个形状是我的判断 <a class="mk mk-judge">[判断]</a>，
+  手册在这件事上给的是一条相反方向的告诫：<b>在生产里要把前缀缓存命中率当成按负载计的指标，
+  而不是一个全局数字</b> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fprefix-caching.md&amp;sec=Limitations">[源 Handbook · 前缀缓存 §局限]</a>。
+  所以原先那句「共性越强涨得越陡、饱和得越早」也不该写成规律——<b>它只是同一个判断的推论</b>。
+  <b>能确定的只有两件事</b>：命中率的收益确实很可观（Anthropic 的提示词缓存对长提示词报到
+  <b>最多省 90% 成本、降 85% 延迟</b>，手册把这类收益归纳为「某些场景下算力和延迟能降一个数量级」
+  <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fprefix-caching.md&amp;sec=Adoption%20and%20performance">[源 Handbook · 前缀缓存 §采用与收益]</a>），
+  以及这部分显存确实要和并发争（手册的原话是：长前缀跨很多用户存下来<b>会很快吃掉空间，所以你需要淘汰策略或分级存放</b>
+  <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fprefix-caching.md&amp;sec=Limitations">[源 Handbook · 前缀缓存 §局限]</a>）。
+  <b>但「争」不等于「静态预留」，这点值得说清</b>：vLLM 这类分页引擎里，前缀缓存留下的是
+  <b>已经被释放、随时可驱逐的块</b>（LRU），新请求要空间时直接把它们收回去——
+  所以它不会先划走一块显存让并发上限立刻变低。压力是以<b>命中率下降、前缀被重算</b>的形式出现的，
+  而不是「并发被砍掉几条」。只有当你<b>另外给缓存配了独立预算</b>（或者把它钉住、下放到主存）时，
+  才真的变成一笔和并发二选一的预留。<b>拐点的位置必须自己测。</b></p>
+
+  <p class="verify"><b>验证点：</b>构造两组请求——一组共享同一段长系统提示词，另一组前缀互不相同。<b>对比两组的首字延迟和并发上限。</b>共享组的首字应该明显更低（省掉了那段预填充），并发上限也更高。<b>如果没差别，检查前缀缓存是否真的开着，以及你的前缀是不是逐字节一致</b>——差一个空格就不算命中。</p>
+</section>
+
+<section class="s-tradeoff" id="s-tradeoff">
+  <h2>装不下时往哪儿挪</h2>
+
+  <p>先说清为什么会有「挪」这个动作：<b>并不是所有 KV 缓存都必须一直待在显存里</b>。
+  用户打字打到一半停下、或者几小时后回来接着聊，他那份缓存就一直闲占着显存；
+  多个用户或 agent 在不同时间访问同一份会话或文档时也是同样的情况——
+  <b>宝贵的显存被不活跃的会话占住，而不是用来服务新请求</b>，于是能支持的并发和总吞吐都被拖低
+  <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fkv-cache-offloading.md&amp;sec=Why%20does%20KV%20cache%20become">[源 Handbook · KV 卸载 §为什么成为瓶颈]</a>。</p>
+
+  <figure class="fig" id="fig-10-6">
+  <svg viewBox="0 0 720 270" role="img" aria-label="显存、主存、远端三级存放 KV 缓存的延迟与容量阶梯">
+    <g>
+      <rect x="40" y="40" width="200" height="40" rx="6" fill="var(--fig-good)" opacity="0.4" stroke="var(--fig-good)" stroke-width="1.5"/>
+      <text x="140" y="58" text-anchor="middle" font-size="12.5" fill="var(--fig-ink)">显存</text>
+      <text x="140" y="74" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">容量最小，取用最快</text>
+
+      <rect x="40" y="96" width="340" height="40" rx="6" fill="var(--fig-c)" opacity="0.35" stroke="var(--fig-c)" stroke-width="1.5"/>
+      <text x="210" y="114" text-anchor="middle" font-size="12.5" fill="var(--fig-ink)">主机内存</text>
+      <text x="210" y="130" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">大得多，但取回要过 PCIe</text>
+
+      <rect x="40" y="152" width="560" height="40" rx="6" fill="var(--fig-b)" opacity="0.3" stroke="var(--fig-b)" stroke-width="1.5"/>
+      <text x="320" y="170" text-anchor="middle" font-size="12.5" fill="var(--fig-ink)">远端存储</text>
+      <text x="320" y="186" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">近乎无限，但要过网络</text>
+    </g>
+
+    <text x="628" y="64" font-size="11" fill="var(--fig-good)">取回几乎免费</text>
+    <text x="628" y="120" font-size="11" fill="var(--fig-c)">取回要花时间</text>
+    <text x="628" y="176" font-size="11" fill="var(--fig-b)">取回很贵</text>
+
+    <rect x="40" y="210" width="560" height="48" rx="8" fill="var(--fig-warn)" opacity="0.12" stroke="var(--fig-warn)" stroke-width="1.5"/>
+    <text x="56" y="232" font-size="12" fill="var(--fig-warn)">判断标准只有一条：<tspan font-weight="600">取回这段缓存，比重新算一遍更快吗？</tspan></text>
+    <text x="56" y="252" font-size="11.5" fill="var(--fig-muted)">前缀越长越值得搬（重算贵），越短越不如直接重算。这条线要自己测出来。</text>
+  </svg>
+  <figcaption>
+    <b>图 10-6</b> 三级存放与取舍标准
+    <span class="fig-read">这张图在说：往下挪不是越多越好——只有当取回比重算便宜时才划算。</span>
+  </figcaption>
+  </figure>
+
+  <p>还有一类做法是<b>不搬走，而是变小</b>：</p>
+
+  <figure class="fig" id="fig-10-7">
+  <div class="fig-scroll">
+  <svg viewBox="0 0 720 240" role="img" aria-label="压缩与淘汰两类减小缓存的办法及其代价">
+    <rect x="24" y="36" width="320" height="160" rx="9" fill="var(--fig-surface)" stroke="var(--fig-a)" stroke-width="2"/>
+    <text x="184" y="60" text-anchor="middle" font-size="13" fill="var(--fig-a)">压缩：都留着，但存得更小</text>
+    <g font-size="11.5" fill="var(--fig-ink)">
+      <text x="44" y="86">把缓存也量化到更低位宽</text>
+      <text x="44" y="112" fill="var(--fig-good)">好处：容量直接翻倍</text>
+      <text x="44" y="138" fill="var(--fig-bad)">代价：取用时要解压</text>
+      <text x="44" y="164" fill="var(--fig-bad)">短上下文时反而更慢</text>
+    </g>
+    <text x="44" y="186" font-size="10.5" fill="var(--fig-muted)">对应论文：KIVI</text>
+
+    <rect x="376" y="36" width="320" height="160" rx="9" fill="var(--fig-surface)" stroke="var(--fig-b)" stroke-width="2"/>
+    <text x="536" y="60" text-anchor="middle" font-size="13" fill="var(--fig-b)">淘汰：干脆扔掉一部分</text>
+    <g font-size="11.5" fill="var(--fig-ink)">
+      <text x="396" y="86">只保留开头和最近的若干 token</text>
+      <text x="396" y="112" fill="var(--fig-good)">好处：占用不再随长度增长</text>
+      <text x="396" y="138" fill="var(--fig-bad)">代价：扔掉的内容真的不见了</text>
+      <text x="396" y="164" fill="var(--fig-bad)">依赖远处细节的任务会出错</text>
+    </g>
+    <text x="396" y="186" font-size="10.5" fill="var(--fig-muted)">对应论文：StreamingLLM</text>
+
+    <text x="360" y="222" text-anchor="middle" font-size="12.5" fill="var(--fig-c)">两条路都是有损的：压缩损在<tspan fill="var(--fig-ink)">精度</tspan>，淘汰损在<tspan fill="var(--fig-ink)">记得住多久</tspan>——选哪个看你的任务更怕哪一种</text>
+  </svg>
+  </div>
+  <figcaption>
+    <b>图 10-7</b> 压缩与淘汰
+    <span class="fig-read">这张图在说：两条路线的性质完全不同，淘汰会真的丢信息，上线前必须按任务验证。</span>
+  </figcaption>
+  </figure>
+
+  <aside class="decision">
+    <h3>按这个顺序试</h3>
+    <ol>
+      <li><b>确认分页管理开着。</b>这是收益最大、代价最小的一项，新版本引擎默认就开</li>
+      <li><b>看看有没有共享前缀。</b>如果你的业务有固定系统提示词或重复文档，开前缀缓存的收益可能超过前面所有章节的总和 <a class="mk mk-judge">[判断]</a></li>
+      <li><b>再考虑压缩。</b>缓存量化有自己的性能拐点，短上下文时可能倒亏——务必实测</li>
+      <li><b>最后才考虑淘汰。</b>它会真的丢信息，要按任务逐一验证</li>
+      <li><b>往主存挪是兜底手段。</b>只在"取回比重算便宜"时才用</li>
+    </ol>
+  </aside>
+</section>
+
+<section class="s-limits" id="s-limits">
+  <h2>这些手段各自的失效条件</h2>
+  <ul>
+    <li><b>分页管理：块大小本身是个取舍。</b>块太大，最后一块的浪费回来了；块太小，表变长、管理开销上升 <a class="mk mk-judge">[判断]</a></li>
+    <li><b>前缀共享：要求逐字节一致。</b>系统提示词里带了时间戳、用户名、随机 ID，命中率就会崩。<b>这是实践中最常见的失效原因</b></li>
+    <li><b>前缀共享有隔离问题。</b>多租户场景下，共享缓存意味着不同用户的请求会碰到同一块物理内存——需要确认引擎的隔离策略符合你的合规要求</li>
+    <li><b>缓存量化在短上下文下可能更慢。</b>解压开销是固定的，而省下的搬运正比于长度——短的时候得不偿失（官方文档对此有明确提示）</li>
+    <li><b>淘汰策略改变了模型行为。</b>它不是性能优化，是功能取舍。通用评测未必能发现问题</li>
+    <li><b>和别的优化叠起来会打架。</b>手册把这一条叫「功能组合」：前缀缓存只在
+      「模型只有一份标准全注意力 KV 缓存」时才好推理，而新一些的服务栈同时要管好几种缓存状态——
+      <b>投机解码的草稿模型和目标模型各有一份、视觉模型的图像编码器状态、量化缓存的缩放元数据、
+      混合注意力各层的独立缓存</b>。于是<b>共享同一段文本前缀，并不意味着每一种状态都能照样复用</b>；
+      滑动窗口注意力只保留一段有界的近期窗口，缓存管理器必须知道哪些 token 还有效
+      <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fprefix-caching.md&amp;sec=Limitations">[源 Handbook · 前缀缓存 §局限]</a>。
+      <b>第 11 章开投机解码、第 14 章接多模态时，都要回来重读这一条。</b></li>
+    <li><b>缓存涨起来之后必须有人管。</b>长而重复的提示词让前缀缓存收益很大，但跨大量用户存长前缀
+      会很快吃光显存——<b>所以淘汰策略或分级存放不是可选项</b>
+      <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fprefix-caching.md&amp;sec=Limitations">[源 Handbook · 前缀缓存 §局限]</a>。
+      这正好回到<a href="#s-tradeoff">上一节</a>那张三级存放的图（图 10-6）——淘汰与分级是同一个问题的两面</li>
+  </ul>
+</section>
+
+<section class="s-lab" id="s-lab">
+  <h2>动手：把第 3 章的上限抬上去</h2>
+  <div class="lab-meta">
+    <span class="plat">本地或 Colab</span><span>约 1 小时</span>
+  </div>
+  <p>动手前先过一遍 <a href="E-cloud-setup.html">附录 E · 云环境搭建</a>——选卡、建 pod、参数默认值的核对状态都在那里。</p>
+
+  <div class="track">
+    <h3>纯算轨 <em>先做这个</em></h3>
+    <p>用你真实负载的长度分布（不是 max-model-len），算两个数：(a) 按最大长度预留时能装几条；(b) 按<b>平均实际长度</b>能装几条。两者的比值就是分页管理的理论收益上限。<br>再算第三个数：如果你有固定系统提示词，共享它能省多少显存？</p>
+  </div>
+
+  <div class="track">
+    <h3>有卡轨 <em>验证</em></h3>
+    <pre><code># 0. 先确认参数名还在（版本之间会变）
+vllm serve --help | grep -i -E "prefix-caching|block-size|swap-space"
+
+# 1. 基线组：开着前缀缓存（新版通常默认就开），块大小 16
+vllm serve &lt;你的模型&gt; --enable-prefix-caching --block-size 16   --max-model-len 4096 --port 8000
+
+# 2. 共享前缀的负载：同一段长系统提示词 + 不同的尾部问题
+python -m vllm.entrypoints.openai.api_server --help >/dev/null  # 仅确认装好
+vllm bench serve --model &lt;你的模型&gt; --port 8000   --dataset-name random --random-input-len 1024 --random-output-len 128   --random-prefix-len 900 --num-prompts 300 --percentile-metrics ttft,tpot,e2el
+
+# 3. 不共享前缀的对照组：把 --random-prefix-len 去掉，其余不变
+vllm bench serve --model &lt;你的模型&gt; --port 8000   --dataset-name random --random-input-len 1024 --random-output-len 128   --num-prompts 300 --percentile-metrics ttft,tpot,e2el
+
+# 4. 无缓存基线：重启服务并关掉前缀缓存，再跑第 2 步那条负载
+vllm serve &lt;你的模型&gt; --no-enable-prefix-caching --block-size 16   --max-model-len 4096 --port 8000
+
+# 5. 命中率直接从引擎指标里读，不要靠猜
+curl -s localhost:8000/metrics | grep -i prefix</code></pre>
+    <p><b>第 2 步那个 <code>--random-prefix-len 900</code> 是这个实验的全部关键</b>：
+    它让每条请求都带同一段 900 token 的前缀，剩下的才是随机内容——
+    这正是「固定系统提示词 + 不同问题」的形状。</p>
+    <p>参数名的出处：开关是 <code>--enable-prefix-caching</code> / <code>--no-enable-prefix-caching</code>，
+    粒度是 <code>--block-size</code>，而<b>前缀缓存在 vLLM、SGLang、MAX 里通常都是默认开着的</b>
+    <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fprefix-caching.md&amp;sec=Adoption%20and%20performance">[源 Handbook · 前缀缓存 §采用与收益]</a>。
+    SGLang 那边叫 RadixAttention，按 <b>token</b> 粒度匹配而不是固定块
+    （<code>--page-size</code> 默认 1），关掉用 <code>--disable-radix-cache</code>
+    <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fprefix-caching.md&amp;sec=Adoption%20and%20performance">[源 同上]</a>。</p>
+    <p><b>第 4 步为什么要做：</b>手册专门提醒<b>关掉前缀缓存通常不是什么性能优化，
+    它的用处只有一个——建立一条没有缓存的基线</b>
+    <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fprefix-caching.md&amp;sec=Adoption%20and%20performance">[源 Handbook · 前缀缓存，Tabs 下方的 note]</a>。
+    本章和第 9 章的实验方向之所以是「关掉看退化」，理由就在这句话里。</p>
+  </div>
+
+  <p class="verify"><b>验证点：</b>共享前缀组的首字延迟应明显低于不共享组，差值大致对应那段前缀的预填充时间（第 1 章可以估算）。<b>如果命中率接近零，九成是前缀没有逐字节一致</b>——检查有没有混入时间戳、随机 ID 或用户名。这个坑在真实系统里极常见。</p>
+</section>
+
+<section class="s-source" id="s-source">
+  <h2>想深入的话</h2>
+  <ul>
+    <li><a href="../../papers/03-serving-scheduling/vllm-pagedattention.pdf#page=4">vLLM §3 显存挑战（p.4）</a>
+      <span class="why">先看清浪费从哪来，再看方法才有体感</span></li>
+    <li><a href="../../papers/03-serving-scheduling/vllm-pagedattention.pdf#page=5">vLLM §4 方法（p.5）</a>
+      <span class="why">块表设计的完整描述</span></li>
+    <li><a href="../../papers/03-serving-scheduling/sglang-radixattention.pdf">SGLang</a>
+      <span class="why">前缀共享的树结构做法，和 vLLM 的思路可以对读</span></li>
+    <li><a href="../../papers/06-long-context-kv/kivi.pdf">KIVI</a> / <a href="../../papers/06-long-context-kv/streamingllm.pdf">StreamingLLM</a>
+      <span class="why">压缩与淘汰两条路线的代表</span></li>
+    <li><a href="../../papers/03-serving-scheduling/mooncake.pdf">Mooncake</a>
+      <span class="why">把缓存当成一等公民来设计整个系统，真实生产规模</span></li>
+  </ul>
+</section>
+
+<section class="s-feynman" id="s-feynman">
+  <h2>讲给别人听</h2>
+
+  <div class="fey" data-fey="10-1" data-min="120">
+    <p class="fey-q"><b>L1 讲机制</b>　不用这几个词——<span class="fey-ban"><code>分页</code><code>块表</code><code>缓存</code></span>——解释为什么换一种"分地方"的办法，同样的显存能多服务好几倍的用户。</p>
+    <textarea placeholder="绕开术语讲清楚。"></textarea>
+    <div class="fey-bar"><span class="fey-count">0 / 120 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
+    <div class="fey-ref" hidden>
+      <p>老办法像是给每位客人整租一间大会议室：不管他最后来三个人还是三十个人，先按最多的情况把整间屋子划给他。结果大部分屋子空着大半，门口还排着队。</p>
+      <p>新办法是把场地切成许多小隔间，谁来了给谁几间，人多了再加，走了就立刻收回。每位客人感觉上还是"有一片自己的地方"，但实际占的只是他真正用到的那几间。</p>
+      <p>代价是要有一本册子，记下每位客人用的是哪几间——查册子要花一点点时间，但比起空置整间屋子，这点代价微不足道。</p>
+    </div>
+  </div>
+
+  <div class="fey" data-fey="10-2" data-min="80">
+    <p class="fey-q"><b>L2 做预测</b>　先写预测再验算：系统提示词 800 token，并发 20 条，单 token 缓存 0.125 MB。(a) 不共享时这段前缀占多少显存？(b) 共享后呢？(c) 共享对<b>首字延迟</b>的影响有多大，为什么？(d) 如果系统提示词里带了当前时间戳，以上还成立吗？</p>
+    <textarea placeholder="(c) 和 (d) 是重点。"></textarea>
+    <div class="fey-bar"><span class="fey-count">0 / 80 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
+    <div class="fey-ref" hidden>
+      <p>(a) 800 × 20 × 0.125 MB = <b>2000 MB</b>。(b) <b>100 MB</b>，省 1.9 GB。</p>
+      <p>(c) <b>影响可能比省显存更大。</b>命中的前缀<b>连预填充都不用做</b>——第 1 章算过，800 token 的预填充相当于几百步生成的工作量。省掉它，首字延迟直接下降一大截。</p>
+      <p>(d) <b>不成立，而且是灾难性的。</b>时间戳让每条请求的前缀都不同，命中率归零，上面所有收益消失。<b>这是实践中最常见的失效原因</b>——而且它悄无声息，监控上只表现为"命中率怎么一直是 0"。</p>
+    </div>
+  </div>
+
+  <div class="fey" data-fey="10-3" data-min="80">
+    <p class="fey-q"><b>L3 讲边界</b>　有人提议"把 KV 缓存全部量化到 2-bit，这样容量翻八倍"（KV 缓存默认 FP16，16 位 ÷ 2 位 = 8）。说出至少三个你会反对或要求先验证的理由。</p>
+    <textarea placeholder="从性能、质量、适用场景三个角度想。"></textarea>
+    <div class="fey-bar"><span class="fey-count">0 / 80 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
+    <div class="fey-ref" hidden>
+      <p>一，<b>短上下文下可能更慢</b>。解压开销是固定的，省下的搬运正比于长度。上下文短时得不偿失——官方文档对此有明确提示。要先测出那条分界线。</p>
+      <p>二，<b>质量影响要按任务验证</b>。缓存量化和权重量化是两回事，影响方式也不同，不能用权重量化的评测结果推断。</p>
+      <p>三，<b>容量到不了八倍</b>。缩放因子要占空间，粒度越细占得越多（第 8 章图 8-3）——第 8 章算过 group 128 的开销约 0.15 位/权重，放到 2-bit 上这个比例就不是小数目了。</p>
+      <p>四，<b>先问有没有更便宜的办法</b>。如果业务有共享前缀却还没开前缀缓存，那边的收益可能更大且无损。<b>顺序错了，等于用有损手段去换一个本可以无损拿到的收益。</b></p>
+    </div>
+  </div>
+</section>
+
+<section class="ch-next">
+  <h2>下一章</h2>
+  <p>到这里，显存这条线已经挖得差不多了：量化腾空间、调度填满批、分块和共享消灭浪费。</p>
+  <p>第 11 章换一个方向——既然 decode 每一步都在浪费算力（第 2 章），<b>能不能让一步多吐几个字？</b>投机解码就是干这个的，而且它能保证输出和原来一模一样。</p>
+</section>
+
+</main>
+
+<script src="../app/toc.js"></script>
+<script src="../app/tutorial.js"></script>
+<script src="../app/md.js"></script>
+<script src="../app/excerpt.js"></script>
+</body>
+</html>

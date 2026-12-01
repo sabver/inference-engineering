@@ -1,0 +1,350 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>附录 E · 云环境搭建</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../app/tutorial.css">
+</head>
+<body>
+<nav id="site-nav"></nav>
+
+<main class="chapter wrap" data-ch="E">
+
+<header class="ch-head">
+  <p class="ch-kicker">附录 E</p>
+  <h1>云环境搭建</h1>
+  <p class="ch-question">这一页回答：动手之前，去哪开机、开什么卡、参数怎么填。</p>
+</header>
+
+<section class="apx-card">
+  <h2>这一页该怎么用</h2>
+  <p><b>这是做任何动手环节之前的第一站。</b>每一章的「动手」段都会链回这里。它不是课程，是一张可以照抄的操作卡——内容来自项目里的 <a href="../read.html?src=tutorial%2FCLOUD.md">CLOUD.md</a>，这里只做排版和核对，没有改写结论。</p>
+  <p>一次性走完这一页，在本地建一份 <code>ENV.md</code>（模板在<a href="#env">最后一节</a>），之后每章的实验都回头和里面那组基线对比。</p>
+</section>
+
+<section id="verify">
+  <h2>先看这个：参数默认值的核对状态</h2>
+
+  <div class="apx-box bad">
+    <h3>⚠️ 本页的参数默认值没有在机器上实跑核对过</h3>
+    <p>PLAN §13 要求「实现时必须在当时的 vLLM 上跑一遍 <code>vllm serve --help</code> 核对」。<b>这一条没有做到</b>——本项目没有可用的 vLLM 环境（本机 torch 是 CPU-only，WSL 没有发行版，见交接日志）。</p>
+    <p>退而求其次，<b>2026-11-28 逐条对照了 vLLM 官方文档</b>，结果写在下表的「核对」列里。三种状态：</p>
+    <ul>
+      <li><span class="chk chk-ok">✅ 文档明确</span> —— 官方文档逐字写了这个默认值</li>
+      <li><span class="chk chk-warn">⚠️ 文档未说明</span> —— 所读页面里查不到默认值。<b>这些必须你自己 <code>--help</code> 确认</b></li>
+      <li><span class="chk chk-fix">❌ 已更正</span> —— 本项目先前的记录与文档不符，已按文档改</li>
+    </ul>
+    <p><b>你该做的第一件事</b>：环境起来之后立刻跑一次，把输出贴进你的 <code>ENV.md</code>：</p>
+    <pre><code>vllm serve --help | grep -A3 -E "gpu-memory-utilization|max-num-seqs|prefix-caching|chunked-prefill"
+vllm --version</code></pre>
+  </div>
+
+  <h3>对应哪个 vLLM 版本</h3>
+
+  <p>这是个尴尬的问题：<b>官方文档页面上没有版本号。</b></p>
+  <ul>
+    <li><code>/en/latest/</code> 的页面自称「latest developer preview docs」，无版本选择器</li>
+    <li><code>/en/stable/</code> 的参数页同样没有版本号，页脚日期是 2026-11-16</li>
+    <li>唯一能推出的边界：文档里把 <code>--disable-cascade-attn</code> 标注为「将在 v0.33.0 移除」、<code>--mamba-cache-mode</code> 为「将在 v0.34.0 移除」，<b>所以当前版本早于 0.33</b> <a class="mk mk-calc">[算]</a></li>
+  </ul>
+  <p>所以本页的说法只能是：<b>按 2026-11-28 的官方文档</b>，而不是「按 vLLM 某某版本」。你装好之后 <code>vllm --version</code> 的输出才是你该记下来的那个数。</p>
+</section>
+
+<section>
+  <h2>第 1 步：按实验需要选卡</h2>
+
+  <p>不要按「哪个便宜」选，按「这一章要观测什么」选。<b>显存不够会直接 OOM，显存过剩是浪费额度。</b></p>
+
+  <div class="apx-scroll">
+  <table class="apx-table">
+    <thead><tr><th>要做的实验</th><th>最低显存</th><th>推荐卡</th><th>在哪</th></tr></thead>
+    <tbody>
+      <tr><td>跑通环境、记第一组基线</td><td>16 GB</td><td>T4</td><td>Kaggle / Colab 免费层</td></tr>
+      <tr><td>1–3B 小模型的机制观察（<b>Ch01–Ch04</b>）</td><td>16 GB</td><td>T4 / L4</td><td>Colab Pro</td></tr>
+      <tr><td><b>7B FP16</b>（权重约 14 GB + KV cache）</td><td><b>24 GB</b></td><td>L4 / RTX 4090</td><td>Colab Pro（L4）/ RunPod</td></tr>
+      <tr><td>长上下文、大 batch 压测（<b>Ch09–Ch10</b>）</td><td>40–80 GB</td><td>A100</td><td>Colab Pro（省着用）/ RunPod</td></tr>
+      <tr><td><b>多卡张量并行</b>（<b>Ch12</b>）</td><td>2 × 16 GB</td><td><b>2 × T4</b></td><td><b>Kaggle，免费</b></td></tr>
+      <tr><td>FlashAttention-3 对比（<b>Ch07</b>）</td><td>Hopper 架构</td><td>H100</td><td>RunPod / Vast.ai，按小时</td></tr>
+      <tr><td>投机解码测接受率（<b>Ch11</b>）</td><td>24 GB 起</td><td>L4 / A100</td><td>Colab Pro / RunPod</td></tr>
+      <tr><td>并发阶梯找单副本容量（<b>Ch13</b>）</td><td>16 GB 起</td><td>T4 / L4</td><td>RunPod（要长时间压测，别用 notebook）</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p><b>显存怎么估</b>：权重字节数 ≈ 参数量 × 每参数字节。7B FP16 ≈ 14 GB，7B 4-bit ≈ 4 GB。剩下的才是 KV cache 和激活的空间——这正是<b>第 3 章</b>要教的事，所以<b>开机前先算一遍</b>。</p>
+
+  <h2 id="runpod">第 2 步：RunPod 建 pod（主力开发环境）</h2>
+
+  <ol class="step-list">
+    <li>Pods → <b>Deploy Pod</b>，选上表对应的 GPU</li>
+    <li><b>Container image</b> 填 <code>vllm/vllm-openai:latest</code>（开箱即用）。<br>
+      想自己装就用 PyTorch 基础镜像，RunPod 当时指南给的是
+      <code>runpod/pytorch:2.8.0-py3.11-cuda12.8.1-cudnn-devel-ubuntu</code>
+      <span class="chk chk-warn">⚠️</span>（镜像 tag 更新很快，<b>以控制台列表为准</b>）</li>
+    <li><b>Network volume：50–100 GB</b>。<b>按默认挂载点 <code>/workspace</code> 挂</b>，然后用环境变量把 HF 缓存指过去：<code>export HF_HOME=/workspace/hf</code>。<br>
+      <span style="color:var(--muted)">（RunPod 的网络卷在 Pod 上默认挂 <code>/workspace</code>，挂载点可以在模板里改——但<b>别改成 <code>/root/.cache/huggingface</code></b>：挂载会把镜像里该目录下原有的文件盖住，而且换个镜像就要重设。<b>用 <code>HF_HOME</code> 指过去，和挂载点解耦</b>，这样挂在哪都不影响。Serverless 的挂载点是 <code>/runpod-volume</code>，不是这个。）</span></li>
+    <li><b>Container disk ≥ 20 GB</b>（镜像本体 + 临时文件；这是按镜像体积推算的经验值
+      <span class="chk chk-warn">⚠️</span>，RunPod 没有官方建议）</li>
+    <li><b>暴露 HTTP 端口 8000</b>（vLLM 默认端口，见下面参数表）</li>
+  </ol>
+
+  <p><b>磁盘为什么这么分</b>：HF 缓存存的是原始权重，要放进 network volume 才能跨 pod 复用。存一个 7B FP16（14 GB）加一个 4-bit 量化版（4 GB）约 18 GB，<b>50 GB 够用且有余量</b>。</p>
+
+  <div class="apx-box warn">
+    <h3>一个反直觉的计费细节</h3>
+    <p>RunPod 的 pod volume <b>停机时 $0.20/GB/月，比运行时的 $0.10 还贵</b>；而 network volume 开关机都是 $0.07/GB/月。</p>
+    <p>所以<b>模型权重一律放 network volume</b>，别放 pod volume——停机期间会多付一倍多。<b>价格会变，下单前自己看一眼。</b></p>
+  </div>
+
+  <h2>第 3 步：Colab / Kaggle</h2>
+
+  <ul>
+    <li><b>Colab</b>：运行时 → 更改运行时类型 → 选 GPU。<b>优先选 L4</b>，A100 留给确实需要大显存的那几步</li>
+    <li><b>Kaggle</b>：Settings → Accelerator → <b>GPU T4 × 2</b>。<b>第 12 章</b>的多卡实验就靠这个</li>
+    <li>两边都是 notebook 形状，<b>不适合长时间压测</b>。第 9 章之后的实验去 RunPod</li>
+  </ul>
+</section>
+
+<section id="params">
+  <h2>vLLM 参数表</h2>
+
+  <p>下表是动手环节会反复用到的参数。<b>「核对」列的含义见<a href="#verify">本页开头</a></b>——标 <span class="chk chk-warn">⚠️</span> 的那几条，官方文档里查不到默认值，你必须自己 <code>--help</code> 确认。</p>
+
+  <div class="apx-scroll">
+  <table class="apx-table">
+    <thead><tr><th>参数</th><th>作用</th><th>默认</th><th>怎么定</th><th>用在哪章</th><th>核对</th></tr></thead>
+    <tbody>
+      <tr>
+        <td><code>--model</code></td><td>模型名或本地路径</td><td>必填</td>
+        <td>先按第 1 步的显存表选</td><td>全部</td><td><span class="chk chk-ok">✅</span></td>
+      </tr>
+      <tr>
+        <td><code>--max-model-len</code></td><td>上下文长度上限</td>
+        <td>不设则<b>从模型配置推导</b>；也接受 <code>-1</code> 或 <code>auto</code> 表示按显存自适应</td>
+        <td><b>显存不够时第一个该调小的</b></td><td>Ch03</td><td><span class="chk chk-ok">✅</span></td>
+      </tr>
+      <tr>
+        <td><code>--gpu-memory-utilization</code></td><td>允许占用的显存比例（0–1）</td>
+        <td><b>1.0</b>（使用可扩展 KV cache 时，这是 CUDA / ROCm 上的默认）；<b>0.92</b> 其他情况</td>
+        <td>调小能留余量防 OOM，调大能装更多 KV</td><td>Ch03</td>
+        <td><span class="chk chk-fix">❌ 已更正</span></td>
+      </tr>
+      <tr>
+        <td><code>--max-num-seqs</code></td><td>单次迭代的最大序列数</td>
+        <td><b>文档未给默认值</b></td>
+        <td>和下面那条公式一起定</td><td>Ch09</td>
+        <td><span class="chk chk-warn">⚠️ 自查</span></td>
+      </tr>
+      <tr>
+        <td><code>--max-num-batched-tokens</code></td><td>单次迭代可处理的最大 token 数</td>
+        <td><b>文档未给默认值</b></td>
+        <td>分块预填充从这个预算的剩余部分切块</td><td>Ch09</td>
+        <td><span class="chk chk-warn">⚠️ 自查</span></td>
+      </tr>
+      <tr>
+        <td><code>--dtype</code></td><td>权重精度</td><td><code>auto</code></td>
+        <td>显存紧就上量化权重，不要改这个</td><td>Ch08</td><td><span class="chk chk-ok">✅</span></td>
+      </tr>
+      <tr>
+        <td><code>--quantization</code></td><td>量化方式</td>
+        <td>不指定时读模型配置里的 <code>quantization_config</code>；没有就按 <code>--dtype</code> 不量化</td>
+        <td>多数情况直接用预量化权重（AWQ / GPTQ），不用现场量化</td><td>Ch08</td>
+        <td><span class="chk chk-ok">✅</span></td>
+      </tr>
+      <tr>
+        <td><code>--kv-cache-dtype</code></td><td>KV cache 精度</td><td><code>auto</code>（跟随模型精度）</td>
+        <td>Ch10 测量化 KV 的延迟拐点要用</td><td>Ch10</td><td><span class="chk chk-ok">✅</span></td>
+      </tr>
+      <tr>
+        <td><code>--enable-prefix-caching</code><br><code>--disable-prefix-caching</code></td>
+        <td>前缀缓存</td>
+        <td><b>文档未给默认值</b>　见下面的专门说明</td>
+        <td>做 Ch10 的对照实验前<b>必须先确认实际默认</b></td><td>Ch10</td>
+        <td><span class="chk chk-warn">⚠️ 要紧</span></td>
+      </tr>
+      <tr>
+        <td><code>--enable-chunked-prefill</code></td><td>分块预填充</td>
+        <td><b>V1 默认「尽可能开启」</b>，不像 V0 那样按模型特性有条件开启</td>
+        <td>Ch09 的实验是<b>关掉看退化</b></td><td>Ch09</td>
+        <td><span class="chk chk-ok">✅ 逐字确认</span></td>
+      </tr>
+      <tr>
+        <td><code>--tensor-parallel-size</code><br>（<code>-tp</code>）</td><td>张量并行度</td><td><code>1</code></td>
+        <td>Ch12 在 Kaggle 2×T4 上设 <code>2</code></td><td>Ch12</td><td><span class="chk chk-ok">✅</span></td>
+      </tr>
+      <tr>
+        <td><code>--speculative-config</code><br>（<code>-sc</code>）</td><td>投机解码配置（JSON）</td>
+        <td>不开</td>
+        <td>键名与示例见<a href="#spec">下一节</a></td><td>Ch11</td>
+        <td><span class="chk chk-ok">✅ 有官方示例</span></td>
+      </tr>
+      <tr>
+        <td><code>--swap-space</code></td><td>CPU 交换空间（GB）</td>
+        <td><b>所读文档页面里没找到这个参数</b></td>
+        <td>Ch10 测 KV offload 要用；<b>先确认你的版本还有没有它</b></td><td>Ch10</td>
+        <td><span class="chk chk-warn">⚠️ 自查</span></td>
+      </tr>
+      <tr>
+        <td><code>--port</code></td><td>服务端口</td><td><code>8000</code></td>
+        <td>RunPod 上要和暴露的端口一致</td><td>全部</td><td><span class="chk chk-ok">✅</span></td>
+      </tr>
+      <tr>
+        <td><code>--served-model-name</code></td><td>对外模型名</td>
+        <td>不设则与 <code>--model</code> 相同</td>
+        <td>也会出现在响应和指标的 <code>model_name</code> 标签里</td><td>全部</td>
+        <td><span class="chk chk-ok">✅</span></td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p><b>一条能直接用的公式</b>：KV cache 的 token 需求<b>满预留上界</b> ≈ <code>max-num-seqs × max-model-len</code>。这两个参数共同决定 KV cache 的最坏占用，是<b>第 3 章</b>显存预算的落地形式（vLLM 的 PagedAttention 按块动态分配，实际占用低于这个上界、实际可跑并发高于按此反推的下界）。</p>
+
+  <div class="apx-box bad">
+    <h3>要紧：前缀缓存的默认值现在是个未决问题</h3>
+    <p>第 10 章的动手环节让你<b>关掉前缀缓存看退化</b>，而不是打开看提升。这个方向<b>只在它默认开着的前提下才正确</b>。核对结果是矛盾的：</p>
+    <ul>
+      <li><b>支持默认开</b>：vLLM 在 2025-01 的 V1 alpha 公告里明确写过「由于开销接近于零，我们现在在 V1 里默认开启前缀缓存」。而且 <code>--disable-prefix-caching</code> / <code>--no-enable-prefix-caching</code> 两种关闭写法都在文档里——<b>有「关闭」开关通常意味着它默认是开的</b></li>
+      <li><b>支持要手动开</b>：当前的自动前缀缓存文档页写的是「在 vLLM 引擎里设置 <code>enable_prefix_caching=True</code> 来启用」。参数页也没有标默认值</li>
+    </ul>
+    <p><b>所以不要相信这一页，去你的机器上确认。</b>最可靠的办法不是读 <code>--help</code>，而是<b>看启动日志里引擎打印的实际配置</b>：</p>
+    <pre><code># 起服务时不加任何缓存相关参数，看引擎自己报的配置
+vllm serve &lt;模型&gt; --max-model-len 2048 2&gt;&amp;1 | grep -i -E "prefix|cache"</code></pre>
+    <p>确认之后把结论写进你的 <code>ENV.md</code>，<b>Ch09 和 Ch10 的实验方向都依赖它</b>。顺带一提，分块预填充那一条是查到逐字确认的，所以第 9 章的方向可以放心。</p>
+  </div>
+
+  <div class="apx-box warn">
+    <h3>另一条反直觉的，写实验时务必注意</h3>
+    <p>按上面的核对，<b>V1 引擎的分块预填充默认「尽可能开启」</b>（前缀缓存待定）。</p>
+    <p>所以第 9 章、第 10 章的对比实验方向是<b>反的</b>——不是「打开它看提升」，而是<b>显式关掉它，看性能退化多少</b>。</p>
+    <p>很多教程会写成前者，因为那是这些特性刚出现时的写法。照着做会发现「打开前后没区别」，然后怀疑自己测错了。实际是它本来就开着。</p>
+    <p><b>这个坑本身就是教学内容</b>：默认值会随版本漂移，而你的对照实验依赖于知道基线是什么。养成先确认、再设计实验的习惯。</p>
+  </div>
+</section>
+
+<section id="spec">
+  <h2>投机解码的参数写法（第 11 章要用）</h2>
+
+  <p>这一组单列，因为写法在版本之间变过，而且第 11 章的实验全靠它。<b>当前官方文档只记载 JSON 形式的 <code>--speculative-config</code></b>，键名是 <code>method</code> / <code>model</code> / <code>num_speculative_tokens</code> / <code>prompt_lookup_min</code> / <code>prompt_lookup_max</code>。</p>
+
+  <p>官方给的 n-gram（提示词查找）示例，<b>这是第 11 章动手轨该抄的那条</b>：</p>
+
+  <pre><code>vllm serve &lt;目标模型&gt; \
+  --speculative-config '{
+    "method": "ngram",
+    "num_speculative_tokens": 4,
+    "prompt_lookup_min": 2,
+    "prompt_lookup_max": 5
+  }'</code></pre>
+
+  <p>用独立草稿模型时：</p>
+
+  <pre><code>vllm serve &lt;目标模型&gt; \
+  --speculative-config '{
+    "method": "draft_model",
+    "model": "&lt;草稿模型&gt;",
+    "num_speculative_tokens": 5
+  }'</code></pre>
+
+  <ul>
+    <li><code>method</code> 的常见取值：<code>draft_model</code>、<code>ngram</code>、<code>suffix</code>、<code>mtp</code>、<code>eagle3</code> 等</li>
+    <li><code>num_speculative_tokens</code> 就是第 11 章里的 <b>γ</b>。不给的话会取草稿模型配置里的值，没有就报错</li>
+    <li><code>prompt_lookup_max</code> 两个查找边界都不给时为 <code>5</code>；只给一个时另一个跟随它</li>
+    <li><b>草稿模型的并行度要用 <code>draft_tensor_parallel_size</code></b>，<code>tensor_parallel_size</code> 不是这里的合法键</li>
+    <li>更早的版本用过 <code>--speculative-model</code> 和 <code>--num-speculative-tokens</code> 两个独立参数。<b>当前文档里完全没有它们</b>，但也没写明是哪一版移除的——所以照例 <code>--help</code> 一下</li>
+  </ul>
+</section>
+
+<section class="apx-gate" id="criteria">
+  <h2>跑通的五条判据</h2>
+
+  <p>环境搭好后，按顺序确认这几条，<b>缺一条都不算通</b>：</p>
+
+  <ol class="step-list">
+    <li><code>nvidia-smi</code> 能看到卡，<b>型号和显存与你选的一致</b></li>
+    <li><code>python -c "import torch; print(torch.cuda.is_available())"</code> 输出 <code>True</code></li>
+    <li><code>vllm serve &lt;模型&gt;</code> 能起来，日志里能看到 <b>KV cache 的分配量</b>——<b>把这个数字记下来</b>，它是第 3 章的对照基准</li>
+    <li><code>curl</code> 打一次 <code>/v1/completions</code> 能拿到结果</li>
+    <li>记录第一组基线：<b>TTFT / TPOT / 吞吐</b>，并注明是哪张卡、哪个模型、什么参数</li>
+  </ol>
+
+  <p>第 5 条的数字要写进 <code>ENV.md</code>，<b>后面每章的实验都会回头和它对比</b>。</p>
+
+  <p>第 3 条和第 4 条之间可以顺手把本页最关键的那件事办了——<b>确认前缀缓存和分块预填充的实际默认值</b>，见<a href="#verify">本页开头那个红框</a>（不在上一节，它在最前面）。</p>
+
+  <h3>省钱规则（也是教学内容）</h3>
+  <ol>
+    <li><b>先算后跑。</b>本教程的核心能力就是预估显存和瓶颈。算完再开机，能砍掉大部分无效 GPU 时间</li>
+    <li><b>调试用便宜卡，A100 只用于非大显存不可的那一步。</b>选错卡型是额度最大的浪费来源</li>
+    <li><b>每个 lab 都标了预估耗时</b>，开贵卡之前看一眼值不值得</li>
+    <li><b>用完立刻停。</b>Colab 按占用计费不是按计算量；RunPod 停机后只剩存储费</li>
+    <li><b>可抢占的卡要能断点续跑</b>，否则别用</li>
+  </ol>
+  <p>这几条不只是省钱。<b>第 13 章</b>那张「有效成本」表说的是同一件事，只是换到了生产的尺度上：空转的卡时照样付费。</p>
+</section>
+
+<section id="env">
+  <h2>ENV.md 模板</h2>
+
+  <p>在项目根目录建一个 <code>ENV.md</code>，把下面这份抄进去填满。<b>它是你后面所有实验的对照基准</b>，也是你发现「某章的数对不上」时第一个该回来看的地方。</p>
+
+  <pre><code># 我的实验环境
+
+记录日期：
+vLLM 版本：          # vllm --version 的输出
+平台：               # RunPod / Colab Pro / Kaggle
+GPU：                # 型号 + 显存，以 nvidia-smi 为准
+CUDA / 驱动：
+
+## 实测默认值（从 --help 和启动日志抄，不要抄附录 E）
+
+--gpu-memory-utilization 默认：
+--max-num-seqs 默认：
+--max-num-batched-tokens 默认：
+前缀缓存  默认开/关：     # 看启动日志里引擎打印的配置，不是 --help
+分块预填充 默认开/关：
+--swap-space 是否还存在：
+
+## 第一组基线
+
+模型：
+启动参数：
+启动日志报的 KV cache 容量：      # 第 3 章的对照基准
+
+并发 1：   TTFT        TPOT        吞吐
+并发 32：  TTFT        TPOT        吞吐
+
+## 遇到的坑
+</code></pre>
+
+  <h3>下单前自己核一遍的清单</h3>
+  <p>这几条来源冲突或未经官方确认，<b>动工前去官网看一眼</b>：</p>
+  <ul>
+    <li>Colab Pro 的实际额度和当前可选 GPU 类型</li>
+    <li>Kaggle 当前的周配额和 GPU 型号（Ch12 的多卡实验依赖 2×T4 还在）</li>
+    <li>RunPod 下单时的实时价格（Community 与 Secure 差一倍）</li>
+    <li>RunPod 控制台当前可选的镜像 tag（tag 更新很快）</li>
+    <li><b><a href="#params">上面参数表里标 ⚠️ 的那四条</a></b>：<code>--max-num-seqs</code>、<code>--max-num-batched-tokens</code>、<code>--enable-prefix-caching</code>、<code>--swap-space</code>。<b>前缀缓存就是其中之一</b>，别当成第五条——它只是这四条里最要紧的那条</li>
+  </ul>
+
+  <h3>相关页面</h3>
+  <ul>
+    <li><a href="../read.html?src=tutorial%2FCLOUD.md">CLOUD.md</a>
+      <span class="why">本页的内容来源，另外还有平台选型、各家价格和成本方案的完整讨论</span></li>
+    <li><a href="03-memory.html">第 3 章 · 显存去哪了</a>
+      <span class="why">开机前先算一遍显存，这是选卡表背后的方法</span></li>
+    <li><a href="13-serving.html">第 13 章 · 服务工程</a>
+      <span class="why">把「省钱规则」放大到生产尺度：空转的卡时怎么把每 token 成本乘上去</span></li>
+  </ul>
+</section>
+
+</main>
+
+<script src="../app/toc.js"></script>
+<script src="../app/tutorial.js"></script>
+<script src="../app/md.js"></script>
+<script src="../app/excerpt.js"></script>
+</body>
+</html>

@@ -1,0 +1,867 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>第 11 章 · 投机解码</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../app/tutorial.css">
+</head>
+<body>
+<nav id="site-nav"></nav>
+
+<main class="chapter wrap" data-ch="11">
+
+<header class="ch-head">
+  <p class="ch-kicker">第 11 章</p>
+  <h1>投机解码</h1>
+  <p class="ch-question">本章回答：用小模型猜，为什么结果还能和原模型完全一致？</p>
+</header>
+
+<section class="s-basis" id="s-basis">
+  <h2>本章依据</h2>
+  <ul>
+    <li><a href="../../papers/04-speculative-decoding/speculative-decoding-leviathan.pdf#page=3">Leviathan et al. §3（p.3 起）</a> —— 接受长度公式与墙钟收益公式，本章全部定量结论的来源</li>
+    <li><a href="../../papers/04-speculative-decoding/speculative-sampling-deepmind.pdf#page=2">Chen et al.（DeepMind）p.2</a> —— 同期独立工作。两篇对读才看得清「分布不变」是算法保证而不是近似</li>
+    <li><a href="../../papers/04-speculative-decoding/medusa.pdf#page=3">Medusa §2.1（p.3 起）</a> —— 多头 + 树形注意力，去掉独立草稿模型</li>
+    <li><a href="../../papers/04-speculative-decoding/eagle.pdf#page=2">EAGLE p.2</a> 与 <a href="../../papers/04-speculative-decoding/eagle.pdf#page=6">p.6 第 4 节</a> —— 特征层预测；接受长度与实测加速的对照数据</li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fspeculative-decoding.md">Handbook · 投机解码</a> —— 三个指标的定义、并发与 TP 下的实测曲线、三条踩坑提示</li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=Appendix%20D%3A%20Speculative%20Sampling">scaling-book · 附录 D</a> —— 「为什么这是延迟的胜利」那一段的论证方式跟随它</li>
+    <li>第 2 章的屋顶线 —— 本章的收益从头到尾都在解释「decode 那些闲着的算力能不能换成 token」</li>
+  </ul>
+  <p class="basis-note">本章有 <b>3</b> 处 <code>[判断]</code>，均已标出。</p>
+</section>
+
+<section class="s-scene" id="s-scene">
+  <h2>你有一张卡，九成算力在空转</h2>
+  <p>第 2 章算过一遍：decode 每一步要把整份权重从显存搬到计算单元，只为了产出一个 token。搬运量是固定的，要算的量却小得可怜，所以工作点深深落在屋顶线的左边——<b>算力大部分时间在等数据</b>。</p>
+  <p>这里有个让人不舒服的推论：<b>既然算力反正闲着，多算几个 token 几乎不额外花时间。</b></p>
+  <p>问题是 decode 是串行的。第 N+1 个 token 要等第 N 个出来才知道该算什么。你没有东西可以并行地喂进去。</p>
+  <p>除非——你能先<b>猜</b>出接下来几个 token 是什么，然后让大模型一次性把这几个猜测全部验证掉。猜对了就白赚，猜错了就退回来。</p>
+  <p>这就是投机解码。听起来像是在拿正确性换速度，但它<b>不是</b>：算法保证输出分布和原模型完全一致。这一章先讲清这个保证从哪来，再讲它在什么条件下反而让你变慢——后半部分比前半部分更要紧。</p>
+</section>
+
+<section class="s-mech" id="s-mech">
+  <h2>一轮是怎么走完的</h2>
+
+  <figure class="fig" id="fig-11-1">
+  <div class="fig-scroll">
+  <svg viewBox="0 0 740 336" role="img" aria-label="草稿模型连续提议若干 token，目标模型一次前向并行验证，从左到右逐个接受直到第一次拒绝，并额外补一个 token">
+    <defs>
+      <marker id="s11a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+        <path d="M0 0 L10 5 L0 10 z" fill="var(--fig-line)"/>
+      </marker>
+      <marker id="s11b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+        <path d="M0 0 L10 5 L0 10 z" fill="var(--fig-a)"/>
+      </marker>
+    </defs>
+
+    <text x="24" y="24" font-size="12.5" fill="var(--fig-muted)">第一步：小模型连跑 γ 次，一次一个 token（串行，但每次都很便宜）</text>
+
+    <rect x="24" y="38" width="88" height="34" rx="5" fill="var(--fig-surface)" stroke="var(--fig-b)" stroke-width="1.4"/>
+    <text x="68" y="60" text-anchor="middle" font-size="11.5" fill="var(--fig-b)">草稿模型</text>
+    <path d="M118 55 L150 55" stroke="var(--fig-line)" stroke-width="1.4" fill="none" marker-end="url(#s11a)"/>
+
+    <g font-size="12">
+      <rect x="156" y="38" width="62" height="34" rx="4" fill="var(--fig-b)" opacity="0.2" stroke="var(--fig-b)" stroke-width="1"/>
+      <text x="187" y="60" text-anchor="middle" fill="var(--fig-ink)">猜 1</text>
+      <rect x="224" y="38" width="62" height="34" rx="4" fill="var(--fig-b)" opacity="0.2" stroke="var(--fig-b)" stroke-width="1"/>
+      <text x="255" y="60" text-anchor="middle" fill="var(--fig-ink)">猜 2</text>
+      <rect x="292" y="38" width="62" height="34" rx="4" fill="var(--fig-b)" opacity="0.2" stroke="var(--fig-b)" stroke-width="1"/>
+      <text x="323" y="60" text-anchor="middle" fill="var(--fig-ink)">猜 3</text>
+      <rect x="360" y="38" width="62" height="34" rx="4" fill="var(--fig-b)" opacity="0.2" stroke="var(--fig-b)" stroke-width="1"/>
+      <text x="391" y="60" text-anchor="middle" fill="var(--fig-ink)">猜 4</text>
+    </g>
+    <text x="436" y="60" font-size="11.5" fill="var(--fig-muted)">γ = 4</text>
+
+    <text x="24" y="104" font-size="12.5" fill="var(--fig-muted)">第二步：大模型一次前向，同时给出这 4 个位置各自的真实分布</text>
+
+    <rect x="24" y="118" width="88" height="34" rx="5" fill="var(--fig-surface)" stroke="var(--fig-a)" stroke-width="1.6"/>
+    <text x="68" y="140" text-anchor="middle" font-size="11.5" fill="var(--fig-a)">目标模型</text>
+    <path d="M118 135 L150 135" stroke="var(--fig-a)" stroke-width="1.6" fill="none" marker-end="url(#s11b)"/>
+    <rect x="156" y="118" width="266" height="34" rx="5" fill="var(--fig-a)" opacity="0.14" stroke="var(--fig-a)" stroke-width="1.2" stroke-dasharray="4 3"/>
+    <text x="289" y="140" text-anchor="middle" font-size="12" fill="var(--fig-a)">一次前向，4 个位置并行算完</text>
+    <text x="436" y="140" font-size="11.5" fill="var(--fig-muted)">代价 ≈ 原来走一步</text>
+
+    <text x="24" y="184" font-size="12.5" fill="var(--fig-muted)">第三步：从左往右逐个判定，第一次拒绝之后全部作废</text>
+
+    <g font-size="12">
+      <rect x="156" y="198" width="62" height="34" rx="4" fill="var(--fig-good)" opacity="0.4" stroke="var(--fig-good)" stroke-width="1.2"/>
+      <text x="187" y="220" text-anchor="middle" fill="var(--fig-ink)">接受</text>
+      <rect x="224" y="198" width="62" height="34" rx="4" fill="var(--fig-good)" opacity="0.4" stroke="var(--fig-good)" stroke-width="1.2"/>
+      <text x="255" y="220" text-anchor="middle" fill="var(--fig-ink)">接受</text>
+      <rect x="292" y="198" width="62" height="34" rx="4" fill="var(--fig-bad)" opacity="0.35" stroke="var(--fig-bad)" stroke-width="1.2"/>
+      <text x="323" y="220" text-anchor="middle" fill="var(--fig-ink)">拒绝</text>
+      <rect x="360" y="198" width="62" height="34" rx="4" fill="var(--fig-surface)" stroke="var(--fig-muted)" stroke-width="1" stroke-dasharray="3 3"/>
+      <text x="391" y="220" text-anchor="middle" fill="var(--fig-muted)">作废</text>
+      <rect x="428" y="198" width="78" height="34" rx="4" fill="var(--fig-c)" opacity="0.3" stroke="var(--fig-c)" stroke-width="1.2"/>
+      <text x="467" y="220" text-anchor="middle" fill="var(--fig-ink)">补 1 个</text>
+    </g>
+    <text x="516" y="213" font-size="11.5" fill="var(--fig-c)">拒绝的位置改从「修正分布」采样</text>
+    <text x="516" y="229" font-size="11.5" fill="var(--fig-muted)">见图 11-3</text>
+
+    <line x1="24" y1="268" x2="716" y2="268" stroke="var(--fig-line)" stroke-width="1"/>
+    <text x="24" y="280" font-size="13" fill="var(--fig-ink)">这一轮净产出 <tspan fill="var(--fig-good)">3 个 token</tspan>，而大模型只前向了 <tspan fill="var(--fig-a)">1 次</tspan>。</text>
+    <text x="24" y="302" font-size="12" fill="var(--fig-muted)">关键在第三步最后那个「补 1 个」：哪怕 4 个猜测全被拒，这一轮也至少产出 1 个 token——</text>
+    <text x="24" y="322" font-size="12" fill="var(--fig-muted)">所以大模型的前向次数<tspan fill="var(--fig-ink)">永远不会比普通解码更多</tspan>，最坏情况是打平。</text>
+  </svg>
+  </div>
+  <figcaption>
+    <b>图 11-1</b> 一轮投机解码的三步
+    <span class="fig-read">这张图在说：小模型串行地猜 γ 个，大模型一次并行地验 γ 个，接受到第一次拒绝为止，并且无论如何都额外补上一个——所以大模型的步数只可能变少，不可能变多。</span>
+  </figcaption>
+  </figure>
+
+  <p>那个「至少产出 1 个」的设计是整套方案成立的前提 <a class="mk mk-src" href="../../papers/04-speculative-decoding/speculative-decoding-leviathan.pdf#page=2">[源 Leviathan §2 p.2]</a>。原文的说法是：目标模型的每次并行运行都会产出至少一个新 token，所以目标模型的串行运行次数<b>即使在最坏情况下也不会多于</b>普通自回归方法，但有可能一次产出多达 γ+1 个。</p>
+
+  <p>换句话说，投机解码改变的不是「一步要多久」，而是「<b>一步能出几个字</b>」。下面这张图把这件事画在时间轴上。</p>
+
+  <figure class="fig" id="fig-11-2">
+  <div class="fig-scroll">
+  <svg viewBox="0 0 740 286" role="img" aria-label="普通解码与投机解码的时间线对比，投机解码每轮更长但一轮产出多个 token，其中有的轮次只出一个字反而更慢">
+    <text x="24" y="22" font-size="12.5" fill="var(--fig-muted)">普通解码：每一步出一个字，步长固定</text>
+    <g>
+      <rect x="24" y="32" width="78" height="26" rx="3" fill="var(--fig-a)" opacity="0.45"/>
+      <rect x="106" y="32" width="78" height="26" rx="3" fill="var(--fig-a)" opacity="0.45"/>
+      <rect x="188" y="32" width="78" height="26" rx="3" fill="var(--fig-a)" opacity="0.45"/>
+      <rect x="270" y="32" width="78" height="26" rx="3" fill="var(--fig-a)" opacity="0.45"/>
+      <rect x="352" y="32" width="78" height="26" rx="3" fill="var(--fig-a)" opacity="0.45"/>
+      <rect x="434" y="32" width="78" height="26" rx="3" fill="var(--fig-a)" opacity="0.45"/>
+      <text x="63" y="50" text-anchor="middle" font-size="11" fill="var(--fig-ink)">1 字</text>
+      <text x="145" y="50" text-anchor="middle" font-size="11" fill="var(--fig-ink)">1 字</text>
+      <text x="227" y="50" text-anchor="middle" font-size="11" fill="var(--fig-ink)">1 字</text>
+      <text x="309" y="50" text-anchor="middle" font-size="11" fill="var(--fig-ink)">1 字</text>
+      <text x="391" y="50" text-anchor="middle" font-size="11" fill="var(--fig-ink)">1 字</text>
+      <text x="473" y="50" text-anchor="middle" font-size="11" fill="var(--fig-ink)">1 字</text>
+    </g>
+    <text x="522" y="50" font-size="11.5" fill="var(--fig-muted)">6 步 → 6 字</text>
+
+    <text x="24" y="92" font-size="12.5" fill="var(--fig-muted)">投机解码：每轮更长（要先跑草稿），但一轮出好几个字</text>
+    <g>
+      <rect x="24" y="102" width="30" height="26" rx="2" fill="var(--fig-b)" opacity="0.4"/>
+      <rect x="54" y="102" width="78" height="26" rx="3" fill="var(--fig-a)" opacity="0.45"/>
+      <text x="39" y="120" text-anchor="middle" font-size="10.5" fill="var(--fig-b)">草</text>
+      <text x="93" y="120" text-anchor="middle" font-size="11" fill="var(--fig-ink)">验</text>
+      <text x="78" y="148" text-anchor="middle" font-size="11" fill="var(--fig-good)">出 3 字</text>
+
+      <rect x="140" y="102" width="30" height="26" rx="2" fill="var(--fig-b)" opacity="0.4"/>
+      <rect x="170" y="102" width="78" height="26" rx="3" fill="var(--fig-a)" opacity="0.45"/>
+      <text x="155" y="120" text-anchor="middle" font-size="10.5" fill="var(--fig-b)">草</text>
+      <text x="209" y="120" text-anchor="middle" font-size="11" fill="var(--fig-ink)">验</text>
+      <text x="194" y="148" text-anchor="middle" font-size="11" fill="var(--fig-good)">出 2 字</text>
+
+      <rect x="256" y="102" width="30" height="26" rx="2" fill="var(--fig-b)" opacity="0.4"/>
+      <rect x="286" y="102" width="78" height="26" rx="3" fill="var(--fig-a)" opacity="0.45"/>
+      <text x="271" y="120" text-anchor="middle" font-size="10.5" fill="var(--fig-b)">草</text>
+      <text x="325" y="120" text-anchor="middle" font-size="11" fill="var(--fig-ink)">验</text>
+      <text x="310" y="148" text-anchor="middle" font-size="11" fill="var(--fig-warn)">出 1 字</text>
+    </g>
+    <text x="378" y="120" font-size="11.5" fill="var(--fig-muted)">3 轮 → 6 字</text>
+    <text x="378" y="138" font-size="11" fill="var(--fig-muted)">同样 6 个字，墙钟时间短了约四成</text>
+
+    <line x1="24" y1="178" x2="716" y2="178" stroke="var(--fig-line)" stroke-width="1"/>
+
+    <text x="24" y="204" font-size="12.5" fill="var(--fig-ink)">注意第三轮：只出 1 字，这一轮<tspan fill="var(--fig-warn)">比普通解码更慢</tspan>——草稿白跑了。</text>
+    <text x="24" y="226" font-size="12" fill="var(--fig-muted)">所以收益不是逐轮成立的，是<tspan fill="var(--fig-ink)">平均意义上</tspan>成立的。平均一轮出几个字，决定一切。</text>
+    <text x="24" y="252" font-size="12" fill="var(--fig-muted)">而那个「草」条有多宽（草稿占目标模型多大比例的成本），决定了亏损的轮次有多亏。</text>
+    <text x="24" y="272" font-size="12" fill="var(--fig-muted)">下一节把这两个量变成一个公式。</text>
+  </svg>
+  </div>
+  <figcaption>
+    <b>图 11-2</b> 两种解码方式的时间线
+    <span class="fig-read">这张图在说：投机解码的每一轮都比普通一步更长，它靠「一轮多出几个字」赚回来——所以单看某一轮可能是亏的，收益只在平均意义上成立。</span>
+  </figcaption>
+  </figure>
+
+  <h3>为什么输出分布一点都没变</h3>
+
+  <p>这是本章最该画明白的一件事，因为它是整个方法的信用基础。如果输出分布会变，投机解码就只是「用小模型近似大模型」的又一种说法，该和量化、剪枝归为一类；而它恰恰<b>不是</b>——它是一个精确算法。</p>
+
+  <p>判定规则只有两条 <a class="mk mk-src" href="../../papers/04-speculative-decoding/speculative-decoding-leviathan.pdf#page=3">[源 Leviathan Algorithm 1 p.3]</a>：草稿给出的 token <code>x</code>，以概率 <code>min(1, p(x)/q(x))</code> 被接受；一旦被拒，这个位置改从 <code>norm(max(0, p − q))</code> 重新采样。其中 <code>q</code> 是草稿模型的分布，<code>p</code> 是目标模型的分布。</p>
+
+  <figure class="fig" id="fig-11-3">
+  <div class="fig-scroll">
+  <svg viewBox="0 0 740 424" role="img" aria-label="把目标分布拆成与草稿分布重叠的部分和超出的部分，接受走重叠部分、拒绝走超出部分，两者相加正好还原目标分布">
+    <text x="24" y="22" font-size="12.5" fill="var(--fig-muted)">把词表画在横轴上，两个模型各自的概率画成柱子。实心框是 p，虚线框是 q。</text>
+    <text x="24" y="40" font-size="11.5" fill="var(--fig-muted)">两根柱子<tspan fill="var(--fig-ink)">等宽、且总面积相同（各 240 格）</tspan>——它们是同一个词表上的两个概率分布，所以下面按面积读是有依据的。</text>
+
+    <g font-size="11.5">
+      <rect x="24" y="60" width="14" height="12" fill="var(--fig-a)" opacity="0.2" stroke="var(--fig-a)" stroke-width="1"/>
+      <text x="44" y="70" fill="var(--fig-a)">p（目标）的全高</text>
+      <rect x="24" y="80" width="14" height="12" fill="var(--fig-good)" opacity="0.45"/>
+      <text x="44" y="90" fill="var(--fig-good)">min(p, q)</text>
+      <rect x="24" y="100" width="14" height="12" fill="none" stroke="var(--fig-b)" stroke-width="1.3" stroke-dasharray="3 2"/>
+      <text x="44" y="110" fill="var(--fig-b)">q（草稿）的全高</text>
+    </g>
+
+    <g>
+      <line x1="104" y1="162" x2="672" y2="162" stroke="var(--fig-line)" stroke-width="1.2"/>
+      <text x="165" y="180" text-anchor="middle" font-size="11" fill="var(--fig-muted)">词 A</text>
+      <text x="277" y="180" text-anchor="middle" font-size="11" fill="var(--fig-muted)">词 B</text>
+      <text x="389" y="180" text-anchor="middle" font-size="11" fill="var(--fig-muted)">词 C</text>
+      <text x="501" y="180" text-anchor="middle" font-size="11" fill="var(--fig-muted)">词 D</text>
+      <text x="613" y="180" text-anchor="middle" font-size="11" fill="var(--fig-muted)">词 E</text>
+
+      <rect x="112" y="82" width="34" height="80" fill="var(--fig-a)" opacity="0.2" stroke="var(--fig-a)" stroke-width="1.3"/>
+      <rect x="112" y="112" width="34" height="50" fill="var(--fig-good)" opacity="0.45"/>
+      <rect x="182" y="112" width="34" height="50" fill="none" stroke="var(--fig-b)" stroke-width="1.3" stroke-dasharray="3 2"/>
+
+      <rect x="224" y="122" width="34" height="40" fill="var(--fig-a)" opacity="0.2" stroke="var(--fig-a)" stroke-width="1.3"/>
+      <rect x="224" y="122" width="34" height="40" fill="var(--fig-good)" opacity="0.45"/>
+      <rect x="294" y="92" width="34" height="70" fill="none" stroke="var(--fig-b)" stroke-width="1.3" stroke-dasharray="3 2"/>
+
+      <rect x="336" y="92" width="34" height="70" fill="var(--fig-a)" opacity="0.2" stroke="var(--fig-a)" stroke-width="1.3"/>
+      <rect x="336" y="122" width="34" height="40" fill="var(--fig-good)" opacity="0.45"/>
+      <rect x="406" y="122" width="34" height="40" fill="none" stroke="var(--fig-b)" stroke-width="1.3" stroke-dasharray="3 2"/>
+
+      <rect x="448" y="132" width="34" height="30" fill="var(--fig-a)" opacity="0.2" stroke="var(--fig-a)" stroke-width="1.3"/>
+      <rect x="448" y="132" width="34" height="30" fill="var(--fig-good)" opacity="0.45"/>
+      <rect x="518" y="102" width="34" height="60" fill="none" stroke="var(--fig-b)" stroke-width="1.3" stroke-dasharray="3 2"/>
+
+      <rect x="560" y="142" width="34" height="20" fill="var(--fig-a)" opacity="0.2" stroke="var(--fig-a)" stroke-width="1.3"/>
+      <rect x="560" y="142" width="34" height="20" fill="var(--fig-good)" opacity="0.45"/>
+      <rect x="630" y="142" width="34" height="20" fill="none" stroke="var(--fig-b)" stroke-width="1.3" stroke-dasharray="3 2"/>
+    </g>
+
+    <text x="24" y="206" font-size="12.5" fill="var(--fig-good)">绿色 = 两个分布的重叠，合计 180 格。接受规则恰好让每个词被直接接受的概率等于这块面积：α = 180 ÷ 240 = 0.75。</text>
+    <text x="24" y="226" font-size="12.5" fill="var(--fig-a)">词 A、词 C 顶上没涂绿的那两截（各 30 格）= p 高出 q 的部分，合计 60 格。那正是拒绝时要补回来的。</text>
+    <text x="24" y="246" font-size="12.5" fill="var(--fig-b)">而 q 高出 p 的那两截（词 B、词 D 各 30 格）也正好是 60 格 = 1 − α = 0.25。<tspan fill="var(--fig-ink)">两边相等不是巧合，是归一化逼出来的。</tspan></text>
+
+    <line x1="24" y1="268" x2="716" y2="268" stroke="var(--fig-line)" stroke-width="1"/>
+
+    <text x="24" y="294" font-size="13" fill="var(--fig-ink)">两行算完就看出为什么分布不变：</text>
+
+    <rect x="24" y="306" width="692" height="78" rx="8" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1"/>
+    <g font-size="12.5">
+      <text x="42" y="328" fill="var(--fig-ink)">输出 x 的总概率 ＝ 直接接受的概率 ＋ （先被拒绝 × 修正采样中了 x）</text>
+      <text x="42" y="352" fill="var(--fig-ink)">　　　　　　　　＝ min(p,q) ＋ (1−α) · max(0, p−q) / (1−α)</text>
+      <text x="42" y="376" fill="var(--fig-good)">　　　　　　　　＝ min(p,q) ＋ max(0, p−q) ＝ p(x)　　← 一字不差</text>
+    </g>
+
+    <text x="24" y="408" font-size="12" fill="var(--fig-muted)">那个 (1−α) 一上一下正好约掉——不是巧合：修正分布的归一化常数本来就等于总拒绝概率。</text>
+  </svg>
+  </div>
+  <figcaption>
+    <b>图 11-3</b> 分布不变的几何解释
+    <span class="fig-read">这张图在说：接受规则取的是两个分布重叠的那块面积，拒绝后的修正采样取的是目标分布超出草稿的那部分，两块拼起来正好是完整的目标分布——所以输出分布精确不变，不是近似。</span>
+  </figcaption>
+  </figure>
+
+  <p>你可以自己把这两行验一遍，<b>不需要任何推理工程的背景</b>，只要知道 <code>min(a,b) + max(0, a−b) = a</code>。这是整章里最容易独立核查的一处 <a class="mk mk-calc">[算]</a>。</p>
+
+  <aside class="misconception">
+    <h3>常见误解</h3>
+    <p><b>很多人以为</b>投机解码是「用小模型的输出凑数，质量会打折」。<b>其实</b>输出分布精确等于目标模型，和你关掉投机解码时在统计意义上没有区别，<b>因为</b>每个被接受的 token 都通过了上面那条接受检验，每个被拒绝的位置都由目标模型自己的修正分布重新采样。DeepMind 那篇的用词是「在硬件数值精度内保持目标模型的分布」<a class="mk mk-src" href="../../papers/04-speculative-decoding/speculative-sampling-deepmind.pdf#page=1">[源 Chen et al. 摘要 p.1]</a>——那个限定词指的是浮点误差，不是算法近似。</p>
+    <p><b>很多人以为</b>既然分布一样，那同一个随机种子下输出的文字也该一样。<b>其实</b>具体那条轨迹通常会不同，<b>因为</b>随机数的消耗顺序变了。<b>分布相同不等于逐样本相同</b>——这一点在回归测试里会咬人：你不能用「输出文本完全一致」来验证投机解码实现得对不对。</p>
+  </aside>
+</section>
+
+<section class="s-quant" id="s-quant">
+  <h2>两个公式决定值不值</h2>
+
+  <p>定量部分只需要三个量，Handbook 把它们并列定义得很清楚 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fspeculative-decoding.md">[源 Handbook · 关键指标]</a>：</p>
+
+  <ul>
+    <li><b>接受率 α</b>（acceptance rate）—— 单个草稿 token 被接受的概率</li>
+    <li><b>投机长度 γ</b>（speculative token count）—— 每轮猜几个，框架里可配</li>
+    <li><b>接受长度 τ</b>（acceptance length）—— 平均一轮净产出几个 token</li>
+  </ul>
+
+  <p>τ 不是独立的，它由前两个推出来。把每轮的产出看成一个「成功概率 α、上限 γ+1 的截尾几何变量」，期望就是：</p>
+
+  <pre><code>τ = (1 − α^(γ+1)) / (1 − α)</code></pre>
+
+  <p>这是 Leviathan 论文的 Equation (1) <a class="mk mk-src" href="../../papers/04-speculative-decoding/speculative-decoding-leviathan.pdf#page=3">[源 Leviathan §3.1 式 (1) p.3]</a>，Handbook 也照原样引了同一条式子，两处一致。</p>
+
+  <p>但 τ 本身<b>不是加速比</b>。你还得付草稿模型的成本。设 <code>c</code> 为草稿模型跑一次相对目标模型跑一次的成本比（例如草稿是目标的十分之一大小且架构相近，<code>c ≈ 0.1</code>），则一轮的总代价是「γ 次草稿 + 1 次目标」＝ <code>γc + 1</code> 个单位，于是：</p>
+
+  <pre><code>墙钟加速比 ≈ τ / (γc + 1) = (1 − α^(γ+1)) / ((1 − α)(γc + 1))</code></pre>
+
+  <p>这就是 Leviathan §3.3 的墙钟收益公式 <a class="mk mk-src" href="../../papers/04-speculative-decoding/speculative-decoding-leviathan.pdf#page=4">[源 Leviathan §3.3 p.4]</a>。<b>本章剩下的内容全都是在读这一个式子。</b></p>
+
+  <h3>算三组数，三种命运</h3>
+
+  <p>参数全给了，你可以用计算器复算 <a class="mk mk-calc">[算]</a>：</p>
+
+  <pre><code>甲：α = 0.7, γ = 4, c = 0.1
+   τ = (1 − 0.7^5) / 0.3 = (1 − 0.16807) / 0.3 = 2.77
+   加速 = 2.77 / (4×0.1 + 1) = 2.77 / 1.4 = 1.98×      ← 值得开
+
+乙：α = 0.4, γ = 4, c = 0.1
+   τ = (1 − 0.4^5) / 0.6 = (1 − 0.01024) / 0.6 = 1.65
+   加速 = 1.65 / 1.4 = 1.18×                            ← 聊胜于无
+
+丙：α = 0.4, γ = 8, c = 0.1         ← 乙 ＋「猜多一点试试」
+   τ = (1 − 0.4^9) / 0.6 = 1.67
+   加速 = 1.67 / (8×0.1 + 1) = 1.67 / 1.8 = 0.93×       ← 比不开还慢</code></pre>
+
+  <p>丙这一组是本节的要点。<b>接受率低的时候，调大 γ 不但没用，还会把你拖到净亏损。</b>原因看式子就清楚：分子里 <code>α^(γ+1)</code> 很快衰减到可以忽略，τ 迅速逼近上限 <code>1/(1−α)</code>（这里是 1.67）；而分母里的 <code>γc</code> 一直线性增长，不饱和。<b>收益有天花板，成本没有。</b></p>
+
+  <p>Handbook 从实测角度得到了同一条结论，用词是「增大 γ 只在 τ 高的时候有帮助，否则性能可能反而下降」<a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fspeculative-decoding.md">[源 Handbook · 接受率如何影响性能]</a>。一个从公式推、一个从机器上测，两边对上了。</p>
+
+  <h3>整张盈亏平衡面</h3>
+
+  <p>把两个旋钮铺成一张表，哪里赚哪里亏就一目了然。下面每个格子都可以按上面的公式手算复核。</p>
+
+  <figure class="fig" id="fig-11-4">
+  <div class="fig-scroll">
+  <svg viewBox="0 0 740 330" role="img" aria-label="接受率与投机长度构成的网格，每格标出净加速比，小于 1 倍的区域标红，1 倍等值线从左下穿到右上">
+    <text x="24" y="22" font-size="12.5" fill="var(--fig-muted)">净加速比（c = 0.1 固定）。红底 = 开了比不开更慢。</text>
+
+    <text x="30" y="52" font-size="12" fill="var(--fig-ink)">γ</text>
+    <text x="378" y="312" text-anchor="middle" font-size="12.5" fill="var(--fig-ink)">接受率 α</text>
+
+    <g font-size="11.5">
+      <text x="120" y="68" text-anchor="middle" fill="var(--fig-muted)">0.1</text>
+      <text x="220" y="68" text-anchor="middle" fill="var(--fig-muted)">0.3</text>
+      <text x="320" y="68" text-anchor="middle" fill="var(--fig-muted)">0.5</text>
+      <text x="420" y="68" text-anchor="middle" fill="var(--fig-muted)">0.7</text>
+      <text x="520" y="68" text-anchor="middle" fill="var(--fig-muted)">0.9</text>
+    </g>
+
+    <g font-size="11.5">
+      <text x="62" y="98" text-anchor="end" fill="var(--fig-muted)">1</text>
+      <text x="62" y="138" text-anchor="end" fill="var(--fig-muted)">2</text>
+      <text x="62" y="178" text-anchor="end" fill="var(--fig-muted)">4</text>
+      <text x="62" y="218" text-anchor="end" fill="var(--fig-muted)">6</text>
+      <text x="62" y="258" text-anchor="end" fill="var(--fig-muted)">8</text>
+    </g>
+
+    <g font-size="12">
+      <rect x="72" y="78" width="96" height="32" fill="var(--fig-warn)" opacity="0.22" stroke="var(--fig-line)" stroke-width="0.8"/>
+      <text x="120" y="99" text-anchor="middle" fill="var(--fig-ink)">1.00</text>
+      <rect x="172" y="78" width="96" height="32" fill="var(--fig-good)" opacity="0.16" stroke="var(--fig-line)" stroke-width="0.8"/>
+      <text x="220" y="99" text-anchor="middle" fill="var(--fig-ink)">1.18</text>
+      <rect x="272" y="78" width="96" height="32" fill="var(--fig-good)" opacity="0.22" stroke="var(--fig-line)" stroke-width="0.8"/>
+      <text x="320" y="99" text-anchor="middle" fill="var(--fig-ink)">1.36</text>
+      <rect x="372" y="78" width="96" height="32" fill="var(--fig-good)" opacity="0.3" stroke="var(--fig-line)" stroke-width="0.8"/>
+      <text x="420" y="99" text-anchor="middle" fill="var(--fig-ink)">1.55</text>
+      <rect x="472" y="78" width="96" height="32" fill="var(--fig-good)" opacity="0.36" stroke="var(--fig-line)" stroke-width="0.8"/>
+      <text x="520" y="99" text-anchor="middle" fill="var(--fig-ink)">1.73</text>
+
+      <rect x="72" y="118" width="96" height="32" fill="var(--fig-bad)" opacity="0.2" stroke="var(--fig-line)" stroke-width="0.8"/>
+      <text x="120" y="139" text-anchor="middle" fill="var(--fig-ink)">0.93</text>
+      <rect x="172" y="118" width="96" height="32" fill="var(--fig-good)" opacity="0.16" stroke="var(--fig-line)" stroke-width="0.8"/>
+      <text x="220" y="139" text-anchor="middle" fill="var(--fig-ink)">1.16</text>
+      <rect x="272" y="118" width="96" height="32" fill="var(--fig-good)" opacity="0.24" stroke="var(--fig-line)" stroke-width="0.8"/>
+      <text x="320" y="139" text-anchor="middle" fill="var(--fig-ink)">1.46</text>
+      <rect x="372" y="118" width="96" height="32" fill="var(--fig-good)" opacity="0.34" stroke="var(--fig-line)" stroke-width="0.8"/>
+      <text x="420" y="139" text-anchor="middle" fill="var(--fig-ink)">1.83</text>
+      <rect x="472" y="118" width="96" height="32" fill="var(--fig-good)" opacity="0.46" stroke="var(--fig-line)" stroke-width="0.8"/>
+      <text x="520" y="139" text-anchor="middle" fill="var(--fig-ink)">2.26</text>
+
+      <rect x="72" y="158" width="96" height="32" fill="var(--fig-bad)" opacity="0.3" stroke="var(--fig-line)" stroke-width="0.8"/>
+      <text x="120" y="179" text-anchor="middle" fill="var(--fig-ink)">0.79</text>
+      <rect x="172" y="158" width="96" height="32" fill="var(--fig-warn)" opacity="0.22" stroke="var(--fig-line)" stroke-width="0.8"/>
+      <text x="220" y="179" text-anchor="middle" fill="var(--fig-ink)">1.02</text>
+      <rect x="272" y="158" width="96" height="32" fill="var(--fig-good)" opacity="0.22" stroke="var(--fig-line)" stroke-width="0.8"/>
+      <text x="320" y="179" text-anchor="middle" fill="var(--fig-ink)">1.38</text>
+      <rect x="372" y="158" width="96" height="32" fill="var(--fig-good)" opacity="0.38" stroke="var(--fig-line)" stroke-width="0.8"/>
+      <text x="420" y="179" text-anchor="middle" fill="var(--fig-ink)">1.98</text>
+      <rect x="472" y="158" width="96" height="32" fill="var(--fig-good)" opacity="0.56" stroke="var(--fig-line)" stroke-width="0.8"/>
+      <text x="520" y="179" text-anchor="middle" fill="var(--fig-ink)">2.93</text>
+
+      <rect x="72" y="198" width="96" height="32" fill="var(--fig-bad)" opacity="0.38" stroke="var(--fig-line)" stroke-width="0.8"/>
+      <text x="120" y="219" text-anchor="middle" fill="var(--fig-ink)">0.69</text>
+      <rect x="172" y="198" width="96" height="32" fill="var(--fig-bad)" opacity="0.22" stroke="var(--fig-line)" stroke-width="0.8"/>
+      <text x="220" y="219" text-anchor="middle" fill="var(--fig-ink)">0.89</text>
+      <rect x="272" y="198" width="96" height="32" fill="var(--fig-good)" opacity="0.18" stroke="var(--fig-line)" stroke-width="0.8"/>
+      <text x="320" y="219" text-anchor="middle" fill="var(--fig-ink)">1.24</text>
+      <rect x="372" y="198" width="96" height="32" fill="var(--fig-good)" opacity="0.36" stroke="var(--fig-line)" stroke-width="0.8"/>
+      <text x="420" y="219" text-anchor="middle" fill="var(--fig-ink)">1.91</text>
+      <rect x="472" y="198" width="96" height="32" fill="var(--fig-good)" opacity="0.62" stroke="var(--fig-line)" stroke-width="0.8"/>
+      <text x="520" y="219" text-anchor="middle" fill="var(--fig-ink)">3.26</text>
+
+      <rect x="72" y="238" width="96" height="32" fill="var(--fig-bad)" opacity="0.44" stroke="var(--fig-line)" stroke-width="0.8"/>
+      <text x="120" y="259" text-anchor="middle" fill="var(--fig-ink)">0.62</text>
+      <rect x="172" y="238" width="96" height="32" fill="var(--fig-bad)" opacity="0.3" stroke="var(--fig-line)" stroke-width="0.8"/>
+      <text x="220" y="259" text-anchor="middle" fill="var(--fig-ink)">0.79</text>
+      <rect x="272" y="238" width="96" height="32" fill="var(--fig-good)" opacity="0.14" stroke="var(--fig-line)" stroke-width="0.8"/>
+      <text x="320" y="259" text-anchor="middle" fill="var(--fig-ink)">1.11</text>
+      <rect x="372" y="238" width="96" height="32" fill="var(--fig-good)" opacity="0.32" stroke="var(--fig-line)" stroke-width="0.8"/>
+      <text x="420" y="259" text-anchor="middle" fill="var(--fig-ink)">1.78</text>
+      <rect x="472" y="238" width="96" height="32" fill="var(--fig-good)" opacity="0.64" stroke="var(--fig-line)" stroke-width="0.8"/>
+      <text x="520" y="259" text-anchor="middle" fill="var(--fig-ink)">3.40</text>
+    </g>
+
+    <path d="M72 78 L72 114 L170 114 L170 194 L270 194 L270 270"
+          fill="none" stroke="var(--fig-bad)" stroke-width="2.4"/>
+    <text x="580" y="100" font-size="11.5" fill="var(--fig-bad)">粗线 = 1× 分界</text>
+    <text x="580" y="118" font-size="11.5" fill="var(--fig-muted)">沿格子边走：左边</text>
+    <text x="580" y="134" font-size="11.5" fill="var(--fig-muted)">整格亏，右边整格赚</text>
+
+    <text x="580" y="164" font-size="11.5" fill="var(--fig-ink)">读法：</text>
+    <text x="580" y="182" font-size="11" fill="var(--fig-muted)">往右走（提高 α）</text>
+    <text x="580" y="198" font-size="11" fill="var(--fig-muted)">任何一行都更赚</text>
+    <text x="580" y="220" font-size="11" fill="var(--fig-muted)">往下走（加大 γ）</text>
+    <text x="580" y="236" font-size="11" fill="var(--fig-muted)">左半边更亏</text>
+    <text x="580" y="252" font-size="11" fill="var(--fig-muted)">右半边更赚</text>
+
+    <text x="24" y="290" font-size="12" fill="var(--fig-muted)">注意第一列：α = 0.1 时无论 γ 取什么都<tspan fill="var(--fig-ink)">赚不到</tspan>——γ=1 恰好打平（1.00），再往下只会更亏。参数救不了一个太差的草稿。</text>
+  </svg>
+  </div>
+  <figcaption>
+    <b>图 11-4</b> 盈亏平衡面：α × γ 下的净加速比
+    <span class="fig-read">这张图在说：1× 等值线把平面斜着切开，而且是斜的——所以「γ 该调大还是调小」取决于你落在等值线哪一侧，没有通用答案；最左边那一列说明接受率太低时任何参数都救不回来。</span>
+  </figcaption>
+  </figure>
+
+  <p>令加速比等于 1，即 <code>τ = γc + 1</code>，解出的 α 就是「开了才不亏」的门槛。<code>γ = 4, c = 0.1</code> 时要求 τ ≥ 1.4，试算得 <b>α ≈ 0.29</b> <a class="mk mk-calc">[算]</a>：</p>
+
+  <pre><code>α = 0.28 → τ = (1 − 0.28^5)/0.72 = 1.387  &lt; 1.4   亏
+α = 0.29 → τ = (1 − 0.29^5)/0.71 = 1.406  &gt; 1.4   赚（勉强）</code></pre>
+
+  <p>这个数很有用：<b>如果你量出来的接受率低于三成，先别调参数，去换草稿模型。</b>参数调不出来的东西，调参是浪费时间。</p>
+
+  <div data-widget="W5"></div>
+
+  <p>上面这个组件把两个公式做成了可拖的。三个滑块任意组合，它同时报出 τ、加速比，以及<b>当前这组参数下的盈亏平衡 α</b>。建议先用它复算甲乙丙三组和图 11-4 里几个格子，确认和手算一致——<b>这是在检验教程，不是在检验你</b>——然后再去探索自己的参数。</p>
+</section>
+
+<section class="s-tradeoff" id="s-tradeoff">
+  <h2>它换走的是什么</h2>
+
+  <p>公式里看不出来的那一部分：投机解码<b>做的总工作量变多了</b>。被拒绝的 token 全部白算，草稿模型的每次前向都是额外开销。它是用「多花算力」换「少花时间」。</p>
+
+  <p>第 2 章解释了为什么这笔交易能成：decode 阶段算力本来闲着，<b>多花的那部分算力接近免费</b>。scaling-book 附录 D 的说法是，这个方案仍然要为每个 token 付出大模型一次前向的等量 FLOPs，但因为可以把一批 token 凑在一起算，而我们本来<b>不是</b>计算受限的，于是多打分几个 token 等于白送 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=Appendix%20D%3A%20Speculative%20Sampling">[源 scaling-book 附录 D]</a>。</p>
+
+  <p><b>所以这笔交易的成立条件，就是「算力闲着」这个前提成立。</b>一旦你把批开大、把工作点推过拐点，算力不闲了，前提就没了。这条留到下一节细说。</p>
+
+  <figure class="fig" id="fig-11-5">
+  <div class="fig-scroll">
+  <svg viewBox="0 0 740 326" role="img" aria-label="接受率与净加速比的关系曲线，三条不同投机长度的曲线在中段交叉，低接受率区长投机掉到一倍以下">
+    <g>
+      <line x1="80" y1="252" x2="640" y2="252" stroke="var(--fig-ink)" stroke-width="1.4"/>
+      <line x1="80" y1="252" x2="80" y2="34" stroke="var(--fig-ink)" stroke-width="1.4"/>
+      <text x="360" y="286" text-anchor="middle" font-size="12.5" fill="var(--fig-ink)">接受率 α</text>
+      <text x="56" y="24" font-size="12.5" fill="var(--fig-ink)">净加速比</text>
+
+      <text x="80" y="270" text-anchor="middle" font-size="11" fill="var(--fig-muted)">0</text>
+      <text x="220" y="270" text-anchor="middle" font-size="11" fill="var(--fig-muted)">0.25</text>
+      <text x="360" y="270" text-anchor="middle" font-size="11" fill="var(--fig-muted)">0.5</text>
+      <text x="500" y="270" text-anchor="middle" font-size="11" fill="var(--fig-muted)">0.75</text>
+      <text x="636" y="270" text-anchor="middle" font-size="11" fill="var(--fig-muted)">1.0</text>
+
+      <text x="70" y="256" text-anchor="end" font-size="11" fill="var(--fig-muted)">0</text>
+      <text x="70" y="220" text-anchor="end" font-size="11" fill="var(--fig-muted)">1×</text>
+      <text x="70" y="184" text-anchor="end" font-size="11" fill="var(--fig-muted)">2×</text>
+      <text x="70" y="148" text-anchor="end" font-size="11" fill="var(--fig-muted)">3×</text>
+      <text x="70" y="112" text-anchor="end" font-size="11" fill="var(--fig-muted)">4×</text>
+      <text x="70" y="76" text-anchor="end" font-size="11" fill="var(--fig-muted)">5×</text>
+      <text x="70" y="40" text-anchor="end" font-size="11" fill="var(--fig-muted)">6×</text>
+    </g>
+
+    <rect x="80" y="34" width="208" height="218" fill="var(--fig-bad)" opacity="0.06"/>
+    <line x1="80" y1="216" x2="640" y2="216" stroke="var(--fig-bad)" stroke-width="1.3" stroke-dasharray="6 4"/>
+    <text x="90" y="54" font-size="11.5" fill="var(--fig-bad)">这一带里，猜得越多亏得越多</text>
+
+    <path d="M80 222.0 L150 217.8 L219 212.6 L288 206.5 L358 199.5 L428 191.5 L497 182.6 L566 172.8 L636 162.0"
+          fill="none" stroke="var(--fig-good)" stroke-width="2.3"/>
+    <path d="M80 226.3 L150 222.6 L219 217.7 L288 211.2 L358 202.2 L428 190.0 L497 173.6 L566 151.8 L636 123.4"
+          fill="none" stroke="var(--fig-a)" stroke-width="2.3" stroke-dasharray="8 4"/>
+    <path d="M80 232.0 L150 229.1 L219 225.3 L288 220.0 L358 212.1 L428 199.4 L497 178.0 L566 140.1 L636 72.0"
+          fill="none" stroke="var(--fig-c)" stroke-width="2.3" stroke-dasharray="2 3"/>
+
+    <rect x="400" y="34" width="130" height="218" fill="var(--fig-warn)" opacity="0.07"/>
+    <circle cx="406.7" cy="194.0" r="4" fill="var(--fig-warn)" stroke="var(--fig-surface)" stroke-width="1.2"/>
+    <circle cx="477.7" cy="185.2" r="4" fill="var(--fig-warn)" stroke="var(--fig-surface)" stroke-width="1.2"/>
+    <circle cx="524.1" cy="165.8" r="4" fill="var(--fig-warn)" stroke="var(--fig-surface)" stroke-width="1.2"/>
+    <text x="90" y="240" font-size="11" fill="var(--fig-muted)">左边 γ 越小越好，右边 γ 越大越好</text>
+    <text x="330" y="240" font-size="11.5" fill="var(--fig-warn)">三条线在 α ≈ 0.59 / 0.72 / 0.80 两两交叉</text>
+
+    <g font-size="11.5">
+      <line x1="356" y1="306" x2="384" y2="306" stroke="var(--fig-good)" stroke-width="2.3"/>
+      <text x="390" y="310" fill="var(--fig-muted)">γ=2</text>
+      <line x1="434" y1="306" x2="462" y2="306" stroke="var(--fig-a)" stroke-width="2.3" stroke-dasharray="8 4"/>
+      <text x="468" y="310" fill="var(--fig-muted)">γ=4</text>
+      <line x1="512" y1="306" x2="540" y2="306" stroke="var(--fig-c)" stroke-width="2.3" stroke-dasharray="2 3"/>
+      <text x="546" y="310" fill="var(--fig-muted)">γ=8</text>
+    </g>
+    <text x="646" y="220" font-size="11" fill="var(--fig-bad)">1× 线</text>
+    <text x="80" y="306" font-size="11" fill="var(--fig-muted)">c = 0.1，按本章公式画</text>
+  </svg>
+  </div>
+  <figcaption>
+    <b>图 11-5</b> 接受率 → 净加速，按投机长度分组
+    <span class="fig-read">这张图在说：γ 没有通用最优值——三条曲线在中段交叉，接受率低时短投机更优（长投机掉到 1× 以下），接受率高时才反过来。所以调 γ 之前必须先量 α。</span>
+  </figcaption>
+  </figure>
+
+  <p class="basis-note"><b>这三条曲线这一轮重算过，原先是照着形状画的。</b>
+  现在每条曲线的九个点都由本章那两条式子逐点算出 <a class="mk mk-calc">[算]</a>——
+  <code>τ = (1 − α<sup>γ+1</sup>)/(1 − α)</code>、<code>加速 = τ/(γc + 1)</code>
+  <a class="mk mk-src" href="../../papers/04-speculative-decoding/speculative-decoding-leviathan.pdf#page=4">[源 Leviathan §3.3 定理 3.8 p.4]</a>，c 取 0.1。
+  <b>原先的画法有两处和式子对不上</b>：γ=2 那条在 α = 0 处画到了 1× 以上，
+  可 α = 0 时 τ = 1、加速只能是 <code>1/(γc+1) = 0.83×</code>，<b>必定在 1× 以下</b>——
+  接受率为零还能变快是不可能的；另外 γ=8 在 α = 1 处应当是 <code>9/1.8 = 5×</code>，
+  超出了原来只到 4× 的纵轴，所以纵轴也跟着扩到 6×。</p>
+
+  <div class="calc">
+    盈亏点（加速 = 1，即 τ = γc + 1）<a class="mk mk-calc">[算]</a><br>
+    　γ = 2　→　α ≈ <b>0.17</b>　　γ = 4　→　α ≈ <b>0.29</b>　　γ = 8　→　α ≈ <b>0.44</b><br>
+    <span>→ <b>投机越长，盈亏点越高</b>：赌得多，就要求猜得更准才划不亏。
+    这一行可以拿本章的 <b>W5</b> 组件对一下——它在默认的 γ=4、c=0.1 下报的盈亏 α 正是 <b>0.29</b>，
+    <b>和这里逐位吻合</b>。图错了而组件没错，是因为组件一直在按式子算</span>
+  </div>
+
+  <p>那个交叉点是工程上最有用的信息：<b>γ 的最优值是 α 的函数</b>，不是一个可以写进默认配置的常数。论文专门有一节讲最优 γ 怎么随 α 和 c 变 <a class="mk mk-src" href="../../papers/04-speculative-decoding/speculative-decoding-leviathan.pdf#page=5">[源 Leviathan 「Optimal γ」一节与 Figure 3 p.5]</a>。</p>
+
+  <h3>怎么把 c 压下去：三代做法</h3>
+
+  <p>既然 <code>c</code> 在分母里，把草稿做便宜就成了一条独立的技术线。第一代的做法最直白——另找一个小模型。它的问题也最直白：<b>两份权重都要进显存，而且你得先找得到这么一个模型。</b></p>
+
+  <p>第二代（Medusa）的想法是让草稿<b>寄生在主模型里</b>。</p>
+
+  <figure class="fig" id="fig-11-6">
+  <div class="fig-scroll">
+  <svg viewBox="0 0 774 330" role="img" aria-label="Medusa 在主干之上加若干预测头，各头的候选组成一棵树，改注意力掩码即可在一次前向中验证整棵树">
+    <text x="24" y="22" font-size="12.5" fill="var(--fig-muted)">左：多头结构。右：多头的候选拼成一棵树，一次前向验完整棵。</text>
+
+    <rect x="24" y="38" width="286" height="166" rx="9" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1"/>
+    <rect x="48" y="58" width="238" height="30" rx="5" fill="var(--fig-a)" opacity="0.25" stroke="var(--fig-a)" stroke-width="1.2"/>
+    <text x="167" y="78" text-anchor="middle" font-size="12" fill="var(--fig-ink)">主模型的最后一层隐状态</text>
+
+    <path d="M100 90 L76 110" stroke="var(--fig-line)" stroke-width="1.2" fill="none"/>
+    <path d="M140 90 L132 110" stroke="var(--fig-line)" stroke-width="1.2" fill="none"/>
+    <path d="M194 90 L202 110" stroke="var(--fig-line)" stroke-width="1.2" fill="none"/>
+    <path d="M234 90 L258 110" stroke="var(--fig-line)" stroke-width="1.2" fill="none"/>
+
+    <g font-size="11">
+      <rect x="48" y="112" width="52" height="28" rx="4" fill="var(--fig-c)" opacity="0.35" stroke="var(--fig-c)" stroke-width="1"/>
+      <text x="74" y="131" text-anchor="middle" fill="var(--fig-ink)">头 1</text>
+      <rect x="106" y="112" width="52" height="28" rx="4" fill="var(--fig-c)" opacity="0.35" stroke="var(--fig-c)" stroke-width="1"/>
+      <text x="132" y="131" text-anchor="middle" fill="var(--fig-ink)">头 2</text>
+      <rect x="176" y="112" width="52" height="28" rx="4" fill="var(--fig-c)" opacity="0.35" stroke="var(--fig-c)" stroke-width="1"/>
+      <text x="202" y="131" text-anchor="middle" fill="var(--fig-ink)">头 3</text>
+      <rect x="234" y="112" width="52" height="28" rx="4" fill="var(--fig-c)" opacity="0.35" stroke="var(--fig-c)" stroke-width="1"/>
+      <text x="260" y="131" text-anchor="middle" fill="var(--fig-ink)">头 4</text>
+    </g>
+
+    <text x="48" y="160" font-size="11.5" fill="var(--fig-muted)">各头分别预测「往后第 k 个」token</text>
+    <text x="48" y="178" font-size="11.5" fill="var(--fig-muted)">不需要第二份完整权重 → c 很小</text>
+    <text x="48" y="196" font-size="11.5" fill="var(--fig-muted)">代价：各头要训练，单头准确率约 0.6</text>
+
+    <rect x="330" y="38" width="386" height="166" rx="9" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1"/>
+
+    <circle cx="368" cy="120" r="13" fill="var(--fig-a)" opacity="0.4" stroke="var(--fig-a)" stroke-width="1.2"/>
+    <text x="368" y="124" text-anchor="middle" font-size="11" fill="var(--fig-ink)">now</text>
+
+    <path d="M381 113 L424 86" stroke="var(--fig-line)" stroke-width="1.2" fill="none"/>
+    <path d="M381 127 L424 154" stroke="var(--fig-line)" stroke-width="1.2" fill="none"/>
+    <circle cx="436" cy="80" r="13" fill="var(--fig-c)" opacity="0.35" stroke="var(--fig-c)" stroke-width="1"/>
+    <text x="436" y="84" text-anchor="middle" font-size="11" fill="var(--fig-ink)">a</text>
+    <circle cx="436" cy="160" r="13" fill="var(--fig-c)" opacity="0.35" stroke="var(--fig-c)" stroke-width="1"/>
+    <text x="436" y="164" text-anchor="middle" font-size="11" fill="var(--fig-ink)">b</text>
+
+    <path d="M449 74 L492 58" stroke="var(--fig-line)" stroke-width="1.2" fill="none"/>
+    <path d="M449 86 L492 102" stroke="var(--fig-line)" stroke-width="1.2" fill="none"/>
+    <path d="M449 160 L492 160" stroke="var(--fig-line)" stroke-width="1.2" fill="none"/>
+    <circle cx="504" cy="54" r="13" fill="var(--fig-good)" opacity="0.4" stroke="var(--fig-good)" stroke-width="1.2"/>
+    <text x="504" y="58" text-anchor="middle" font-size="11" fill="var(--fig-ink)">c</text>
+    <circle cx="504" cy="108" r="13" fill="var(--fig-c)" opacity="0.35" stroke="var(--fig-c)" stroke-width="1"/>
+    <text x="504" y="112" text-anchor="middle" font-size="11" fill="var(--fig-ink)">d</text>
+    <circle cx="504" cy="160" r="13" fill="var(--fig-c)" opacity="0.35" stroke="var(--fig-c)" stroke-width="1"/>
+    <text x="504" y="164" text-anchor="middle" font-size="11" fill="var(--fig-ink)">e</text>
+
+    <path d="M517 48 L560 40" stroke="var(--fig-good)" stroke-width="1.6" fill="none"/>
+    <circle cx="572" cy="38" r="13" fill="var(--fig-good)" opacity="0.4" stroke="var(--fig-good)" stroke-width="1.2"/>
+    <text x="572" y="42" text-anchor="middle" font-size="11" fill="var(--fig-ink)">f</text>
+
+    <text x="596" y="42" font-size="11.5" fill="var(--fig-good)">最长被接受的那条路</text>
+    <text x="596" y="58" font-size="11" fill="var(--fig-muted)">now→a→c→f</text>
+
+    <text x="352" y="196" font-size="11.5" fill="var(--fig-muted)">注意力掩码里只让「同一条路径上的祖先」可见，于是一次前向就验完所有分支。</text>
+
+    <line x1="24" y1="226" x2="716" y2="226" stroke="var(--fig-line)" stroke-width="1"/>
+    <text x="24" y="252" font-size="12.5" fill="var(--fig-ink)">树形验证仍然是同一笔交易：<tspan fill="var(--fig-c)">多花（闲置的）算力</tspan>，换<tspan fill="var(--fig-good)">更高的期望接受长度</tspan>。</text>
+    <text x="24" y="276" font-size="12" fill="var(--fig-muted)">一条链只有一次机会猜中；一棵树在每个位置留了好几个备选，期望自然更长。</text>
+    <text x="24" y="298" font-size="12" fill="var(--fig-muted)">但树一大，验证的 token 数就上去了——在算力已经吃紧的时候，这个代价不再是零。</text>
+    <text x="24" y="318" font-size="12" fill="var(--fig-muted)">这就是为什么高并发下连树形验证也要收敛成窄树甚至单链。</text>
+  </svg>
+  </div>
+  <figcaption>
+    <b>图 11-6</b> Medusa 的多头与树形验证
+    <span class="fig-read">这张图在说：多个预测头让草稿不再需要第二份权重（c 趋近于零），树形掩码让一次前向能验证多条候选路径换取更长的接受长度——但树越宽，被验证的 token 越多，算力闲置这个前提就越脆弱。</span>
+  </figcaption>
+  </figure>
+
+  <p>Medusa 的树形注意力值得单独记一下：它不止猜一条序列，而是把多条候选组织成一棵树，<b>改一下注意力掩码就能在一次前向里同时验证整棵树</b> <a class="mk mk-src" href="../../papers/04-speculative-decoding/medusa.pdf#page=3">[源 Medusa §2.1.2 p.3]</a>。</p>
+
+  <p>Medusa 还做了一个容易被忽略的取舍：它提供了一个叫 typical acceptance 的接受方案，用温度阈值替代严格的拒绝采样 <a class="mk mk-src" href="../../papers/04-speculative-decoding/medusa.pdf#page=5">[源 Medusa §2.3.1 p.5]</a>。这个方案接受率更高、速度更快，<b>但它放弃了「分布精确不变」这条保证</b>。你如果用这一档，就不能再说输出和原模型等价了——这是个值得想清楚再按的开关。</p>
+
+  <p>第三代（EAGLE）换了个更根本的角度：<b>不在 token 层面上猜，在特征层面上猜。</b></p>
+
+  <figure class="fig" id="fig-11-7">
+  <div class="fig-scroll">
+  <svg viewBox="0 0 740 300" role="img" aria-label="EAGLE 在倒数第二层特征上做自回归，并额外喂入错位一步的 token 来消除采样带来的歧义">
+    <text x="24" y="22" font-size="12.5" fill="var(--fig-muted)">上：在 token 层猜。下：在特征层猜，并补上错位一步的 token。</text>
+
+    <rect x="24" y="36" width="692" height="92" rx="9" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1"/>
+    <text x="44" y="58" font-size="12" fill="var(--fig-b)">token 层自回归（早期做法）</text>
+    <g font-size="11">
+      <rect x="44" y="68" width="72" height="28" rx="4" fill="var(--fig-b)" opacity="0.25" stroke="var(--fig-b)" stroke-width="1"/>
+      <text x="80" y="87" text-anchor="middle" fill="var(--fig-ink)">token</text>
+      <path d="M118 82 L146 82" stroke="var(--fig-line)" stroke-width="1.2" fill="none"/>
+      <rect x="150" y="68" width="72" height="28" rx="4" fill="var(--fig-b)" opacity="0.25" stroke="var(--fig-b)" stroke-width="1"/>
+      <text x="186" y="87" text-anchor="middle" fill="var(--fig-ink)">token</text>
+      <path d="M224 82 L252 82" stroke="var(--fig-line)" stroke-width="1.2" fill="none"/>
+      <rect x="256" y="68" width="72" height="28" rx="4" fill="var(--fig-b)" opacity="0.25" stroke="var(--fig-b)" stroke-width="1"/>
+      <text x="292" y="87" text-anchor="middle" fill="var(--fig-ink)">token</text>
+    </g>
+    <text x="352" y="80" font-size="11.5" fill="var(--fig-muted)">token 序列是语言的「成品」，跳跃、离散，</text>
+    <text x="352" y="98" font-size="11.5" fill="var(--fig-muted)">难猜。论文报这条路的加速只有 <tspan fill="var(--fig-b)">1.5×</tspan>。</text>
+    <text x="44" y="116" font-size="11" fill="var(--fig-muted)">准确率低</text>
+
+    <rect x="24" y="140" width="692" height="104" rx="9" fill="var(--fig-surface)" stroke="var(--fig-good)" stroke-width="1.4"/>
+    <text x="44" y="162" font-size="12" fill="var(--fig-good)">特征层自回归 + 错位 token（EAGLE）</text>
+    <g font-size="11">
+      <rect x="44" y="172" width="80" height="28" rx="4" fill="var(--fig-good)" opacity="0.3" stroke="var(--fig-good)" stroke-width="1"/>
+      <text x="84" y="191" text-anchor="middle" fill="var(--fig-ink)">特征</text>
+      <path d="M126 186 L154 186" stroke="var(--fig-good)" stroke-width="1.4" fill="none"/>
+      <rect x="158" y="172" width="80" height="28" rx="4" fill="var(--fig-good)" opacity="0.3" stroke="var(--fig-good)" stroke-width="1"/>
+      <text x="198" y="191" text-anchor="middle" fill="var(--fig-ink)">特征</text>
+      <path d="M240 186 L268 186" stroke="var(--fig-good)" stroke-width="1.4" fill="none"/>
+      <rect x="272" y="172" width="80" height="28" rx="4" fill="var(--fig-good)" opacity="0.3" stroke="var(--fig-good)" stroke-width="1"/>
+      <text x="312" y="191" text-anchor="middle" fill="var(--fig-ink)">特征</text>
+
+      <rect x="158" y="208" width="80" height="24" rx="4" fill="var(--fig-c)" opacity="0.3" stroke="var(--fig-c)" stroke-width="1" stroke-dasharray="3 2"/>
+      <text x="198" y="225" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">错位 token</text>
+      <path d="M198 206 L198 200" stroke="var(--fig-c)" stroke-width="1.4" fill="none"/>
+      <rect x="272" y="208" width="80" height="24" rx="4" fill="var(--fig-c)" opacity="0.3" stroke="var(--fig-c)" stroke-width="1" stroke-dasharray="3 2"/>
+      <text x="312" y="225" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">错位 token</text>
+      <path d="M312 206 L312 200" stroke="var(--fig-c)" stroke-width="1.4" fill="none"/>
+    </g>
+    <text x="376" y="180" font-size="11.5" fill="var(--fig-muted)">特征是倒数第二层的中间表示，比 token 序列规整得多，</text>
+    <text x="376" y="198" font-size="11.5" fill="var(--fig-muted)">更好猜：<tspan fill="var(--fig-good)">光是换到特征层就从 1.5× 到 1.9×</tspan>。但还不够——</text>
+    <text x="376" y="218" font-size="11.5" fill="var(--fig-c)">采样本身带来歧义：同一个特征后面采到不同的词，</text>
+    <text x="376" y="236" font-size="11.5" fill="var(--fig-c)">会导出完全不同的下一个特征。</text>
+    <text x="44" y="240" font-size="11" fill="var(--fig-good)">准确率约 0.8</text>
+
+    <text x="24" y="270" font-size="12.5" fill="var(--fig-ink)">补上错位一步的 token（告诉草稿「上一步实际采到了哪个词」）就消掉了这个歧义：</text>
+    <text x="24" y="290" font-size="12.5" fill="var(--fig-good)">论文给的是三档：token 1.5× → 特征 1.9× → 特征 + 错位 token 2.8×。<tspan fill="var(--fig-muted)">最后那一跳只因为多喂了一个已经算出来的量。</tspan></text>
+  </svg>
+  </div>
+  <figcaption>
+    <b>图 11-7</b> EAGLE 的特征层预测
+    <span class="fig-read">这张图在说：在中间特征上做自回归比在 token 上容易（1.5× → 1.9×），但采样歧义限制住了它——把上一步实际采到的 token 错位喂进去就补上了这个缺口（1.9× → 2.8×）。<b>这是三档独立的消融，不是一步。</b></span>
+  </figcaption>
+  </figure>
+
+  <p>这些数字都有出处：Medusa 的单头准确率约 0.6、Lookahead 更低、EAGLE 约 0.8，是 EAGLE 论文在对比其他方法时给的 <a class="mk mk-src" href="../../papers/04-speculative-decoding/eagle.pdf#page=2">[源 EAGLE §1 p.2]</a>；「在特征层上自回归比在 token 层上容易，因为特征序列更规整」这条论证也在同一处；三档加速比也在同一处：原话是「特征层自回归带来更好的表现，体现为 <b>1.9× 对 1.5×</b> 的加速比」（所以 <b>1.5× 是 token 层那一档</b>），接着「消除了这个不确定性之后，加速比<b>从 1.9× 进一步升到 2.8×</b>」；三档并排的图是 <a href="../../papers/04-speculative-decoding/eagle.pdf#page=3">p.3 Figure 4</a>，图注把它们写成 tokens / features / feature&amp;shifted-token。</p>
+
+  <p>三代的演进方向其实是一致的：<b>把 c 压到接近零，同时把 α 顶上去</b>——因为公式里只有这两个量。代价是从「拿来就能用」变成「要训练」。独立草稿模型最笨，但零训练成本，这仍然是它存在的理由。</p>
+
+  <aside class="decision">
+    <h3>怎么选</h3>
+    <ol>
+      <li><b>先量 α，再决定要不要开。</b>低于 0.3 这档，先换草稿而不是调参数</li>
+      <li><b>框架自带 n-gram / 前缀匹配型草稿的，优先试这个。</b>c 几乎为零、不占额外显存，在代码、模板、长文摘要这类重复度高的负载上接受率出奇地好 <a class="mk mk-judge">[判断]</a></li>
+      <li><b>有现成的同族小模型，就用它拿一个 α 的实测基线</b>，零训练成本。拿到数再谈要不要上更复杂的方案 <a class="mk mk-judge">[判断]</a></li>
+      <li><b>要上 Medusa / EAGLE 就要接受训练成本</b>，以及一条额外的版本依赖：主模型升级，草稿头也得重训</li>
+      <li><b>并发高的服务先不要开</b>，理由见下一节</li>
+      <li><b>用 typical acceptance 之前先想清楚</b>：你是不是真的愿意放弃「输出等价于原模型」这条保证</li>
+    </ol>
+  </aside>
+</section>
+
+<section class="s-limits" id="s-limits">
+  <h2>什么时候它是错的</h2>
+
+  <p>前面的公式有个隐含假设：<b>算力是闲置的</b>。这个假设在三种情况下不成立，而这三种情况都很常见。</p>
+
+  <h3>一、并发一高，收益就被吃掉</h3>
+
+  <p>这是最重要的一条。批大小上去之后，工作点越过第 2 章的拐点，GPU 变成计算受限——这时候「多算几个 token」不再免费，它直接占用你本来用来服务别人的算力。</p>
+
+  <p>scaling-book 的总结是：投机采样是「用吞吐换单 token 延迟」的又一个杠杆，<b>只有在批大小受限的场景下</b>（小硬件，或者 KV cache 太大装不下几条请求）它才变成双赢 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=Appendix%20D%3A%20Speculative%20Sampling">[源 scaling-book 附录 D 要点]</a>。</p>
+
+  <p>实测数据和这条吻合。Handbook 引的一组 Llama-3.3-70B + vLLM + H100 测试里：TP=1 时开了投机解码，<b>总吞吐在 20–30 并发就提前见顶</b>（比不开更早），但 TPOT 改善约 2×；TP=2 时吞吐才明显超过基线，而 γ=5 在 40+ 并发下会出现<b>更大的延迟尖峰</b> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fspeculative-decoding.md">[源 Handbook · 不同负载下的表现]</a>。</p>
+
+  <p>那份数据自己标注了「来自非正式测试，仅供参考」。<b>这正是该有的态度</b>——这类曲线对模型、硬件、框架版本都敏感，不该当成常数记住，只能当成形状记住：<b>开了投机解码，吞吐曲线会更早见顶。</b></p>
+
+  <h3>二、草稿和目标抢显存</h3>
+
+  <p>两份权重都得进显存 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fspeculative-decoding.md">[源 Handbook · 注意显存开销]</a>。按第 3 章的算式，草稿模型吃掉的那几个 GB 是<b>从 KV cache 的额度里扣的</b>，并发上限会跟着下降。于是你面对一个很别扭的循环：</p>
+
+  <ul>
+    <li>投机解码在低并发下收益最大</li>
+    <li>而它自己会压低你的并发上限</li>
+    <li>并发被压低之后，你更可能停留在低并发区——<b>这反而让它看起来更划算</b></li>
+  </ul>
+
+  <p>第三条是个陷阱：如果你只对比「开/关投机解码」的延迟，而不看<b>同等并发下的总吞吐</b>，会系统性地高估它。Handbook 也指出 TP&gt;1 时这个瓶颈会缓解，因为权重摊到多张卡上了。</p>
+
+  <h3>三、被拒绝的算力是真的浪费掉了</h3>
+
+  <p>目标模型拒绝太多草稿时，GPU 生成和验证它们的时间照付，什么也没换回来 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fspeculative-decoding.md">[源 Handbook · 不要忽视浪费的算力]</a>。按卡时计费的场景下，这部分浪费是实打实的钱——而且它不出现在延迟指标上，只出现在账单上。</p>
+
+  <h3>一组很说明问题的实测数字</h3>
+
+  <p>EAGLE 论文在做对比时顺手给出了经典投机采样在 Vicuna / LLaMA2-Chat 系列上的表现，这组数字比任何论证都有说服力 <a class="mk mk-src" href="../../papers/04-speculative-decoding/eagle.pdf#page=6">[源 EAGLE §4 p.6]</a>：</p>
+
+  <ul>
+    <li><b>7B 模型：没有合适的草稿模型可用</b>——这一档根本找不到更小的同族模型</li>
+    <li><b>13B 模型（用 7B 当草稿）：观察不到任何提速</b>——c 太大，分母把收益全吃了</li>
+    <li>33B：1.12×</li>
+    <li>70B：1.88×</li>
+  </ul>
+
+  <p>这组数字说明一件事：<b>投机解码的收益随目标模型变大而变大</b>，因为目标越大，同一个草稿的相对成本 c 越小。而在 7B–13B 这个最多人部署的区间里，经典投机采样常常不管用。所以 Medusa / EAGLE 这条「草稿寄生在主模型里」的路线不是炫技，是对这个具体困境的回应。</p>
+
+  <p>还有一个容易忽略的边界：<b>MoE 模型上收益明显更小。</b>EAGLE 在 Mixtral 8x7B 上只拿到 1.5×，论文给了<b>两条</b>理由 <a class="mk mk-src" href="../../papers/04-speculative-decoding/eagle.pdf#page=6">[源 EAGLE §4 表 3 下方 p.6]</a>：一是平均接受长度更短，二是下面这条——<b>而第二条才是机制</b>：</p>
+
+  <div class="calc">
+    普通自回归：MoE 每个 token <b>只读两个专家</b>的权重<br>
+    投机解码的<b>验证</b>步：一次要过多个 token，<b>很可能要读超过两个专家</b><br>
+    <span>→ 对照稠密模型：<b>不管一次过几个 token，权重都是全读一遍</b> <a class="mk mk-calc">[算]</a></span>
+  </div>
+
+  <p><b>差别就在这里。</b>稠密模型的验证步「顺手」就把多个 token 验了，搬运量不变——这正是投机解码白赚的那部分。
+  而 MoE 一次验多个 token 会<b>激活更多专家、读更多权重</b>，<b>验证步本身变贵了</b>，白赚的那部分被吃掉一大截。
+  <b>换句话说：稠密模型里「验证多个 token 几乎免费」这个前提，在 MoE 上不成立。</b>
+  （只说「MoE 搬运量本来就小」是不够的——那只解释了它本来就没那么受带宽限制，
+  没解释<b>为什么投机解码这个方法本身在它身上打折</b>。）</p>
+
+  <aside class="misconception">
+    <h3>常见误解</h3>
+    <p><b>很多人以为</b>投机解码是「免费提速」，开着总比关着好。<b>其实</b>它在高并发下会降低总吞吐，<b>因为</b>它的全部前提是算力闲置，而高并发恰好把闲置算力用掉了。它是一个<b>延迟优化</b>，放在吞吐优化的位置上就是错的。</p>
+    <p><b>很多人以为</b>接受率是模型固有属性，测一次就够。<b>其实</b>它随负载漂移得很厉害，<b>因为</b>它取决于草稿和目标在<b>当前这类文本上</b>有多像。EAGLE 报告代码生成（HumanEval）的加速最好，原因是代码里固定模板多、容易猜 <a class="mk mk-src" href="../../papers/04-speculative-decoding/eagle.pdf#page=6">[源 EAGLE §4 p.6]</a>。同一套配置换到开放对话上，α 可能掉一大截。</p>
+  </aside>
+</section>
+
+<section class="s-lab" id="s-lab">
+  <h2>动手：量出自己负载下的盈亏点</h2>
+  <div class="lab-meta">
+    <span class="plat">纯算轨本地即可 · 有卡轨需 Colab L4 或 RunPod</span><span>最低 24 GB 显存</span><span>约 2 小时</span>
+  </div>
+  <p>动手前先过一遍 <a href="E-cloud-setup.html">附录 E · 云环境搭建</a>（起服务的镜像、挂载点、端口都在那里）。</p>
+
+  <div class="track">
+    <h3>纯算轨 <em>先做这个</em></h3>
+    <p>打开上面的 <b>W5</b>，固定 <code>c = 0.1</code>，做三件事：</p>
+    <ol>
+      <li>复算甲乙丙三组，以及图 11-4 里任选三个格子，确认和正文一致</li>
+      <li>找出 <code>γ = 4</code> 时的盈亏平衡 α，再找 <code>γ = 8</code> 和 <code>γ = 2</code> 的。<b>写下你看到的规律</b></li>
+      <li>把 c 调到 0.5（草稿是目标的一半大小），看看要多高的 α 才能回本</li>
+    </ol>
+    <p><b>预测</b>：你要上线的那个模型配上你打算用的草稿，α 大概多少？写下一个数，再去测。</p>
+  </div>
+
+  <div class="track">
+    <h3>有卡轨 <em>验证</em></h3>
+    <p>vLLM 的投机解码通过 <code>--speculative-config</code> 配置。先起基线，再起投机版，同参数对测：</p>
+    <pre><code># 基线
+vllm serve &lt;目标模型&gt; \
+  --max-model-len 4096 \
+  --gpu-memory-utilization 0.85 \
+  --port 8000
+
+# 投机版：n-gram 草稿，零额外显存，先试这个
+#
+# ⚠️ 两个服务**不能都用 0.85 并排跑**——0.85 + 0.85 = 1.7 张卡的显存，必 OOM。
+#    两条路选一条：
+#    (a) 一次只起一个，测完 8000 再杀掉、起 8001（**推荐**，两边都拿到完整显存，可比性最好）；
+#    (b) 真要并排跑，两边都降到 0.45 左右——但 KV 空间减半会改变并发上限，
+#        这时候测出来的是「小一半的服务」，和 (a) 的数不能混着比。
+vllm serve &lt;目标模型&gt; \
+  --max-model-len 4096 \
+  --gpu-memory-utilization 0.85 \
+  --speculative-config '{"method":"ngram","num_speculative_tokens":4,"prompt_lookup_max":4}' \
+  --port 8001
+
+# ShareGPT 数据集要自己下一次，--dataset-name sharegpt 不会帮你下：
+# wget https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered/resolve/main/ShareGPT_V3_unfiltered_cleaned_split.json
+
+# 两档并发各测一遍，一定要测两档。
+# 注意：如果你走的是上面的 (a)「一次只起一个」，那么**现在只有一个端口是活的**，
+# 所以这里按端口单独跑，别用 for p in 8000 8001 把两个一起扫——会连不上。
+PORT=8000                      # 测完杀掉 8000、起 8001 之后，把这里改成 8001 再跑一遍
+for conc in 1 32; do
+  vllm bench serve --model &lt;目标模型&gt; --port $PORT \
+    --max-concurrency $conc --num-prompts 200 \
+    --dataset-name sharegpt --dataset-path ./ShareGPT_V3_unfiltered_cleaned_split.json
+done</code></pre>
+    <p>接受长度相关的统计在 <code>/metrics</code> 里，搜 <code>spec</code> 或 <code>accept</code>（指标名随版本变）。<b>先确认你找到了这个数再往下做</b>——没有 α 的实测值，整个实验没有意义。</p>
+    <p>⚠️ 这组参数名在版本之间改过：旧版是 <code>--speculative-model</code> 和 <code>--num-speculative-tokens</code> 两个独立参数。<b>动手前跑一遍 <code>vllm serve --help | grep -i spec</code> 核对</b>，别照抄。</p>
+  </div>
+
+  <p class="verify"><b>验证点：</b>把 α 的实测值代入本章公式，算出预测加速比，再和 <code>vllm bench</code> 报出的 TPOT 改善比对。<b>两个预期现象</b>：一是并发 1 时实测加速比应该和公式预测在同一量级（差一两成正常，差两倍说明哪里理解错了）；二是<b>并发 32 时加速比显著缩小甚至消失，同时总吞吐可能低于基线</b>——这是本章失效边界第一条的直接验证。如果第二条没出现，先检查你的批是不是根本没填满（第 9 章的「有效批大小」），而不是急着推翻结论。</p>
+</section>
+
+<section class="s-source" id="s-source">
+  <h2>想深入的话</h2>
+  <p>这一章的两篇源头论文是同期独立完成的，<b>对读的价值远大于只读其中一篇</b>：</p>
+  <ul>
+    <li><a href="../../papers/04-speculative-decoding/speculative-decoding-leviathan.pdf">Fast Inference from Transformers via Speculative Decoding</a>
+      <span class="why">公式的出处。§3.2 推出接受长度，§3.3 推出墙钟收益，§3.5 讨论最优 γ。本章定量部分全部来自这三节</span></li>
+    <li><a href="../../papers/04-speculative-decoding/speculative-sampling-deepmind.pdf">Accelerating LLM Decoding with Speculative Sampling</a>
+      <span class="why">同一算法的另一个独立推导，偏分布式服务视角，在 Chinchilla 70B 上报 2×–2.5×。p.2 明确写了两项工作是并行且独立的——两边推出同一条规则，这件事本身就是最强的交叉验证</span></li>
+    <li><a href="../../papers/04-speculative-decoding/medusa.pdf">Medusa</a>
+      <span class="why">去掉独立草稿模型的第一条可行路线。看 §2.1.2 的树形注意力，和 §2.3.1 的 typical acceptance——后者放弃了精确分布保证来换接受率，是个值得想清楚的取舍</span></li>
+    <li><a href="../../papers/04-speculative-decoding/eagle.pdf">EAGLE</a>
+      <span class="why">这条线上目前效果最好的一支。第 4 节的对比表里有大量「什么情况下不管用」的实测数据，对工程判断比正文更有价值</span></li>
+    <li><a href="../../papers/04-speculative-decoding/lookahead-decoding.pdf">Lookahead Decoding</a>
+      <span class="why">完全不要草稿模型的另一条思路（Jacobi 迭代 + n-gram 池）。接受率低但 c 为零，正好是本章公式的另一个极端</span></li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fspeculative-decoding.md">Handbook · 投机解码</a>
+      <span class="why">工程视角，带并发与 TP 下的实测曲线。最后那节「自适应投机解码」讲按负载动态开关，是本章失效边界的自然延伸</span></li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=Appendix%20D%3A%20Speculative%20Sampling">scaling-book · 附录 D</a>
+      <span class="why">最短的一份，但把「为什么这是延迟优化而不是吞吐优化」讲得最干净。读完这一页再回头看前面的公式，会更清楚它在算什么</span></li>
+  </ul>
+</section>
+
+<section class="s-feynman" id="s-feynman">
+  <h2>讲给别人听</h2>
+
+  <div class="fey" data-fey="11-1" data-min="120">
+    <p class="fey-q"><b>L1 讲机制</b>　不用这几个词——<span class="fey-ban"><code>投机</code><code>草稿模型</code><code>接受率</code></span>——解释为什么让一个笨一点的模型先猜几个字，整体反而更快，而且最后写出来的东西和不猜的时候<b>统计上一模一样</b>。</p>
+    <textarea placeholder="两件事都要讲到：为什么更快，以及为什么结果没变。"></textarea>
+    <div class="fey-bar"><span class="fey-count">0 / 120 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
+    <div class="fey-ref" hidden>
+      <p><b>为什么更快</b>：卡每吐一个字，都要把整份模型从仓库搬到工作台上，搬运占了绝大部分时间，工作台其实大半时间空着。既然工作台闲着，一次检查五个字和检查一个字花的时间差不多。于是找个跑得快的笨家伙先写五个字出来，再让正主一次性批阅——批阅五个字的成本接近批阅一个字。</p>
+      <p><b>为什么结果没变</b>：批阅不是"看着差不多就通过"，而是一条严格规则。正主心里对每个位置都有自己的偏好分布，笨家伙也有。规则取的是两个偏好<b>重叠的那一块</b>：笨家伙写出来的字，如果落在重叠区里，正主本来也会这么写，直接放行。<b>被驳回的是另一种情况——笨家伙在这个字上比正主更有把握</b>，也就是它写得太自信、超出了正主愿意给这个字的份额，超出的那部分按比例驳回。一旦驳回，<b>由正主按"自己比对方多出来的那部分偏好"重新写一个</b>。重叠那块加上多出来那块，拼起来正好是正主完整的偏好。</p>
+      <p>所以这不是近似，是把一个分布拆成两半、分两条路走，最后合回原样。</p>
+    </div>
+  </div>
+
+  <div class="fey" data-fey="11-2" data-min="80">
+    <p class="fey-q"><b>L2 做预测</b>　先写预测再验算：某配置下 α = 0.5，c = 0.1。(a) γ 从 4 调到 8，加速比变大还是变小？(b) 如果 α 只有 0.25 呢？(c) 用一句话说出，为什么这两问的答案方向相同或不同。</p>
+    <textarea placeholder="先凭直觉写，再代公式。两次不一致的地方才是你学到的东西。"></textarea>
+    <div class="fey-bar"><span class="fey-count">0 / 80 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
+    <div class="fey-ref" hidden>
+      <p>(a) α = 0.5：γ=4 时 τ = (1−0.5⁵)/0.5 = 1.9375，加速 = 1.9375/1.4 = <b>1.38×</b>；γ=8 时 τ = (1−0.5⁹)/0.5 = 1.996，加速 = 1.996/1.8 = <b>1.11×</b>。<b>变小。</b></p>
+      <p>(b) α = 0.25：γ=4 时 τ = (1−0.25⁵)/0.75 = 1.332，加速 = 1.332/1.4 = <b>0.95×</b>（已经亏了）；γ=8 时 τ ≈ 1.333，加速 = 1.333/1.8 = <b>0.74×</b>。<b>也变小，而且亏得更多。</b></p>
+      <p>(c) 两问方向<b>相同</b>——如果你预测它们方向不同，那正是本题要暴露的误解。原因是：<b>τ 有上限 1/(1−α)，而 γc 没有上限。</b>α 越低，τ 越早触顶（0.25 时 γ=4 就几乎到顶了），之后每增加一个 γ 都是纯成本。只有在 α 很高（比如 0.8 以上）时 τ 还远没触顶，调大 γ 才有意义——这就是图 11-5 里三条线交叉的那个点在说的事。</p>
+      <p>真正的要点：<b>γ 该调大还是调小由 α 决定，不是由「想快一点」决定。</b></p>
+    </div>
+  </div>
+
+  <div class="fey" data-fey="11-3" data-min="80">
+    <p class="fey-q"><b>L3 讲边界</b>　你在测试环境开了投机解码，单请求延迟降了 45%，团队很兴奋，准备全量上线。你知道测试是用单并发打的。说出至少三件你会要求先做的事，以及每件事你预期会看到什么。</p>
+    <textarea placeholder="想想测试环境和线上差在哪一个关键变量上。"></textarea>
+    <div class="fey-bar"><span class="fey-count">0 / 80 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
+    <div class="fey-ref" hidden>
+      <p>一，<b>在线上真实并发下重测，而且要看总吞吐而不只是延迟</b>。预期：加速比会明显缩小；并发足够高时总吞吐可能<b>低于</b>基线。单并发那 45% 几乎不可能保留下来。</p>
+      <p>二，<b>查一下并发上限掉了多少</b>。草稿模型占的显存是从 KV cache 额度里扣的（第 3 章）。预期：启动日志里的缓存容量变小，能同时服务的请求数下降。如果这个降幅很大，光这一条就可能否掉方案。</p>
+      <p>三，<b>用线上真实的请求分布去量 α，而不是测试集</b>。预期：α 会比测试时低。代码类负载的 α 通常明显高于开放对话，如果测试用的是代码而线上是聊天，数字会很难看。</p>
+      <p>四，<b>看 p99 而不只看均值</b>。预期：γ 偏大时高并发下会出现延迟尖峰。均值改善而 p99 变差是这类优化的典型形态（和第 9 章一样的老问题）。</p>
+      <p>五，<b>确认回归测试不是靠比对输出文本</b>。分布相同不等于逐样本相同——随机数消耗顺序变了，文本会不一样。用这个当判据会得到「实现错了」的假警报。</p>
+      <p>六，<b>想清楚降级路径</b>：接受率在线上掉下去的时候，谁来关掉它？能不能按负载自动关？<a class="mk mk-judge">[判断]</a> 我倾向于把它做成可热切换的开关而不是启动参数——因为 α 会随业务漂移，而重启服务的代价比改配置大得多。</p>
+    </div>
+  </div>
+</section>
+
+<section class="ch-next">
+  <h2>下一章</h2>
+  <p>投机解码在一张卡上把闲置算力榨了一遍。<b>那多加几张卡呢？</b></p>
+  <p>第 12 章讲并行与分离部署，两件事：一是多卡为什么常常不是线性加速——加到第四张、第八张卡的时候收益去哪了；二是一个更激进的想法，既然 prefill 和 decode 的瓶颈完全不同（第 2 章），为什么还要让它们挤在同一张卡上？</p>
+</section>
+
+</main>
+
+<script src="../app/toc.js"></script>
+<script src="../app/tutorial.js"></script>
+<script src="../app/md.js"></script>
+<script src="../app/excerpt.js"></script>
+<script src="../app/widgets/w5.js"></script>
+</body>
+</html>

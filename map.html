@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>原始资料阅读地图</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+:root{
+  --bg:#f6f7f9; --surface:#fff; --surface-2:#eef1f5; --fg:#111622; --muted:#5c6675;
+  --line:#dde2ea; --accent:#2a55c8; --accent-soft:#e8edfb; --gate:#9a6206; --gate-soft:#fdf3e2;
+  --done:#1a7a4c; --done-soft:#e5f3ec; --bad:#b3412e;
+  --font-d:"Space Grotesk","IBM Plex Sans",system-ui,sans-serif;
+  --font-b:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;
+  --font-m:"IBM Plex Mono",ui-monospace,Consolas,monospace;
+  color-scheme:light;
+}
+@media (prefers-color-scheme:dark){:root{
+  --bg:#0e1116; --surface:#161a21; --surface-2:#1d222b; --fg:#e4e8ef; --muted:#95a0b0;
+  --line:#262d38; --accent:#7295f7; --accent-soft:#1a2340; --gate:#d79b3c; --gate-soft:#2a2113;
+  --done:#4cc289; --done-soft:#12291e; --bad:#e8775f; color-scheme:dark;
+}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.7 var(--font-b);-webkit-font-smoothing:antialiased}
+h1,h2,h3{font-family:var(--font-d);margin:0;line-height:1.3;text-wrap:balance}
+a{color:var(--accent)}
+ul{margin:0;padding:0;list-style:none}
+.wrap{max-width:60rem;margin:0 auto;padding:0 16px}
+.bar{position:sticky;top:0;z-index:10;background:var(--surface);border-bottom:1px solid var(--line)}
+.bar-in{display:flex;align-items:center;gap:1rem;flex-wrap:wrap;padding:.7rem 16px;max-width:60rem;margin:0 auto}
+.bar-t{font-family:var(--font-d);font-weight:600;margin-right:auto}
+.bar-t span{display:block;font:400 .68rem/1.4 var(--font-m);color:var(--muted)}
+.stat{font:400 .76rem/1 var(--font-m);color:var(--muted);white-space:nowrap}
+.stat b{color:var(--fg);font-weight:500;font-size:.92rem}
+.meter{flex:1 1 7rem;min-width:5rem;max-width:14rem;height:6px;background:var(--surface-2);border-radius:99px;overflow:hidden}
+.meter i{display:block;height:100%;width:0;background:var(--accent);transition:width .3s}
+button{font:500 .74rem/1 var(--font-m);color:var(--muted);background:none;border:1px solid var(--line);border-radius:6px;padding:.45rem .6rem;cursor:pointer}
+button:hover{color:var(--fg);border-color:var(--muted)}
+.hero{padding:2.6rem 0 1.4rem;border-bottom:1px solid var(--line)}
+.hero h1{font-size:clamp(1.8rem,5vw,2.4rem);letter-spacing:-.02em}
+.hero p{color:var(--muted);max-width:58ch;margin:.9rem 0 0}
+.hero .note{margin-top:1rem;padding:.85rem 1rem;background:var(--surface);border:1px solid var(--line);border-radius:10px;font-size:.9rem}
+.wk{background:var(--surface);border:1px solid var(--line);border-radius:12px;margin:.9rem 0;overflow:hidden}
+.wk.done{border-color:var(--done)}
+.wk-h{display:flex;gap:.8rem;align-items:baseline;flex-wrap:wrap;padding:1rem 1.1rem;border-bottom:1px solid var(--line)}
+.wk-n{font:500 .8rem/1 var(--font-m);color:var(--muted);flex:none}
+.wk.done .wk-n{color:var(--done)}
+.wk-t{font-family:var(--font-d);font-weight:600;font-size:1.1rem}
+.wk-ph{font:400 .68rem/1 var(--font-m);color:var(--muted);background:var(--surface-2);padding:.3rem .45rem;border-radius:5px}
+.wk-c{margin-left:auto;font:400 .72rem/1 var(--font-m);color:var(--muted)}
+.wk-b{padding:.4rem 1.1rem 1.1rem}
+.goal{font-size:.95rem;margin:.7rem 0 0}
+.gate{margin:.7rem 0 0;padding:.55rem .75rem;background:var(--gate-soft);border-radius:7px;font-size:.88rem}
+.gate b{color:var(--gate)}
+.grp{margin-top:1.1rem}
+.grp-l{font:500 .68rem/1 var(--font-m);letter-spacing:.09em;text-transform:uppercase;color:var(--muted);margin-bottom:.5rem}
+.it{display:flex;gap:.6rem;align-items:flex-start;padding:.45rem 0;border-top:1px solid var(--line)}
+.it:first-of-type{border-top:0}
+.it input{flex:none;width:1.05rem;height:1.05rem;margin:.35rem 0 0;accent-color:var(--done);cursor:pointer}
+.it-b{min-width:0;flex:1}
+.it-l{font-size:.95rem}
+.it-l a{text-decoration:none;font-weight:500}
+.kind{font:500 .6rem/1 var(--font-m);padding:.26rem .34rem;border-radius:4px;margin-left:.4rem;
+  text-transform:uppercase;letter-spacing:.04em;vertical-align:.1em}
+.k-reader{background:var(--accent-soft);color:var(--accent)}
+.k-pdf{background:var(--gate-soft);color:var(--gate)}
+.k-note{background:var(--surface-2);color:var(--muted)}
+.k-web{background:var(--done-soft);color:var(--done)}
+.it-w{display:block;font-size:.86rem;color:var(--muted);margin-top:.15rem}
+.it-s{font:400 .7rem/1 var(--font-m);color:var(--muted);white-space:nowrap;flex:none;margin-top:.4rem}
+.skip li{font-size:.88rem;color:var(--muted);padding:.3rem 0 .3rem 1.1rem;position:relative}
+.skip li::before{content:"✕";position:absolute;left:0;color:var(--bad);font-size:.8rem}
+footer{padding:2rem 0 3rem;margin-top:1.5rem;border-top:1px solid var(--line);color:var(--muted);font-size:.85rem}
+.err{background:var(--gate-soft);border:1px solid var(--gate);border-radius:10px;padding:1rem;margin:2rem 0}
+@media (max-width:560px){.bar-t{flex:1 1 100%;margin-right:0}}
+</style>
+</head>
+<body>
+<div class="bar"><div class="bar-in">
+  <div class="bar-t">原始资料阅读地图<span>12 周 · 精确到小节</span></div>
+  <div class="stat">读完 <b id="s-i">0</b>/<span id="s-t">0</span></div>
+  <div class="meter"><i id="s-bar"></i></div>
+  <div class="stat"><b id="s-p">0%</b></div>
+  <button id="reset" type="button">清空</button>
+</div></div>
+
+<div class="wrap">
+  <header class="hero">
+    <h1>不读教程，直接读原材料</h1>
+    <p>每周列出该读哪份资料的<b>哪一节</b>，带直达链接——Markdown 经阅读器渲染并跳到该小节，PDF 直接落在页码上。还列出<b>该跳过什么</b>，这部分往往比读什么更省时间。</p>
+    <div class="note">
+      小节标题是从本地文件实际解析出来的，论文章节名和页码是用 <code>pdftotext</code> 从 PDF 里抽的，不是凭印象写的。个别没抽出结构的会如实标成「通读」。
+    </div>
+  </header>
+  <main id="out"><p style="color:var(--muted);padding:2rem 0">加载中…</p></main>
+  <footer>
+    <p>另一条路径是读生成的教程：<a href="tutorial/">tutorial/</a>。资源总清单见 <a href="roadmap-local.html">roadmap-local.html</a>，路线说明见 <a href="tutorial/read.html?src=ROADMAP.md">ROADMAP.md</a>。</p>
+    <p id="meta" style="margin-top:.5rem;font-family:var(--font-m);font-size:.72rem"></p>
+  </footer>
+</div>
+
+<script>
+var KEY = "ie-reading-map-v1", st = {};
+try { st = JSON.parse(localStorage.getItem(KEY) || "{}") || {}; } catch (e) {}
+function save() { try { localStorage.setItem(KEY, JSON.stringify(st)); } catch (e) {} }
+var D = null, TOTAL = 0;
+
+function esc(s) { return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"); }
+
+function href(it) {
+  if (it.kind === "reader") {
+    var u = "tutorial/read.html?src=" + encodeURIComponent(it.src);
+    if (it.sec) u += "&sec=" + encodeURIComponent(it.sec);
+    return u;
+  }
+  if (it.kind === "pdf") return it.src + (it.page && it.page > 1 ? "#page=" + it.page : "");
+  if (it.kind === "web") return it.url || null;
+  return null;
+}
+
+function itemHTML(it, wn, grp, i) {
+  var id = "w" + wn + "-" + grp + "-" + i;
+  var h = href(it);
+  var label = esc(it.label);
+  var link = h ? '<a href="' + h + '" target="_blank" rel="noopener">' + label + "</a>" : "<b>" + label + "</b>";
+  var why = it.why ? '<span class="it-w">' + it.why.replace(/\*\*(.+?)\*\*/g, "<b>$1</b>") + "</span>" : "";
+  var where = it.where ? '<span class="it-w">位置：' + esc(it.where) + "</span>" : "";
+  return '<li class="it"><input type="checkbox" id="' + id + '" data-k="' + id + '"' + (st[id] ? " checked" : "") + ">" +
+    '<span class="it-b"><label class="it-l" for="' + id + '">' + link +
+    '<span class="kind k-' + it.kind + '">' + it.kind + "</span></label>" + where + why + "</span>" +
+    (it.size ? '<span class="it-s">' + esc(it.size) + "</span>" : "") + "</li>";
+}
+
+function render() {
+  document.getElementById("meta").textContent = D.meta.title + " v" + D.meta.version + " · 生成于 " + D.meta.generated;
+  var out = document.getElementById("out");
+  TOTAL = 0;
+  out.innerHTML = D.weeks.map(function (w) {
+    var must = (w.must || []), extra = (w.extra || []), skip = (w.skip || []);
+    TOTAL += must.length;
+    var n = must.filter(function (_, i) { return st["w" + w.n + "-m-" + i]; }).length;
+    return '<section class="wk' + (n === must.length && must.length ? " done" : "") + '" data-w="' + w.n + '">' +
+      '<div class="wk-h"><span class="wk-n">W' + w.n + '</span><span class="wk-t">' + esc(w.title) + "</span>" +
+      '<span class="wk-ph">' + esc(w.phase) + '</span><span class="wk-c" data-c="' + w.n + '">' + n + "/" + must.length + " 必读</span></div>" +
+      '<div class="wk-b"><p class="goal">' + esc(w.goal) + "</p>" +
+      '<p class="gate"><b>过关：</b>' + esc(w.gate) + "</p>" +
+      '<div class="grp"><div class="grp-l">必读</div><ul>' + must.map(function (it, i) { return itemHTML(it, w.n, "m", i); }).join("") + "</ul></div>" +
+      (extra.length ? '<div class="grp"><div class="grp-l">选读</div><ul>' + extra.map(function (it, i) { return itemHTML(it, w.n, "e", i); }).join("") + "</ul></div>" : "") +
+      (skip.length ? '<div class="grp"><div class="grp-l">跳过</div><ul class="skip">' + skip.map(function (s) { return "<li>" + esc(s) + "</li>"; }).join("") + "</ul></div>" : "") +
+      "</div></section>";
+  }).join("");
+  sync();
+}
+
+function sync() {
+  var done = 0;
+  D.weeks.forEach(function (w) {
+    var must = w.must || [];
+    var n = must.filter(function (_, i) { return st["w" + w.n + "-m-" + i]; }).length;
+    done += n;
+    var c = document.querySelector('[data-c="' + w.n + '"]');
+    if (c) c.textContent = n + "/" + must.length + " 必读";
+    var card = document.querySelector('.wk[data-w="' + w.n + '"]');
+    if (card) card.classList.toggle("done", must.length > 0 && n === must.length);
+  });
+  var pct = TOTAL ? Math.round(done / TOTAL * 100) : 0;
+  document.getElementById("s-i").textContent = done;
+  document.getElementById("s-t").textContent = TOTAL;
+  document.getElementById("s-p").textContent = pct + "%";
+  document.getElementById("s-bar").style.width = pct + "%";
+}
+
+document.addEventListener("change", function (e) {
+  var el = e.target;
+  if (!el.dataset || !el.dataset.k) return;
+  if (el.checked) st[el.dataset.k] = 1; else delete st[el.dataset.k];
+  save(); sync();
+});
+document.getElementById("reset").addEventListener("click", function () {
+  if (this.dataset.armed !== "1") {
+    this.dataset.armed = "1"; this.textContent = "再点一次";
+    var b = this; setTimeout(function () { b.dataset.armed = ""; b.textContent = "清空"; }, 4000); return;
+  }
+  st = {}; save(); render(); this.dataset.armed = ""; this.textContent = "清空";
+});
+
+fetch("reading-map.json").then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+  .then(function (j) { D = j; render(); })
+  .catch(function (e) {
+    document.getElementById("out").innerHTML =
+      '<div class="err">读不到 <code>reading-map.json</code>（' + e.message +
+      '）。请在项目根目录运行 <code>python -m http.server 8778 --bind 127.0.0.1</code>，然后打开 <code>http://127.0.0.1:8778/map.html</code>。</div>';
+  });
+</script>
+</body>
+</html>

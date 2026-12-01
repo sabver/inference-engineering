@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>图解索引 · 推理工程教程</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="app/tutorial.css">
+<style>
+/* 页面专属，待 T-CHROME-1 收编 */
+.hd{padding:2.5rem 0 1.2rem;border-bottom:1px solid var(--line)}
+.hd h1{font-size:clamp(1.7rem,4.5vw,2.3rem);letter-spacing:-.02em}
+.hd p{color:var(--muted);max-width:56ch;margin-top:.8rem}
+.chgrp{padding:2rem 0 .5rem}
+.chgrp h2{font-size:1.1rem;margin-bottom:.2rem}
+.chgrp .meta{font:400 .74rem/1 var(--font-m);color:var(--muted);margin-bottom:1rem;display:block}
+.chgrp figure.fig{margin:1.2rem 0}
+.gotoch{font:500 .74rem/1 var(--font-m);text-decoration:none}
+.empty{color:var(--muted);padding:2rem 0}
+</style>
+</head>
+<body>
+<nav id="site-nav"></nav>
+<div class="wrap wide">
+  <header class="hd">
+    <h1>图解索引</h1>
+    <p>全书所有图集中在这里，每张带它那句一行解读。复习时用这一页过一遍，比重读正文快得多——看到图想不起来讲的是什么，就点进那一章。</p>
+  </header>
+  <main id="out"><p class="empty">加载中…</p></main>
+  <footer style="padding:2rem 0 3rem;margin-top:1.5rem;border-top:1px solid var(--line);color:var(--muted);font-size:.85rem">
+    <p>图直接从各章抓取，不是副本——改正文即改这里。概念卡见 <a href="review.html">复习</a>，英语练习见 <a href="english.html">中译英</a>。</p>
+  </footer>
+</div>
+
+<script src="app/toc.js"></script>
+<script src="app/tutorial.js"></script>
+<script src="app/aggregate.js"></script>
+<script>
+IEAgg.fetchDocs("ch/").then(function (docs) {
+  var out = document.getElementById("out");
+  var total = 0;
+  var html = docs.map(function (d) {
+    if (!d.doc) return '<section class="chgrp"><h2>第 ' + d.ch + " 章 · " + d.title +
+      '</h2><span class="meta">抓取失败：' + d.error + "</span></section>";
+    var figs = IEAgg.figuresOf(d);
+    total += figs.length;
+    if (!figs.length) return "";
+    var box = document.createElement("div");
+    figs.forEach(function (f, i) {
+      var node = document.importNode(f, true);
+      IEAgg.dedupeMarkers(node, d.ch + "-" + i);
+      var id = f.getAttribute("id") || "";
+      var cap = node.querySelector("figcaption");
+      if (cap && id) {
+        var a = document.createElement("a");
+        a.className = "gotoch";
+        a.href = "ch/" + d.file + "#" + id;
+        a.textContent = "回到正文 →";
+        a.style.cssText = "display:block;margin-top:.5rem";
+        cap.appendChild(a);
+      }
+      box.appendChild(node);
+    });
+    return '<section class="chgrp"><h2>第 ' + d.ch + " 章 · " + d.title + "</h2>" +
+      '<span class="meta">' + figs.length + " 张图</span>" + box.innerHTML + "</section>";
+  }).join("");
+  out.innerHTML = total ? html : '<p class="empty">还没有已建成的章节。</p>';
+});
+</script>
+</body>
+</html>

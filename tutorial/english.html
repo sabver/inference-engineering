@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>英语训练 · 推理工程教程</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="app/tutorial.css">
+<style>
+/* 页面专属，待 T-CHROME-1 收编 */
+.hd{padding:2.5rem 0 1.2rem;border-bottom:1px solid var(--line)}
+.hd h1{font-size:clamp(1.7rem,4.5vw,2.3rem);letter-spacing:-.02em}
+.hd p{color:var(--muted);max-width:56ch;margin-top:.8rem}
+.setup{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center;padding:1rem 0;border-bottom:1px solid var(--line)}
+.setup select{font:400 .8rem/1 var(--font-m);color:var(--fg);background:var(--surface);
+  border:1px solid var(--line);border-radius:6px;padding:.5rem}
+.setup .sp{margin-left:auto;font:400 .76rem/1 var(--font-m);color:var(--muted)}
+button.on{color:var(--accent);border-color:var(--accent)}
+.q{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:1.2rem;margin:1.2rem 0}
+.q-meta{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap;margin-bottom:.7rem}
+.q-meta span{font:500 .68rem/1 var(--font-m);padding:.32rem .45rem;border-radius:5px;background:var(--surface-2);color:var(--muted)}
+.q-meta .bad{background:var(--gate-soft);color:var(--gate)}
+.q-meta .good{background:var(--done-soft);color:var(--done)}
+.q-zh{font-size:1.15rem;line-height:1.7;margin-bottom:.9rem}
+.q textarea{width:100%;min-height:5rem;resize:vertical;padding:.8rem;border:1px solid var(--line);
+  border-radius:8px;background:var(--bg);color:var(--fg);font:400 1rem/1.7 var(--font-b)}
+.q-bar{display:flex;gap:.6rem;align-items:center;flex-wrap:wrap;margin-top:.7rem}
+.q-res{margin-top:1rem;padding:1rem;background:var(--surface-2);border-radius:9px}
+.score{font:600 1.7rem/1 var(--font-m);font-variant-numeric:tabular-nums}
+.score.pass{color:var(--done)} .score.fail{color:var(--gate)}
+.score small{font:400 .78rem/1 var(--font-b);color:var(--muted);margin-left:.4rem}
+.lbl{font:500 .68rem/1 var(--font-m);letter-spacing:.08em;text-transform:uppercase;color:var(--muted);margin:1rem 0 .4rem}
+.ref{font-size:1.02rem;line-height:1.9}
+.w-hit{color:var(--done);font-weight:500}
+.w-miss-w{color:var(--fig-bad);font-weight:500;text-decoration:underline wavy currentColor 1px}
+.w-stop{color:var(--muted)}
+.diff{font:400 .95rem/2 var(--font-b)}
+.d-same{color:var(--fg)}
+.d-del{color:var(--fig-bad);text-decoration:line-through;opacity:.8}
+.d-add{color:var(--done);background:var(--done-soft);border-radius:4px;padding:0 .2em}
+.keys{font:400 .82rem/1.9 var(--font-m)}
+.keys b{color:var(--done);font-weight:500}
+.keys i{color:var(--fig-bad);font-style:normal}
+/* 挖空 */
+.cloze{font-size:1.05rem;line-height:2.4}
+.cloze input{width:7.5rem;font:500 .95rem/1 var(--font-m);text-align:center;padding:.35rem .4rem;
+  border:0;border-bottom:2px solid var(--accent);background:transparent;color:var(--fg)}
+.cloze input.ok{border-color:var(--done);color:var(--done)}
+.cloze input.no{border-color:var(--fig-bad);color:var(--fig-bad)}
+.cloze .ans{font:500 .8rem/1 var(--font-m);color:var(--done);margin-left:.25rem}
+.empty{color:var(--muted);padding:2rem 0}
+</style>
+</head>
+<body>
+<nav id="site-nav"></nav>
+<div class="wrap">
+  <header class="hd">
+    <h1>英语训练</h1>
+    <p>句子都取自各章正文的真实表达，不是造句题。<b>中译英</b>看中文写整句，<b>挖空填词</b>给出中英对照、挖掉术语和易错介词。两种都按关键表达评分，低于 80 分进错题本。</p>
+  </header>
+
+  <div class="setup">
+    <button type="button" id="m-tr" class="on">中译英</button>
+    <button type="button" id="m-cz">挖空填词</button>
+    <select id="f-ch"><option value="">全部章节</option></select>
+    <select id="f-kind">
+      <option value="">全部题型</option>
+      <option value="def">概念定义句</option>
+      <option value="explain">技术说明长句</option>
+      <option value="collocation">术语搭配</option>
+    </select>
+    <select id="f-n"><option>5</option><option selected>10</option><option>20</option><option>全部</option></select>
+    <button type="button" id="start">组卷</button>
+    <button type="button" id="wrongbook">错题本</button>
+    <span class="sp" id="stat">—</span>
+  </div>
+
+  <main id="out"><p class="empty">加载中…</p></main>
+
+  <footer style="padding:2rem 0 3rem;color:var(--muted);font-size:.85rem">
+    <p>概念卡见 <a href="review.html">复习</a>，图解索引见 <a href="figures.html">图解</a>。</p>
+  </footer>
+</div>
+
+<script src="app/toc.js"></script>
+<script src="app/tutorial.js"></script>
+<script src="app/data.js"></script>
+<script src="app/english.js"></script>
+<script>
+var EK = "ie-tutorial-eng", st = {};
+try { st = JSON.parse(localStorage.getItem(EK) || "{}") || {}; } catch (e) {}
+st.best = st.best || {}; st.seen = st.seen || {}; st.wrong = st.wrong || {};
+function persist() { try { localStorage.setItem(EK, JSON.stringify(st)); } catch (e) {} }
+
+var KIND = { def: "定义句", explain: "说明长句", collocation: "术语搭配" }, MODE = "tr";
+
+IE.loadAll("ch/").then(function () {
+  var sel = document.getElementById("f-ch");
+  IE.chapters.forEach(function (d) {
+    var o = document.createElement("option");
+    o.value = d.ch; o.textContent = "第 " + d.ch + " 章"; sel.appendChild(o);
+  });
+  document.getElementById("start").addEventListener("click", function () { build(false); });
+  document.getElementById("wrongbook").addEventListener("click", function () { build(true); });
+  document.getElementById("m-tr").addEventListener("click", function () { setMode("tr"); });
+  document.getElementById("m-cz").addEventListener("click", function () { setMode("cz"); });
+  refreshStat(); build(false);
+});
+
+function setMode(m) {
+  MODE = m;
+  document.getElementById("m-tr").classList.toggle("on", m === "tr");
+  document.getElementById("m-cz").classList.toggle("on", m === "cz");
+  build(false);
+}
+
+function refreshStat() {
+  var all = IE.allEnglish();
+  var done = all.filter(function (e) { return st.best[e.id] >= 80; }).length;
+  document.getElementById("stat").textContent =
+    "达标 " + done + "/" + all.length + " · 错题 " + Object.keys(st.wrong).length;
+}
+
+function build(wrongOnly) {
+  var ch = document.getElementById("f-ch").value;
+  var kind = document.getElementById("f-kind").value;
+  var nRaw = document.getElementById("f-n").value;
+  var pool = IE.allEnglish().filter(function (e) {
+    if (wrongOnly) return st.wrong[e.id];
+    return (!ch || e.ch === ch) && (!kind || e.kind === kind);
+  });
+  if (MODE === "cz") pool = pool.filter(function (e) { return IEEng.tokenize(e.en).filter(function (t) { return t.word; }).length >= 5; });
+  pool.sort(function (a, b) {
+    var sa = st.best[a.id] === undefined ? -1 : st.best[a.id];
+    var sb = st.best[b.id] === undefined ? -1 : st.best[b.id];
+    if (sa !== sb) return sa - sb;
+    return (st.seen[a.id] || 0) - (st.seen[b.id] || 0);
+  });
+  var n = nRaw === "全部" ? pool.length : parseInt(nRaw, 10);
+  var items = pool.slice(0, n);
+  var out = document.getElementById("out");
+  if (!items.length) {
+    out.innerHTML = '<p class="empty">' + (wrongOnly ? "错题本是空的。" : "这个筛选下没有题目。") + "</p>";
+    return;
+  }
+  out.innerHTML = "";
+  items.forEach(function (it) { out.appendChild(MODE === "tr" ? cardTr(it) : cardCz(it)); });
+}
+
+function meta(it) {
+  var best = st.best[it.id];
+  return '<div class="q-meta"><span>第 ' + it.ch + " 章</span><span>" + (KIND[it.kind] || it.kind) + "</span>" +
+    (best !== undefined ? '<span class="' + (best >= 80 ? "good" : "bad") + '">历史最好 ' + best + "</span>" : "") +
+    (st.wrong[it.id] ? '<span class="bad">错题</span>' : "") + "</div>";
+}
+
+function record(it, score) {
+  st.seen[it.id] = (st.seen[it.id] || 0) + 1;
+  if (st.best[it.id] === undefined || score > st.best[it.id]) st.best[it.id] = score;
+  if (score >= 80) delete st.wrong[it.id]; else st.wrong[it.id] = 1;
+  persist(); refreshStat();
+}
+
+/* ---- 中译英 ---- */
+function cardTr(it) {
+  var el = document.createElement("section");
+  el.className = "q";
+  el.innerHTML = meta(it) + '<p class="q-zh">' + it.zh + "</p>" +
+    '<textarea placeholder="写出英文整句。先别看答案。"></textarea>' +
+    '<div class="q-bar"><button type="button" class="sub">提交</button>' +
+    '<button type="button" class="peek">看答案</button></div><div class="q-res" hidden></div>';
+  var ta = el.querySelector("textarea"), res = el.querySelector(".q-res");
+  el.querySelector(".sub").addEventListener("click", function () {
+    var r = IEEng.grade(ta.value, it); r._user = ta.value;
+    record(it, r.score); showTr(res, it, r, false);
+  });
+  el.querySelector(".peek").addEventListener("click", function () {
+    var r = IEEng.grade(ta.value, it); r._user = ta.value;
+    showTr(res, it, r, true);
+  });
+  return el;
+}
+
+function showTr(res, it, r, peeked) {
+  res.hidden = false;
+  var diff = r.diff.map(function (d) {
+    return '<span class="d-' + d.k + '">' + d.t + "</span>";
+  }).join(" ");
+  res.innerHTML =
+    '<div class="score ' + (r.pass ? "pass" : "fail") + '">' + r.score +
+      "<small>分" + (peeked ? "（看了答案，不计入）" : "") +
+      " · 关键表达 " + Math.round((r.kwCov || 0) * 100) + "% · 词面 " + Math.round(r.bag * 100) + "%</small></div>" +
+    '<div class="lbl">参考答案</div><p class="ref">' + IEEng.markup(it, r) + "</p>" +
+    '<div class="lbl">逐词对照</div><p class="diff">' + diff + "</p>" +
+    '<div class="lbl">关键表达</div><p class="keys">' +
+      (r.keyHits.length ? r.keyHits.map(function (k) { return "<b>✓ " + k + "</b>"; }).join("　") : "") +
+      (r.keyMisses.length ? "　" + r.keyMisses.map(function (k) { return "<i>✗ " + k + "</i>"; }).join("　") : "") +
+    "</p>" +
+    '<p class="keys" style="color:var(--muted)">绿色是写到的，红色波浪是漏掉的；对照里<span class="d-del">划掉</span>是多写的，<span class="d-add">高亮</span>是该有而没写的。关键表达占 60%，整句词面占 40%。</p>';
+}
+
+/* ---- 挖空填词 ---- */
+function cardCz(it) {
+  var el = document.createElement("section");
+  el.className = "q";
+  var cz = IEEng.makeCloze(it, 4);
+  var bi = {}; cz.blanks.forEach(function (b, k) { bi[b.i] = k; });
+  var html = cz.tokens.map(function (tk, i) {
+    if (bi[i] === undefined) return tk.t;
+    return '<input data-b="' + bi[i] + '" autocomplete="off" spellcheck="false">';
+  }).join("");
+  el.innerHTML = meta(it) + '<p class="q-zh">' + it.zh + "</p>" +
+    '<p class="cloze">' + html + "</p>" +
+    '<div class="q-bar"><button type="button" class="sub">批改</button>' +
+    '<span class="keys" style="color:var(--muted)">' + cz.blanks.length + " 个空</span></div>" +
+    '<div class="q-res" hidden></div>';
+  var res = el.querySelector(".q-res");
+  el.querySelector(".sub").addEventListener("click", function () {
+    var ins = el.querySelectorAll(".cloze input"), ok = 0;
+    Array.prototype.forEach.call(ins, function (inp) {
+      var b = cz.blanks[+inp.getAttribute("data-b")];
+      var good = IEEng.checkBlank(inp.value, b.answer);
+      inp.classList.toggle("ok", good); inp.classList.toggle("no", !good);
+      if (good) ok++;
+      else if (!inp.nextElementSibling || !inp.nextElementSibling.classList.contains("ans")) {
+        var s = document.createElement("span");
+        s.className = "ans"; s.textContent = b.answer;
+        inp.parentNode.insertBefore(s, inp.nextSibling);
+      }
+    });
+    var score = Math.round(ok / cz.blanks.length * 100);
+    record(it, score);
+    res.hidden = false;
+    res.innerHTML = '<div class="score ' + (score >= 80 ? "pass" : "fail") + '">' + score +
+      "<small>分 · 填对 " + ok + "/" + cz.blanks.length + "</small></div>" +
+      '<div class="lbl">完整句子</div><p class="ref">' + it.en + "</p>";
+  });
+  return el;
+}
+</script>
+</body>
+</html>

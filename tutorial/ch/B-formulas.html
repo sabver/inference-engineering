@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>附录 B · 估算工具箱</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../app/tutorial.css">
+</head>
+<body>
+<nav id="site-nav"></nav>
+
+<main class="chapter wrap" data-ch="B">
+
+<header class="ch-head">
+  <p class="ch-kicker">附录 B</p>
+  <h1>估算工具箱</h1>
+  <p class="ch-question">本附录回答：这件事该用哪条式子估，每个符号是什么，以及这条式子什么时候不成立？</p>
+</header>
+
+<div class="apx-box">
+  <h3>怎么用这一页</h3>
+  <p>全教程的式子集中在这里，每条都给四样东西：<b>式子本身</b>、<b>一个代进真实数字的算例</b>、
+  <b>出处</b>（能点开到页或小节）、以及<b>前提</b>——最后那一栏才是这页真正的价值。</p>
+  <p><b>所有式子都是量级估算，不是预测。</b>屋顶线那一章说得最清楚：它给的是上界，
+  实际落在上界和上界的两倍之间。<b>用它判断方向，用实测判断大小。</b></p>
+  <p class="basis-note">这一页是手写的，不是从正文抓取的——因为式子的「前提」那一栏需要重新组织，
+  抓取做不到。所以<b>改了正文的式子，要回来同步这里</b>；反过来，这一页的编号也方便你在正文里对账。</p>
+</div>
+
+<div class="apx-bar">
+  <input type="search" id="q" placeholder="搜式子、符号或场景…" autocomplete="off">
+  <select id="ch"><option value="">全部章节</option></select>
+  <span class="count" id="count"></span>
+</div>
+
+<div id="out"></div>
+
+<section class="ch-next">
+  <h2>相关</h2>
+  <p>动手算用这几个组件：<a href="02-roofline.html#s-quant">W1 屋顶线探针</a>、
+  <a href="03-memory.html#s-quant">W2 显存计算器</a>、
+  <a href="08-quantization.html#s-quant">W6 位宽探针</a>、
+  <a href="11-speculative.html#s-quant">W5 投机经济学</a>、
+  <a href="12-parallelism.html#s-quant">W7 TP 通信</a>、
+  <a href="09-batching.html#s-quant">W4 分块预填充</a>、
+  <a href="09-batching.html#s-tradeoff">W3 批处理模拟</a>、
+  <a href="13-serving.html#s-tradeoff">W8 容量与成本</a>。
+  术语对照去 <a href="A-glossary.html">附录 A</a>，资料索引去 <a href="C-sources.html">附录 C</a>。</p>
+</section>
+
+</main>
+
+<script src="../app/toc.js"></script>
+<script src="../app/tutorial.js"></script>
+<script>
+(function () {
+  "use strict";
+  var P = "../../papers/", RD = "../read.html?src=";
+  var SB = "books%2Fweb-books%2Fscaling-book%2F",
+      HB = "books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2F";
+
+  /* 每条：章、名、式子、算例、出处、前提 */
+  var F = [
+  { ch: "00", sec: "s-quant", name: "单 token 的 KV 缓存",
+    f: "2 × 层数 × KV 头数 × head_dim × 每元素字节数",
+    ex: "32 层、32 KV 头、head_dim 128、FP16 → 2×32×32×128×2 = 524,288 B ≈ <b>0.5 MB/token</b>；" +
+        "换成 8 个 KV 头（GQA）→ <b>0.125 MB/token</b>",
+    src: [["Scaling Book · inference §What about memory?", RD + SB + "inference.md&amp;sec=What%20about%20memory"]],
+    pre: "开头那个 2 是 K 和 V 各一份。<b>KV 头数不是注意力头数</b>——GQA 模型里前者少得多，" +
+         "看 <code>config.json</code> 的 <code>num_key_value_heads</code>。这是本教程最常见的算错点。" },
+
+  { ch: "03", sec: "s-quant", name: "整个服务要的 KV 总量",
+    f: "单 token 字节数 × 并发数 × 每条的上下文长度",
+    ex: "0.125 MB × 28 条 × 2048 token = 7168 MB = <b>7 GB</b>（本教程 1 GB = 1024 MB）",
+    src: [["Scaling Book · inference §What about memory?", RD + SB + "inference.md&amp;sec=What%20about%20memory"]],
+    pre: "后两项就是 <code>--max-num-seqs</code> 和 <code>--max-model-len</code>。" +
+         "<b>满预留算出来的是「显存需求的上界」</b>——每条请求都按最长算，是最坏占用；" +
+         "反过来，拿这个上界去反推并发（下一条），得到的是<b>并发的下界</b>，分页管理下实际能跑的更多。" +
+         "<b>上界配下界，方向别搞反。</b>" },
+
+  { ch: "03", sec: "s-quant", name: "并发上限",
+    f: "可用于缓存的显存 ÷ (单 token 缓存 × 上下文长度)",
+    ex: "12 GB 卡、4-bit 7B 权重 3.5 GB、留 7 GB 给缓存：" +
+        "多头 7 GB ÷ (0.5 MB × 2048) = <b>7 条</b>；GQA = <b>28 条</b>（GB 按 1024 MB 算）",
+    src: [["Handbook · 显存计算", RD + HB + "getting-started%2Fcalculating-gpu-memory-for-llms.md"]],
+    pre: "「可用于缓存」要扣掉权重、激活和框架预留，<b>这一项只能以引擎日志为准</b>。" +
+         "另外预留式分配下只有 20.4%–38.2% 的缓存显存真的在存 token（vLLM 实测），" +
+         "<b>所以分页管理下这个数会明显偏保守</b>。" },
+
+  { ch: "03", sec: "s-quant", name: "权重占用（快速口径）",
+    f: "显存(GB) ≈ 参数量(B) × (位宽 ÷ 8) × (1 + 额外开销)",
+    ex: "7B FP16 → 7 × 2 = <b>14 GB</b>；7B 4-bit → 7 × 0.5 ≈ <b>3.5 GB</b>",
+    src: [["Handbook · 显存计算", RD + HB + "getting-started%2Fcalculating-gpu-memory-for-llms.md"]],
+    pre: "<b>那个「额外开销」百分比只够用来挑卡，不够用来定并发</b>——原文自己就这么说。" +
+         "要定并发就得把 KV 那部分按上面两条拆开算。" },
+
+  { ch: "02", sec: "s-mech", name: "算术强度",
+    f: "运算次数 ÷ 读取字节数　（FLOP / byte）",
+    ex: "decode 单条：14 GFLOP ÷ 14 GB = <b>1</b>；prefill 500 token：7000 GFLOP ÷ 14 GB = <b>500</b>",
+    src: [["Scaling Book · roofline §算术强度", RD + SB + "roofline.md&amp;sec=Where%20Does%20the%20Time%20Go"]],
+    pre: "它是<b>这一次具体计算</b>的属性，不是模型的属性。同一个模型换批大小能差几百倍。" },
+
+  { ch: "02", sec: "s-mech", name: "硬件拐点（ops:byte 比）",
+    f: "峰值算力 ÷ 显存带宽",
+    ex: "RTX 4070：58.2e12 ÷ 504e9 ≈ <b>115</b>；H100：990e12 ÷ 3.35e12 ≈ <b>295</b>；" +
+        "TPU v5e 矩阵单元 ≈ <b>240</b>",
+    src: [["Scaling Book · roofline", RD + SB + "roofline.md&amp;sec=Where%20Does%20the%20Time%20Go"]],
+    pre: "用<b>标称</b>算力算出的是上限；H100/B200 实际只跑到标称的 80–85%，所以真实拐点更低。" +
+         "分子要用<b>对应精度那一档</b>的算力——拿 CUDA Core 的 FP32 速率去算会得到错的拐点（第 5 章了结过这笔账）。" },
+
+  { ch: "02", sec: "s-quant", name: "decode 的算术强度",
+    f: "2 × 批大小 ÷ 每参数字节数",
+    ex: "FP16 → 等于批大小；<b>4-bit → 4 × 批大小</b>，于是拐点从 115 左移到 <b>29</b>",
+    src: [["Scaling Book · roofline §矩阵乘", RD + SB + "roofline.md&amp;sec=Matrix%20multiplication"]],
+    pre: "前提是权重走该精度、主要开销在线性层。<b>这里的「批」数的是 token，不是请求条数</b>——" +
+         "大多数屋顶线只取决于 token 数量，不管它们属于同一条还是不同条序列。" +
+         "<b>「拐点左移到 29」只对仅权重量化（W4A16）成立</b>：那时算力不变、强度涨 4 倍，工作点才真的往右挪。" +
+         "换成 W8A8，INT8 算力大约翻倍，<b>拐点跟着右移，两边一起涨，工作点相对位置不变</b>。" },
+
+  { ch: "02", sec: "s-quant", name: "矩阵乘强度塌缩成批大小",
+    f: "BDF / (BD + DF + BF) ≈ B　（当 B ≪ D, F）",
+    ex: "D、F 在 8000 以上而每份权重副本上的 token 批通常小于 1024，所以近似成立",
+    src: [["Scaling Book · roofline §矩阵乘", RD + SB + "roofline.md&amp;sec=Matrix%20multiplication"]],
+    pre: "批大到和 D、F 可比时这个近似就失效。" +
+         "<b>还有一个藏起来的前提：等于 B 只在 2 字节精度下成立</b>——" +
+         "式子里 BDF 和 (BD+DF+BF) 数的都是<b>元素</b>，每次乘加算 2 FLOP、每个元素占 2 字节，两个 2 才约掉。" +
+         "1 字节精度下同一个式子给的是 <b>2B</b>。" },
+
+  { ch: "02", sec: "s-mech", name: "时间的上下界",
+    f: "下界 = max(T_math, T_comms)　上界 = T_math + T_comms",
+    ex: "T_math = 运算次数 ÷ 峰值算力，T_comms = 字节数 ÷ 带宽；<b>两个界最多差 2 倍</b>",
+    src: [["Scaling Book · roofline §时间都去哪了", RD + SB + "roofline.md&amp;sec=Where%20Does%20the%20Time%20Go"]],
+    pre: "下界假设搬运和计算完全重叠。小算子可能连下界都达不到，因为开销主要在 kernel 启动。" },
+
+  { ch: "01", sec: "s-quant", name: "每 token 的计算量",
+    f: "≈ 2 × 参数量",
+    ex: "7B → 2 × 7e9 = <b>14 GFLOP / token</b>",
+    src: [["Scaling Book · transformers §Transformer Accounting", RD + SB + "transformers.md&amp;sec=Transformer%20Accounting"]],
+    pre: "那个 2 来自矩阵乘里每个参数一次乘、一次加。<b>只算线性层</b>，不含注意力那部分的平方项。" },
+
+  { ch: "01", sec: "s-mech", name: "prefill 的工作量",
+    f: "随并行处理的 token 数<b>超线性</b>增长",
+    ex: "线性项来自各层矩阵乘，<b>平方项来自注意力</b>；几百 token 量级上线性项主导，" +
+        "所以提示词翻倍、首字耗时<b>略多于</b>翻倍",
+    src: [["DistServe §2.1 p.3", P + "03-serving-scheduling/distserve-pd-disaggregation.pdf#page=3"]],
+    pre: "<b>别写成「线性关系」</b>——提示词越长，平方项占比越大，超出的那一截越明显。" },
+
+  { ch: "04", sec: "s-mech", name: "四个延迟指标的关系",
+    f: "TPOT = (E2EL − TTFT) ÷ (输出 token 数 − 1)　｜　E2EL = TTFT + TPOT × (输出 token 数 − 1)",
+    ex: "TTFT 1.2 s、TPOT 20 ms、输出 500 → E2EL ≈ <b>11.18 s</b>",
+    src: [["Handbook · 推理指标", RD + HB + "llm-inference-basics%2Fllm-inference-metrics.md"]],
+    pre: "<b>两式互为反解，所以分母和乘数必须同是 (N − 1)</b>：第一个 token 由 prefill 产出，" +
+         "TPOT 只摊在 decode 生成的那 N − 1 个上（DistServe 脚注的原话是「TPOT 乘以 decode 阶段生成的 token 数」）。" +
+         "<b>单次 ITL ≠ TPOT</b>——单条请求内所有 ITL 的<b>平均</b>才等于 TPOT；跨请求连平均也不相等：" +
+         "平均 ITL 按 token 加权，平均 TPOT 按请求加权，长回复会把平均 ITL 拉向自己。看基准时先问清是哪一个。" },
+
+  { ch: "04", sec: "s-limits", name: "goodput",
+    f: "在满足 SLO 达成率目标的前提下，每张卡每秒能服务的请求数",
+    ex: "DistServe 的算例：1.6 → 3.3 rps/卡",
+    src: [["DistServe §1 p.2（goodput 的定义与 1.6→3.3 的算例都在这页）", P + "03-serving-scheduling/distserve-pd-disaggregation.pdf#page=2"],
+          ["Sarathi-Serve §2.4 p.4（同一概念叫 capacity，定义在这页，不在摘要）", P + "03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=4"]],
+    pre: "<b>换一个 SLO，goodput 就是另一个数</b>，跨论文比较前要先对齐 SLO 定义和百分位" +
+         "（DistServe 用 P90，Sarathi 用 P99 TBT）。" },
+
+  { ch: "05", sec: "s-quant", name: "算力利用率（工作点离拐点有多远）",
+    f: "算力利用率 ≈ 算术强度 ÷ 硬件拐点　（仅在拐点左侧、访存受限时成立）",
+    ex: "FP16 decode 批 1：1 ÷ 115 ≈ <b>0.9%</b>——「decode 只用到百分之一量级的算力」是算出来的，不是测出来的意外",
+    src: [["Scaling Book · roofline", RD + SB + "roofline.md&amp;sec=Where%20Does%20the%20Time%20Go"]],
+    pre: "<b>只在屋顶线的斜边上成立</b>：越过拐点之后利用率不再按这个比例涨，而是逼近「标称的 80–85%」那条平台。" +
+         "分子分母必须用<b>同一精度档位</b>的峰值算力与带宽，且算子不能小到被启动开销主导。" +
+         "实测明显高于这个数，多半是你的批根本不是 1。" },
+
+  { ch: "06", sec: "s-scene", name: "kernel 融合的收益上限",
+    f: "k 个单输入逐元素算子串联：不融合搬 2kS，融合搬 2S　→　上限 <b>k 倍</b>",
+    ex: "<code>y = silu(x) * gate</code> 是 <b>2 个</b> kernel：不融合 5S、融合 3S → 上限 <b>1.67 倍</b>",
+    src: [["Handbook · kernel 优化总览", RD + HB + "kernel-optimization%2Fkernel-optimization-for-llm-inference.md"]],
+    pre: "<b>融合消灭不掉输入和输出</b>，只省中间张量那一写一读。" +
+         "带两个输入的算子（像上面的乘法）要按实际读写数，不能套 k 倍。" },
+
+  { ch: "06", sec: "s-quant", name: "访存合并",
+    f: "32 线程 × 4 字节 = 128 字节 → 相邻读落进 <b>4 个</b> 32 字节扇区",
+    ex: "最坏跨步要 <b>32 个</b>扇区、取回 1024 字节，<b>只有八分之一有用</b>",
+    src: [["Handbook · 访存合并", RD + HB + "kernel-optimization%2Fgpu-architecture-fundamentals%2Fgpu-memory.md"]],
+    pre: "按 32 字节扇区算，不是按单次访问算。" },
+
+  { ch: "06", sec: "s-quant", name: "占用率",
+    f: "活跃 warp 数 ÷ 每个 SM 的最大活跃 warp 数",
+    ex: "FlashAttention 刻意<b>降低</b>占用率，换少碰片外存储",
+    src: [["Handbook · SM 与占用率", RD + HB + "kernel-optimization%2Fgpu-architecture-fundamentals%2Fstreaming-multiprocessors.md"]],
+    pre: "<b>它不是一个该盲目最大化的分数。</b>" },
+
+  { ch: "07", sec: "s-quant", name: "注意力的访存量",
+    f: "朴素 Θ(Nd + N²)　｜　分块 Θ(N²d²M⁻¹)",
+    ex: "d = 64、M ≈ 5 万个元素 → d²/M ≈ <b>0.08</b>；<b>d = 128 时 ≈ 0.33，只小三倍</b>",
+    src: [["FlashAttention Theorem 2 p.6", P + "02-attention-kernels/flashattention.pdf#page=6"]],
+    pre: "M 的单位是<b>元素个数</b>不是字节（论文的 d ≤ M ≤ Nd 可以看出来）；100 KB ≈ 5 万个 FP16 元素。" +
+         "<b>显存从平方降到线性，计算量仍然是平方。</b>" },
+
+  { ch: "08", sec: "s-mech", name: "量化后的权重体积",
+    f: "参数量 × 每参数字节数（+ 缩放因子开销）",
+    ex: "4-bit → <b>参数量 ÷ 2</b>；group size 128 的开销 ≈ <b>0.15 位/权重</b>，即 4-bit → 约 4.15 位",
+    src: [["GPTQ p.7", P + "05-quantization/gptq.pdf#page=7"]],
+    pre: "<b>KV 缓存的精度是另一个独立设置</b>（<code>--kv-cache-dtype</code>），量化权重不会让缓存变小。" +
+         "另外 <code>group-wise</code> 这个词在 SmoothQuant 和 GPTQ 里<b>方向相反</b>，看数不看词。" },
+
+  { ch: "09", sec: "s-quant", name: "分块预填充的步数与首字",
+    f: "步数 = ⌈P ÷ (B − D)⌉　｜　首字 ≈ 步数 × 每步时间",
+    ex: "B（token 预算）= 256、D（在跑的请求）= 32、P = 4000 → <b>18 步</b>，按 20 ms/步 ≈ <b>360 ms</b>",
+    src: [["Sarathi-Serve §4.1 p.7（分块预填充本身）", P + "03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=7"],
+          ["Sarathi-Serve §4.2 p.8（token 预算怎么用；怎么定在 §4.3 p.9）", P + "03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=8"]],
+    pre: "<b>D 在分母上</b>：前提是 <b>D &lt; B</b>（否则没有剩余预算可切块），在跑的请求越多，留给预填充的额度越小，新请求的首字越慢。" +
+         "机制是<b>搭车</b>（一个批里同时装 decode 和 prefill 块），不是两者轮流占步；混合批一步比纯 decode 一步更贵，按固定步时算出来的是下限。" },
+
+  { ch: "10", sec: "s-quant", name: "前缀缓存省下的显存",
+    f: "前缀长度 × (并发数 − 1) × 单 token 缓存　（命中时）",
+    ex: "系统提示词 800 token、并发 20、0.125 MB/token：各存一份 2000 MB → 共享一份 100 MB，省 <b>1900 MB</b>",
+    src: [["Handbook · 前缀缓存", RD + HB + "inference-optimization%2Fprefix-caching.md"]],
+    pre: "<b>减 1 是因为总得留一份真的缓存在那里</b>，共享的是它。" +
+         "实际按<b>块/页粒度</b>（如 16 token 一块）匹配，不足一整块的尾部不能共享。" +
+         "<b>前缀里带时间戳、用户名、随机 id 的，一个字节不同就整段不命中</b>——" +
+         "命中与否取决于<b>前缀完全相同</b>，不是「差不多」。" },
+
+  { ch: "11", sec: "s-quant", name: "投机解码的接受长度与加速",
+    f: "τ = (1 − α^(γ+1)) ÷ (1 − α)　｜　加速 = τ ÷ (γ·c + 1)",
+    ex: "α = 0.7、γ = 4、c = 0.1 → τ ≈ 2.77、加速 ≈ <b>1.98×</b>",
+    src: [["Leviathan §3.1 式 (1) p.3（τ 本身）", P + "04-speculative-decoding/speculative-decoding-leviathan.pdf#page=3"],
+          ["Leviathan §3.3 定理 3.8 p.4（加速比）", P + "04-speculative-decoding/speculative-decoding-leviathan.pdf#page=4"]],
+    pre: "α = 1 时取极限 τ = γ + 1。<b>c 是草稿单次前向相对目标的成本比</b>。" +
+         "整条式子的前提是<b>算力闲置</b>——高并发下这个前提不成立，它会降吞吐。" },
+
+  { ch: "11", sec: "s-quant", name: "投机解码的盈亏点",
+    f: "令加速 = 1，即 τ = γ·c + 1，对 α 求解",
+    ex: "c = 0.1 时：γ=2 → α ≈ <b>0.17</b>；γ=4 → <b>0.29</b>；γ=8 → <b>0.44</b>",
+    src: [["Leviathan §3.3 定理 3.8 p.4", P + "04-speculative-decoding/speculative-decoding-leviathan.pdf#page=4"]],
+    pre: "<b>投机越长，盈亏点越高。</b>α 不是模型的固有属性，它随负载类型漂移（代码比开放对话好猜）。" },
+
+  { ch: "14", sec: "s-quant", name: "语音的实时率（RTF 与 RTFx）",
+    f: "RTF = 处理耗时 ÷ 音频时长（要 < 1）　｜　RTFx = 1 ÷ RTF = 音频时长 ÷ 处理耗时（要 > 1）",
+    ex: "模型卡写 <b>RTF = 0.15</b> → RTFx ≈ <b>6.7×</b> 实时，即生成 1 秒音频只花 0.15 秒",
+    src: [["第 14 章 · 定量（本教程没有非文本模态的本地资料，这一条是判断，不是引用）", "14-modalities.html#s-quant"]],
+    pre: "<b>这两个数互为倒数，方向相反，混用会把结论反过来</b>：" +
+         "把模型卡上的 RTF = 0.15 当成「生成速度 ÷ 播放速度」去要求「必须大于 1」，" +
+         "会得出「慢 6.7 倍、不可用」——而它其实是快 6.7 倍。<b>看到这个数先问清是哪一个口径。</b>" +
+         "流式音频不能只看整段平均，必须<b>全程最坏帧</b>也满足 RTF &lt; 1（RTFx &gt; 1），否则中间照样断流。" },
+
+  { ch: "12", sec: "s-quant", name: "张量并行的路数上界",
+    f: "Y ≤ F ÷ (B · β)　其中 F 是 FFN 中间层维度，β = 显存带宽 ÷ 单向卡间带宽",
+    ex: "F = 16384、B = 32：NVLink（β ≈ 7.3）→ <b>70 路</b>；PCIe（β ≈ 103）→ <b>5 路</b>",
+    src: [["Scaling Book · inference §Distributing Inference", RD + SB + "inference.md&amp;sec=Distributing%20Inference"]],
+    pre: "<b>卡间越慢 β 越大，而 β 在分母上，所以上界越低</b>（注意全双工总线按<b>单向</b>带宽算 β）。" +
+         "B 是 token 批大小——吞吐优先的大批会把上界压下来；且前提是通信落在带宽受限区，切太碎掉进延迟受限区后此式不再成立。" },
+
+  { ch: "13", sec: "s-tradeoff", name: "每百万 token 成本",
+    f: "GPU 每小时成本 × 1,000,000 ÷ (每秒 token 数 × 3600)",
+    ex: "$2/h、1000 tok/s → 2 × 1e6 ÷ 3.6e6 ≈ <b>$0.56 / 百万 token</b>",
+    src: [["Handbook · 成本构成", RD + HB + "infrastructure-and-operations%2Fbuild-and-maintenance-cost.md"]],
+    pre: "<b>这是峰值口径</b>——分母填的是你测出来的峰值吞吐。" +
+         "换成日均口径时，被峰谷比除的是<b>分母（吞吐）</b>，所以<b>成本是乘以峰谷比</b>：" +
+         "峰谷比 3× 就是每百万 token 贵 3 倍，因为空闲的那些小时照样付钱。" +
+         "<b>千万别把成本除以峰谷比</b>——那会算出「机器越闲越便宜」。" +
+         "这一跳通常比任何引擎调参都大（见 W8）。" }
+  ];
+
+  var out = document.getElementById("out"), qEl = document.getElementById("q"),
+      chEl = document.getElementById("ch"), cntEl = document.getElementById("count");
+
+  function chFile(n) {
+    var t = (window.TOC && window.TOC.chapters) || [];
+    for (var i = 0; i < t.length; i++) if (t[i].n === n) return t[i].file || "";
+    return "";
+  }
+
+  var chs = {};
+  F.forEach(function (x) { chs[x.ch] = 1; });
+  Object.keys(chs).sort().forEach(function (n) {
+    var o = document.createElement("option");
+    o.value = n; o.textContent = "第 " + n + " 章";
+    chEl.appendChild(o);
+  });
+
+  function stripTags(s) {
+    return String(s || "").replace(/<[^>]+>/g, " ");
+  }
+
+  function render() {
+    var q = qEl.value.trim().toLowerCase(), ch = chEl.value;
+    var list = F.filter(function (x) {
+      if (ch && x.ch !== ch) return false;
+      if (!q) return true;
+      /* 剥离 HTML 标签并拼入出处文字，避免搜 "code" 误中 <code>，同时确保能按论文名/出处搜到（P2 打磨） */
+      var srcText = (x.src || []).map(function (s) { return s[0]; }).join(" ");
+      var hay = stripTags(x.name + " " + x.f + " " + x.ex + " " + x.pre + " " + srcText).toLowerCase();
+      return hay.indexOf(q) >= 0;
+    });
+    cntEl.textContent = list.length + " / " + F.length + " 条";
+    if (!list.length) { out.innerHTML = "<p>没有匹配的式子。</p>"; return; }
+
+    var byCh = {}, order = [];
+    list.forEach(function (x) {
+      if (!byCh[x.ch]) { byCh[x.ch] = []; order.push(x.ch); }
+      byCh[x.ch].push(x);
+    });
+    /* F[] 是按主题攒的（00, 03, 03, 03, 02, 02…），不排序的话首屏就是
+       「第 00 章 → 第 03 章 → 第 02 章 → 第 01 章」。上面那句 sort 只排了下拉框。 */
+    order.sort();
+
+    out.innerHTML = order.map(function (c) {
+      var f = chFile(c);
+      return '<div class="gloss-g"><h3>第 ' + c + " 章" +
+        (f ? ' <a style="font:500 .78rem/1 var(--font-m);margin-left:.6rem" href="' + f + '">回到本章 →</a>' : "") +
+        "</h3>" + byCh[c].map(function (x) {
+          var bodyHref = f ? f + "#" + x.sec : "";
+          var hasBody = false;
+          var links = x.src.map(function (s) {
+            if (bodyHref && s[1] === bodyHref) hasBody = true;
+            return '<a href="' + s[1] + '">' + s[0] + "</a>";
+          }).join("");
+          return '<div class="gloss-i">' +
+            '<div class="gloss-t">' + x.name + "</div>" +
+            '<div class="calc" style="margin:.5rem 0">' + x.f + "</div>" +
+            '<p class="gloss-d"><b>算例：</b>' + x.ex + "</p>" +
+            '<p class="gloss-w"><b>前提与坑：</b>' + x.pre + "</p>" +
+            '<div class="gloss-m">' + links +
+              (bodyHref && !hasBody ? '<a href="' + bodyHref + '">正文 →</a>' : "") + "</div>" +
+          "</div>";
+        }).join("") + "</div>";
+    }).join("");
+  }
+
+  qEl.addEventListener("input", render);
+  chEl.addEventListener("change", render);
+  render();
+})();
+</script>
+</body>
+</html>

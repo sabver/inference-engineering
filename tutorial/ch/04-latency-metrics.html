@@ -1,0 +1,461 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>第 04 章 · 延迟指标学</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../app/tutorial.css">
+</head>
+<body>
+<nav id="site-nav"></nav>
+
+<main class="chapter wrap" data-ch="04">
+
+<header class="ch-head">
+  <p class="ch-kicker">第 04 章</p>
+  <h1>延迟指标学</h1>
+  <p class="ch-question">本章回答：「快」有四五种互相冲突的意思，你的产品要的是哪一种？</p>
+</header>
+
+<section class="s-basis" id="s-basis">
+  <h2>本章依据</h2>
+  <ul>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fllm-inference-basics%2Fllm-inference-metrics.md&amp;sec=Latency">Handbook · 推理指标</a> —— 四个延迟量的<b>定义和公式</b>以它为准；分位数、吞吐、goodput 也在同一篇</li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fllm-performance-benchmarks.md&amp;sec=What%20metrics%20should%20you%20benchmark">Handbook · 性能压测</a> —— 怎么测、报告里该写哪些参数</li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fapplied-inference.md&amp;sec=Visualizing%20the%20Latency%20Throughput%20Tradeoff">Scaling Book · 延迟吞吐权衡图</a> —— 图 4-3 的画法和定量版本来自这一节</li>
+    <li><a href="../../papers/03-serving-scheduling/distserve-pd-disaggregation.pdf#page=2">DistServe</a>（2024）—— goodput 的定义、按应用分的 TTFT/TPOT 指标（表 1 第 9 页）</li>
+    <li><a href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=1">Sarathi-Serve</a>（2024）—— 吞吐与尾延迟的权衡，P99 的实测曲线（图 1 第 1 页、表 2 与表 3 第 10 页）</li>
+    <li><a href="../../papers/03-serving-scheduling/orca-continuous-batching.pdf#page=5">Orca</a>（2022）—— 排队延迟从哪来（§3 第 5 页）</li>
+  </ul>
+  <p class="basis-note">本章有 <b>3</b> 处 <code>[判断]</code>，均已标出。标 <code>[源]</code> 的句子都带页码或节名，点开能直接核到那一页。</p>
+</section>
+
+<section class="s-scene" id="s-scene">
+  <h2>两个人都说自己的服务「更快」</h2>
+  <p>同一个模型、同一张卡，两套配置：</p>
+  <div class="calc">
+    配置 A：首字 0.4 s，逐字 18 ms，单卡每秒 420 token<br>
+    配置 B：首字 1.9 s，逐字 24 ms，单卡每秒 <b>1680 token</b>
+  </div>
+  <p>A 的负责人说"我的延迟低一半还多"，B 的负责人说"我的吞吐是你四倍，成本只有你四分之一"。<b>两个人都没说谎。</b></p>
+
+  <p>而且这场争论里<b>有一半是假的</b>。先问一个问题：18 ms 和 24 ms，人能分辨吗？</p>
+
+  <div class="calc">
+    人的正常阅读速度 ≈ <b>250 词/分钟</b> <a class="mk mk-src" href="../../papers/03-serving-scheduling/distserve-pd-disaggregation.pdf#page=2">[源 DistServe §1 p.2]</a><br>
+    DistServe 据此给聊天场景设的 TPOT 指标 = <b>0.1 s/token</b>，<br>
+    论文明说这个值"<b>已经快于正常人的阅读速度</b>" <a class="mk mk-src" href="../../papers/03-serving-scheduling/distserve-pd-disaggregation.pdf#page=9">[源 DistServe §6.1 p.9]</a><br><br>
+    → 配置 A 的 18 ms 比这条线还快 <b>5.6 倍</b><br>
+    → 配置 B 的 24 ms 比这条线还快 <b>4.2 倍</b> <a class="mk mk-calc">[算]</a>
+  </div>
+
+  <p>也就是说：<b>两套配置的逐字速度都远在人类阅读速度之上</b>，而且都快出好几倍。一个在读字的人，根本感觉不到 18 ms 和 24 ms 的区别——这 6 ms 的差距全部落在人的分辨阈值之下。</p>
+
+  <p>两人真正的差别只剩一个：<b>首字从 0.4 s 变成 1.9 s</b>。那 1.5 秒是用户盯着空白屏幕的时间，这个他一定感觉得到。</p>
+
+  <p>所以这件事没法靠吵架解决——得先把"快"拆成几个互不相同的量，看清哪一个真的碰得到用户，再决定自己要哪一个。</p>
+</section>
+
+<section class="s-mech" id="s-mech">
+  <h2>一次请求的时间轴</h2>
+
+  <figure class="fig" id="fig-04-1">
+  <div class="fig-scroll">
+  <svg viewBox="0 0 720 270" role="img" aria-label="一次流式请求的时间轴，标出首字延迟、逐字间隔和端到端耗时">
+    <line x1="40" y1="120" x2="690" y2="120" stroke="var(--fig-line)" stroke-width="2"/>
+
+    <circle cx="40" cy="120" r="6" fill="var(--fig-ink)"/>
+    <text x="40" y="104" text-anchor="middle" font-size="11" fill="var(--fig-muted)">请求发出</text>
+
+    <rect x="46" y="108" width="54" height="24" rx="4" fill="var(--fig-muted)" opacity="0.25"/>
+    <text x="73" y="156" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">排队</text>
+
+    <rect x="100" y="108" width="150" height="24" rx="4" fill="var(--fig-a)" opacity="0.4"/>
+    <text x="175" y="156" text-anchor="middle" font-size="10.5" fill="var(--fig-a)">prefill</text>
+
+    <g>
+      <rect x="256" y="108" width="40" height="24" rx="4" fill="var(--fig-b)" opacity="0.4"/>
+      <rect x="302" y="108" width="40" height="24" rx="4" fill="var(--fig-b)" opacity="0.4"/>
+      <rect x="348" y="108" width="40" height="24" rx="4" fill="var(--fig-b)" opacity="0.4"/>
+      <rect x="394" y="108" width="40" height="24" rx="4" fill="var(--fig-b)" opacity="0.4"/>
+      <text x="470" y="124" font-size="11" fill="var(--fig-muted)">…</text>
+      <rect x="500" y="108" width="40" height="24" rx="4" fill="var(--fig-b)" opacity="0.4"/>
+    </g>
+    <text x="398" y="156" text-anchor="middle" font-size="10.5" fill="var(--fig-b)">decode 每步吐一个 token</text>
+
+    <circle cx="540" cy="120" r="6" fill="var(--fig-ink)"/>
+    <text x="560" y="104" font-size="11" fill="var(--fig-muted)">最后一个 token</text>
+
+    <line x1="40" y1="74" x2="256" y2="74" stroke="var(--fig-a)" stroke-width="2"/>
+    <line x1="40" y1="68" x2="40" y2="80" stroke="var(--fig-a)" stroke-width="2"/>
+    <line x1="256" y1="68" x2="256" y2="80" stroke="var(--fig-a)" stroke-width="2"/>
+    <text x="148" y="62" text-anchor="middle" font-size="12.5" fill="var(--fig-a)">TTFT　首字延迟</text>
+
+    <line x1="256" y1="188" x2="302" y2="188" stroke="var(--fig-b)" stroke-width="2"/>
+    <line x1="256" y1="182" x2="256" y2="194" stroke="var(--fig-b)" stroke-width="2"/>
+    <line x1="302" y1="182" x2="302" y2="194" stroke="var(--fig-b)" stroke-width="2"/>
+    <text x="279" y="208" text-anchor="middle" font-size="12" fill="var(--fig-b)">ITL</text>
+    <text x="279" y="224" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">单次间隔</text>
+
+    <line x1="40" y1="246" x2="540" y2="246" stroke="var(--fig-c)" stroke-width="2"/>
+    <line x1="40" y1="240" x2="40" y2="252" stroke="var(--fig-c)" stroke-width="2"/>
+    <line x1="540" y1="240" x2="540" y2="252" stroke="var(--fig-c)" stroke-width="2"/>
+    <text x="290" y="266" text-anchor="middle" font-size="12.5" fill="var(--fig-c)">E2E　端到端：用户真正等待的全部时间</text>
+
+    <text x="560" y="190" font-size="11.5" fill="var(--fig-muted)">TPOT = 所有 ITL 的平均</text>
+  </svg>
+  </div>
+  <figcaption>
+    <b>图 4-1</b> 一次流式请求的时间轴分解
+    <span class="fig-read">这张图在说：「快」至少有四个落点，优化其中一个常常让另一个变差。</span>
+  </figcaption>
+  </figure>
+
+  <p>四个量，各管一件事。定义和公式都以 Handbook 那一节为准 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fllm-inference-basics%2Fllm-inference-metrics.md&amp;sec=Latency">[源 Handbook · 推理指标 §Latency]</a>：</p>
+  <ul>
+    <li><b>TTFT</b>（首字延迟）—— 用户盯着空白屏幕的时间。它由<b>两段</b>组成：排队延迟 + prefill 的执行时间 <a class="mk mk-src" href="../../papers/03-serving-scheduling/distserve-pd-disaggregation.pdf#page=3">[源 DistServe §2.2 p.3 脚注 3]</a>。两段的区别很重要——第一段靠调度解决，第二段靠算力解决</li>
+    <li><b>ITL</b>（逐字间隔）—— 相邻两个 token 之间的那一次间隔。<b>单次值</b>，会抖</li>
+    <li><b>TPOT</b>（每 token 耗时）—— 公式是 <code>(E2E − TTFT) / (输出 token 数 − 1)</code>。决定文字"流出来"的速度</li>
+    <li><b>E2E</b>（端到端）—— 全部等待时间 = TTFT + TPOT × (输出 token 数 − 1)。<b>乘数是 decode 阶段生成的 token 数</b>，不是输出总数——第一个 token 由 prefill 产出，已经算在 TTFT 里了；这也正是上一条 TPOT 分母写 (N − 1) 的原因，<b>两式必须互为反解</b> <a class="mk mk-src" href="../../papers/03-serving-scheduling/distserve-pd-disaggregation.pdf#page=2">[源 DistServe §1 p.2 脚注 1]</a></li>
+  </ul>
+
+  <p>还有一个不在时间轴上的量：<b>吞吐</b>，单位时间内整台机器吐出的 token 总数。它关心的是机器，不是某一个用户。</p>
+
+  <p>这里有个<b>读压测报告时一定会踩的坑</b>：ITL 和 TPOT 在<b>单条请求上完全相等</b>（TPOT 就是这条请求所有 ITL 的平均），所以很多地方把两个词混着用。但<b>跨多条请求求平均时，两者不是一回事</b> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fllm-inference-basics%2Fllm-inference-metrics.md&amp;sec=Latency">[源 Handbook 同节，多请求平均那两条公式]</a>：</p>
+
+  <div class="calc">
+    平均 TPOT = 各条请求的 TPOT 相加 ÷ 请求数　→ <b>按请求加权</b><br>
+    平均 ITL　= 所有 ITL 相加 ÷ 所有 token 数　　→ <b>按 token 加权</b>
+  </div>
+
+  <p>差别在于：按 token 加权时，<b>输出长的请求话语权更大</b>。所以看到两套系统的"平均逐字延迟"对不上，先去查人家算的是哪一个——按请求加权适合比较单请求体验，按 token 加权更能反映整机的稳定吐字速度。</p>
+
+  <aside class="misconception">
+    <h3>一处需要修正的说法</h3>
+    <p>第 1 章说过"提示词越长，首字越慢"。<b>注意它不是线性的</b>：prefill 的工作量是<b>超线性</b>地随并行处理的 token 数增长的 <a class="mk mk-src" href="../../papers/03-serving-scheduling/distserve-pd-disaggregation.pdf#page=3">[源 DistServe §2.1 p.3]</a>——线性的那部分来自各层的矩阵乘，而注意力那部分是<b>平方</b>的（第 1 章图里重算历史那段讲的就是它）。</p>
+    <p>为什么平时还是能当线性用？因为在几百到几千 token 这段，矩阵乘的那一项数值上压倒注意力那一项，曲线看着就是直的。但<b>提示词进入上万 token 后，注意力这项会抬头</b>，TTFT 涨得比你按线性外推的更快。所以"把提示词从 2k 加到 20k，首字慢十倍"这种外推是<b>偏乐观</b>的 <a class="mk mk-judge">[判断]</a>。</p>
+  </aside>
+
+  <aside class="misconception">
+    <h3>常见误解</h3>
+    <p><b>很多人以为</b>把 TPOT 压到极低就是好服务。<b>其实</b>当文字流出速度超过人的阅读速度，再快用户也感觉不到。<b>因为</b>阅读是有上限的。这不只是直觉，DistServe 的原话是：TPOT "<b>只在它还不如人的阅读速度快的时候才重要</b>"，而人的阅读速度约 250 词/分钟 <a class="mk mk-src" href="../../papers/03-serving-scheduling/distserve-pd-disaggregation.pdf#page=2">[源 DistServe §1 p.2]</a>。越过这条线之后，继续压低 TPOT 只是在烧钱——这时候该把余量换成吞吐，去服务更多人。</p>
+    <p><b>很多人以为</b>平均延迟能代表用户体验。<b>其实</b>用户记住的是最慢的那几次。<b>因为</b>一个用户一天发二十次请求，只要有一次卡了十秒，他对这个产品的印象就是"有时候会卡"——而这一次在平均值里几乎看不见。Handbook 把三个统计量的分工说得很干脆：<b>均值用来看趋势，中位数代表大多数人的体验，p99 才是会决定产品生死的那一段</b> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fllm-inference-basics%2Fllm-inference-metrics.md&amp;sec=Understanding%20mean">[源 Handbook §均值、中位数与 P99]</a>。</p>
+  </aside>
+</section>
+
+<section class="s-quant" id="s-quant">
+  <h2>为什么必须看 p99</h2>
+
+  <figure class="fig" id="fig-04-2">
+  <svg viewBox="0 0 720 300" role="img" aria-label="延迟分布长尾：均值和中位数接近，p99 远在右侧">
+    <line x1="70" y1="240" x2="690" y2="240" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <text x="380" y="292" text-anchor="middle" font-size="13" fill="var(--fig-muted)">单次请求的延迟</text>
+    <text x="24" y="150" font-size="13" fill="var(--fig-muted)" transform="rotate(-90 24 150)" text-anchor="middle">出现次数</text>
+
+    <path d="M70,240 Q120,236 150,180 Q175,110 200,70 Q225,110 260,160 Q320,215 420,232 Q520,238 620,239 L690,240"
+          fill="var(--fig-a)" opacity="0.18" stroke="var(--fig-a)" stroke-width="2.5"/>
+
+    <line x1="200" y1="70" x2="200" y2="240" stroke="var(--fig-muted)" stroke-width="1.4" stroke-dasharray="3 3"/>
+    <text x="200" y="58" text-anchor="middle" font-size="11" fill="var(--fig-muted)">众数（最常见的那一次）</text>
+
+    <line x1="218" y1="97" x2="218" y2="240" stroke="var(--fig-good)" stroke-width="2"/>
+    <text x="224" y="90" font-size="12" fill="var(--fig-good)">p50　0.9 s</text>
+
+    <line x1="245" y1="130" x2="245" y2="240" stroke="var(--fig-c)" stroke-width="2" stroke-dasharray="4 3"/>
+    <text x="268" y="122" font-size="12" fill="var(--fig-c)">均值 1.2 s</text>
+
+    <line x1="560" y1="200" x2="560" y2="240" stroke="var(--fig-bad)" stroke-width="2"/>
+    <text x="560" y="190" text-anchor="middle" font-size="12" fill="var(--fig-bad)">p99　7.4 s</text>
+
+    <text x="300" y="268" font-size="11.5" fill="var(--fig-muted)">尾部很扁，看着没几个请求——但每一百次里就有一次落在这里</text>
+    <text x="70" y="22" font-size="12.5" fill="var(--fig-ink)">均值只比 p50 大三分之一，p99 却是 p50 的八倍</text>
+  </svg>
+  <figcaption>
+    <b>图 4-2</b> 延迟分布的长尾
+    <span class="fig-read"><b>三条竖线的先后顺序本身就是结论</b>：右偏分布里永远是「众数 &lt; 中位数 &lt; 均值」，而 p99 远在它们右边。这张图在说：均值看着很健康的服务，每一百次请求里仍然可能有一次慢到用户想换产品。</span>
+  </figcaption>
+  </figure>
+
+  <p>这不是理论担忧，算一下就知道有多要命。假设单次请求落在尾部的概率是 1%：</p>
+
+  <div class="calc">
+    一个页面要发 <b>5</b> 次请求才能渲染完<br>
+    全部不踩尾部的概率 = 0.99⁵ ≈ 0.951<br>
+    → <b>约 5% 的页面会卡</b> <a class="mk mk-calc">[算]</a><br><br>
+    一个用户一天用 <b>50</b> 次<br>
+    一天都没踩到的概率 = 0.99⁵⁰ ≈ 0.605<br>
+    → <b>约 40% 的用户每天至少遇到一次</b> <a class="mk mk-calc">[算]</a>
+  </div>
+
+  <p><b>1% 的尾部，换算到用户感受是四成。</b>这就是为什么服务等级目标（SLO）写的是<b>分位数</b>，不是平均值。两篇论文的实际写法可以直接拿来对照：</p>
+
+  <div class="calc">
+    DistServe 的指标全部按 <b>P90</b> 报，达标线是"<b>90% 的请求满足 SLO</b>" <a class="mk mk-src" href="../../papers/03-serving-scheduling/distserve-pd-disaggregation.pdf#page=2">[源 DistServe §1 图 1 p.2]</a><br>
+    Sarathi-Serve 的 SLO 表直接写成 <b>P99 的逐字间隔</b>：<br>
+    　Mistral-7B 宽松 0.5 s / 严格 0.1 s　　Yi-34B 宽松 1 s / 严格 0.2 s <a class="mk mk-src" href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=10">[源 Sarathi-Serve 表 3 p.10]</a>
+  </div>
+
+  <p>注意这两张表里<b>没有一个"平均"</b>。它们也顺手回答了"分位数该取多少"：p90 到 p99 都有人用，<b>模型越大、执行时间越长，这条线就定得越松</b>。</p>
+
+  <p>尾部到底有多凶，Sarathi-Serve 量过一次：Yi-34B 跑在两张 A100 上、喂 arxiv 摘要的真实请求，<b>负载从 0.55 涨到 1.0 QPS，P99 逐字间隔就爬到约 1 秒</b>；他们还抓到 vLLM 里<b>一次持续好几秒的"生成卡顿"</b>——这几秒里用户那边一个字都不出 <a class="mk mk-src" href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=1">[源 Sarathi-Serve 图 1 p.1]</a>。</p>
+
+  <p>拿这个跟图 4-2 比一下：图里 p99 是 p50 的八倍，<b>已经算客气了</b>。真实系统在负载压上来的时候，尾部和正常值能差到几十倍。</p>
+
+  <p>尾部从哪来？两个来源，论文都指认得很清楚：</p>
+  <ul>
+    <li><b>长请求挤占。</b>prefill 的耗时取决于提示词长度，<b>可以任意长</b>；调度器一旦让它插进来，正在吐字的那些请求就被迫停下等它 <a class="mk mk-src" href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=2">[源 Sarathi-Serve §1 p.2]</a></li>
+    <li><b>排队。</b>按请求成批的系统里，<b>新来的请求必须等当前这一批全部做完</b>才能进去；而且先做完的那条也不能提前返回，要陪着最慢的一起等 <a class="mk mk-src" href="../../papers/03-serving-scheduling/orca-continuous-batching.pdf#page=5">[源 Orca §3 C1 p.5]</a></li>
+  </ul>
+  <p>这两个正是第 9 章要处理的。</p>
+</section>
+
+<section class="s-tradeoff" id="s-tradeoff">
+  <h2>延迟和吞吐的前沿</h2>
+
+  <p>第 2 章说"加批几乎免费"，第 3 章说"显存先到顶"。现在加上第三个约束：<b>加批会把延迟推高</b>。三者放在一起，就是这张图。</p>
+
+  <p>这个权衡有多陡？scaling-book 为 LLaMA 3-70B（int8 权重、16 路张量并行、TPU v5e 4×4）扫了一遍批大小，结论是：</p>
+
+  <div class="calc">
+    <b>单 token 延迟翻一倍，换来单 token 成本降到约百分之一</b> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fapplied-inference.md&amp;sec=Visualizing%20the%20Latency%20Throughput%20Tradeoff">[源 Scaling Book · 延迟吞吐权衡图]</a><br>
+    同一条曲线上，延迟从小批的 <b>5.5 ms</b> 一直到大批的 <b>20 ms</b> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fapplied-inference.md&amp;sec=Visualizing%20the%20Latency%20Throughput%20Tradeoff">[源 Scaling Book · 延迟吞吐权衡图]</a>
+  </div>
+
+  <p>这个数值比大多数人的直觉夸张得多。它的含义是：<b>曲线最左端那个"延迟最好看"的配置，成本可能是甜区的几十倍。</b>所以"我们延迟优先"如果不附带一句成本代价，基本等于没说。</p>
+
+  <figure class="fig" id="fig-04-3">
+  <svg viewBox="0 0 720 360" role="img" aria-label="吞吐与单用户延迟的前沿曲线，不同产品选在不同位置">
+    <line x1="80" y1="290" x2="690" y2="290" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <line x1="80" y1="40" x2="80" y2="290" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <text x="385" y="332" text-anchor="middle" font-size="13" fill="var(--fig-muted)">单卡吞吐 token/s</text>
+    <text x="24" y="165" font-size="13" fill="var(--fig-muted)" transform="rotate(-90 24 165)" text-anchor="middle">单用户逐字间隔 ms</text>
+
+    <g font-size="11" fill="var(--fig-muted)">
+      <text x="80" y="308" text-anchor="middle">0</text>
+      <text x="230" y="308" text-anchor="middle">500</text>
+      <text x="380" y="308" text-anchor="middle">1000</text>
+      <text x="530" y="308" text-anchor="middle">1500</text>
+      <text x="680" y="308" text-anchor="middle">2000</text>
+      <text x="72" y="294" text-anchor="end">0</text>
+      <text x="72" y="230" text-anchor="end">20</text>
+      <text x="72" y="160" text-anchor="end">40</text>
+      <text x="72" y="90" text-anchor="end">60</text>
+    </g>
+
+    <path d="M100,250 C250,244 400,232 500,210 C570,190 610,140 630,60"
+          fill="none" stroke="var(--fig-a)" stroke-width="3"/>
+
+    <circle cx="140" cy="248" r="6" fill="var(--fig-b)"/>
+    <text x="146" y="210" font-size="11.5" fill="var(--fig-b)">配置 A：批小</text>
+    <text x="146" y="226" font-size="10.5" fill="var(--fig-muted)">延迟好看，卡大半闲着</text>
+
+    <circle cx="500" cy="210" r="6" fill="var(--fig-good)"/>
+    <text x="396" y="186" font-size="11.5" fill="var(--fig-good)">配置 B：甜区</text>
+    <text x="330" y="202" font-size="10.5" fill="var(--fig-muted)">吞吐涨了三倍，逐字只慢几毫秒</text>
+
+    <circle cx="625" cy="78" r="6" fill="var(--fig-bad)"/>
+    <text x="596" y="82" text-anchor="end" font-size="11.5" fill="var(--fig-bad)">再往右：吞吐几乎不涨，延迟陡升</text>
+
+    <path d="M500,210 L630,60" stroke="var(--fig-bad)" stroke-width="2" stroke-dasharray="5 4" fill="none"/>
+    <text x="90" y="40" font-size="12.5" fill="var(--fig-ink)">曲线下方是做不到的，上方是浪费——你只能在曲线上挑一个点</text>
+    <text x="90" y="60" font-size="11.5" fill="var(--fig-muted)">往哪挑，由产品决定，不由技术决定</text>
+  </svg>
+  <figcaption>
+    <b>图 4-3</b> 延迟与吞吐的前沿
+    <span class="fig-read">这张图在说：开头那两个人都没说谎，他们只是站在同一条曲线的不同位置上。</span>
+  </figcaption>
+  </figure>
+
+  <p>曲线的拐弯处就是甜区：<b>吞吐已经涨得差不多，延迟还没开始陡升</b>。超过它，每多榨一点吞吐都要用成倍的延迟去换。</p>
+
+  <p class="basis-note">说明：图 4-3 画的是<b>形状，不是实测数据</b>，轴上的数字只为了让形状可读。Sarathi-Serve 画同一个权衡时也在图注里专门声明"此图为示意，实际数值取决于模型和负载" <a class="mk mk-src" href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=2">[源 Sarathi-Serve 图 2 p.2]</a>。要拿到<b>你那张卡</b>的真实曲线，只能自己扫一遍批大小——这正是本章实验要做的事。</p>
+
+  <p>还有一件图里画不出来的事：<b>这条曲线会随上下文长度整体移动</b>。scaling-book 的实测是，序列长度一旦超过 2048，<b>每步花在搬 KV 缓存上的时间就超过了花在算术上的时间</b>；上下文再长，KV 的搬运量会先把显存顶满，大批根本摆不下，曲线右半段直接被砍掉 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fapplied-inference.md&amp;sec=Visualizing%20the%20Latency%20Throughput%20Tradeoff">[源 Scaling Book 同节]</a>。所以同一台机器上，<b>长上下文业务的甜区比短上下文的靠左</b>——这是第 10 章要专门处理的。</p>
+
+  <aside class="decision">
+    <h3>你的产品该站在哪</h3>
+    <p>这件事不用凭感觉。DistServe 为三类真实应用定了 TTFT 和 TPOT 的指标，把数字摆出来就能看出每类产品的形状 <a class="mk mk-src" href="../../papers/03-serving-scheduling/distserve-pd-disaggregation.pdf#page=9">[源 DistServe 表 1 p.9]</a>：</p>
+    <div class="calc">
+      　　　　　　　　　　　　　TTFT　　　TPOT<br>
+      代码补全（OPT-66B）　　<b>0.125 s</b>　　0.2 s<br>
+      聊天（OPT-13B）　　　　0.25 s　　0.1 s<br>
+      聊天（OPT-175B）　　　　4.0 s　　0.2 s<br>
+      长文摘要（OPT-66B）　　<b>15 s</b>　　　0.15 s
+    </div>
+    <p>这张表里藏着本章最该记住的一个比例：</p>
+    <div class="calc">
+      TTFT 指标跨度：0.125 s → 15 s，<b>相差 120 倍</b><br>
+      TPOT 指标跨度：0.1 s → 0.2 s，<b>只差 2 倍</b> <a class="mk mk-calc">[算]</a>
+    </div>
+    <p>换句话说，<b>产品之间真正在变的是 TTFT，TPOT 基本被钉死在阅读速度附近</b>——四个 TPOT 值全部落在 0.1～0.2 s，而这正好是人类阅读速度那一档。这解释了为什么本章开头那场争论里，18 ms 对 24 ms 根本不是争论点。</p>
+    <ul>
+      <li><b>代码补全</b> —— TTFT 要求<b>比聊天还严</b>（0.125 s，表里最紧的一个）。因为它是贴着手指工作的助手，首字一慢，人就自己把代码写完了。<b>最左</b></li>
+      <li><b>对话</b> —— 人在等着看字。TTFT 要低，TPOT 只要快过阅读速度即可。注意同一类产品<b>模型越大，指标就得放松</b>（13B 要 0.25 s，175B 放到 4 s）。<b>偏左</b></li>
+      <li><b>长文摘要、长文生成</b> —— 形状和聊天<b>正好相反</b>：TTFT 可以松到 15 s（输入本来就长，用户也知道要等），但 TPOT 要求比聊天的 175B 还严。<b>靠右，但不能靠 TPOT 去换</b></li>
+      <li><b>智能体、工具调用</b> —— 没人看中间过程，但一步接一步。E2E 才是关键，TTFT 和 TPOT 都只是它的组成部分 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fllm-inference-basics%2Fllm-inference-metrics.md&amp;sec=Latency%20vs.%20throughput%20tradeoffs">[源 Handbook §延迟与吞吐的权衡 · 用例表]</a>。<b>偏中</b></li>
+      <li><b>批量处理、离线标注</b> —— 没人在等。只看吞吐和每 token 成本 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fllm-inference-basics%2Fllm-inference-metrics.md&amp;sec=Latency%20vs.%20throughput%20tradeoffs">[源 Handbook §延迟与吞吐的权衡 · 用例表]</a>。<b>尽量靠右</b></li>
+      <li><b>语音</b> —— 有硬实时约束，慢了就是卡顿，而且指标要重新定义（第 14 章）。<b>最左，且另有一套标准</b></li>
+    </ul>
+    <p class="basis-note">表里的绝对数字是 DistServe 为自己的实验定的（论文说明"目前还没有公开的 SLO 标准，这些值按各应用的服务目标凭经验设定"），别当成业界标准照搬。<b>该搬的是形状</b>：哪个量紧、哪个量松、以及两者的比例。</p>
+  </aside>
+</section>
+
+<section class="s-limits" id="s-limits">
+  <h2>光看延迟会骗你</h2>
+
+  <p>一个服务可以通过<b>拒绝服务</b>来让延迟变好看：把并发限死，多余的请求直接拒掉，剩下的当然都很快。所以延迟必须和<b>能接多少</b>一起看。</p>
+
+  <figure class="fig" id="fig-04-4">
+  <svg viewBox="0 0 776 260" role="img" aria-label="goodput 只统计满足 SLO 的请求，负载过高时会掉头向下">
+    <line x1="80" y1="210" x2="690" y2="210" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <line x1="80" y1="36" x2="80" y2="210" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <text x="385" y="248" text-anchor="middle" font-size="13" fill="var(--fig-muted)">进来的请求速率</text>
+    <text x="26" y="123" font-size="12.5" fill="var(--fig-muted)" transform="rotate(-90 26 123)" text-anchor="middle">完成速率</text>
+
+    <path d="M80,208 L380,80 L690,60" fill="none" stroke="var(--fig-muted)" stroke-width="2" stroke-dasharray="6 4"/>
+    <text x="560" y="52" font-size="11.5" fill="var(--fig-muted)">原始吞吐：一直在涨</text>
+
+    <path d="M80,208 L380,80 C450,96 540,170 690,200" fill="none" stroke="var(--fig-good)" stroke-width="3"/>
+    <text x="420" y="130" font-size="12" fill="var(--fig-good)">goodput：只算满足 SLO 的那些</text>
+
+    <circle cx="380" cy="80" r="6" fill="var(--fig-c)"/>
+    <line x1="380" y1="80" x2="380" y2="210" stroke="var(--fig-c)" stroke-width="1.5" stroke-dasharray="4 4"/>
+    <text x="380" y="64" text-anchor="middle" font-size="12" fill="var(--fig-c)">真实容量在这里</text>
+
+    <text x="470" y="196" font-size="11.5" fill="var(--fig-bad)">这一段：请求都"完成"了，但全都超时，对用户等于没完成</text>
+  </svg>
+  <figcaption>
+    <b>图 4-4</b> goodput 与原始吞吐
+    <span class="fig-read">这张图在说：只看吞吐会以为系统还能扛，goodput 会告诉你真实容量早就到顶了。</span>
+  </figcaption>
+  </figure>
+
+  <p><b>goodput</b> = 单位时间内<b>满足 SLO</b>的请求数 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fllm-inference-basics%2Fllm-inference-metrics.md&amp;sec=Goodput">[源 Handbook §Goodput]</a>。严格一点的说法是 DistServe 给的：<b>在达标率目标（比如 90%）仍然成立的前提下，每张卡能承受的最大请求速率</b> <a class="mk mk-src" href="../../papers/03-serving-scheduling/distserve-pd-disaggregation.pdf#page=2">[源 DistServe §1 与图 1 p.2]</a>。它是容量规划真正该用的指标（第 13 章会拿它算成本）。</p>
+
+  <p>这个指标有<b>两个名字</b>，看论文时会撞上：Sarathi-Serve 管它叫 <b>Capacity</b>，定义是"在满足给定延迟目标的前提下，系统能撑住的最大请求速率"，理由写得很直白——"容量越高，服务成本越低" <a class="mk mk-src" href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=4">[源 Sarathi-Serve §2 p.4]</a>。两个团队各自起名，量的是同一件事。</p>
+
+  <p>goodput 和原始吞吐能差多远？DistServe 在一张 A100 上跑 13B 模型（输入 512、输出 64）量过：</p>
+
+  <div class="calc">
+    prefill 和 decode 挤在一起跑：goodput ≈ <b>1.6 请求/秒</b><br>
+    只跑 prefill：<b>5.6</b>　　只跑 decode：<b>10</b> <a class="mk mk-src" href="../../papers/03-serving-scheduling/distserve-pd-disaggregation.pdf#page=2">[源 DistServe §1 与图 1 p.2]</a><br>
+    → 同一张卡，<b>两个阶段混着跑，比单跑任一个阶段都差好几倍</b>
+  </div>
+
+  <p>原因在于 <b>goodput 由 TTFT 和 TPOT 里<em>更紧的那一个</em>卡住</b>。混着跑的时候，prefill 把 decode 的 TPOT 拖坏，decode 又把 prefill 的 TTFT 拖坏，两头都不达标，于是真实容量塌到两者之下。这是第 12 章讲 prefill/decode 分离的出发点（第 13 章讲的是它上面一层：路由、扩容与成本）。</p>
+
+  <p>其他几个容易被骗的地方：</p>
+  <ul>
+    <li><b>压测用的提示词长度要贴近真实。</b>TTFT 随提示词增长，用 50 token 测出来的数字对 2000 token 的业务毫无意义。真实负载差多少？DistServe 用的三个真实数据集，平均输入长度分别是 <b>171 / 755 / 1738 token</b>——<b>光是"真实"这两个字内部就差十倍</b> <a class="mk mk-src" href="../../papers/03-serving-scheduling/distserve-pd-disaggregation.pdf#page=9">[源 DistServe 图 7 p.9]</a></li>
+    <li><b>压测要混合长短请求。</b>真实请求的长度分布<b>非常散</b>：Sarathi-Serve 用的两个线上 trace，提示词中位数 1730 和 7059，而 <b>P90 分别是 5696 和 12985</b>——<b>最长那一成是中位数的三倍多</b> <a class="mk mk-src" href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=10">[源 Sarathi-Serve 表 2 p.10]</a>。全是等长请求的压测不会产生这种挤占，因此给出的 p99 偏乐观 <a class="mk mk-judge">[判断]</a></li>
+    <li><b>客户端和网络也在时间轴上。</b>服务端 TTFT 0.4 s，用户感受到的可能是 0.8 s。Handbook 在压测模板里专门提醒：衡量流式体验，<b>"用户实际看到的 token 速率"比模型的原始输出速率更合适</b> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fllm-performance-benchmarks.md&amp;sec=How%20to%20create%20good">[源 Handbook §怎么写好压测 · 模板下方提示]</a>。端到端要从客户端量（第 13 章）</li>
+    <li><b>预热会污染第一批数据。</b>首次请求要触发编译和缓存分配，扔掉前几条再统计 <a class="mk mk-judge">[判断]</a></li>
+  </ul>
+  <p class="basis-note">最后这条<b>没有找到一手出处</b>，手上这几篇论文和 Handbook 都没讨论预热对压测数字的影响，所以它只是经验，标成 <code>[判断]</code>。前三条都能点开核到页。</p>
+</section>
+
+<section class="s-lab" id="s-lab">
+  <h2>动手：测出你自己的前沿曲线</h2>
+  <div class="lab-meta">
+    <span class="plat">本地或 Colab</span><span>约 1 小时</span>
+  </div>
+  <p>动手前先过一遍 <a href="E-cloud-setup.html">附录 E · 云环境搭建</a>——选卡、建 pod、参数默认值的核对状态都在那里。</p>
+
+  <div class="track">
+    <h3>纯算轨 <em>先做这个</em></h3>
+    <p>用第 1 章的模型，手推一条曲线：假设 TTFT 和批大小无关、TPOT 随批大小缓慢上升，画出吞吐对 TPOT 的关系。<b>预测甜区在哪个批大小</b>——结合第 2 章的拐点和第 3 章的显存上限，三者取最小。</p>
+  </div>
+
+  <div class="track">
+    <h3>有卡轨 <em>验证</em></h3>
+    <pre><code># 固定提示词长度，逐档提高并发，每档记 TTFT / TPOT / 吞吐 的 p50 和 p99
+vllm bench serve --model &lt;模型&gt; --max-concurrency 1 --num-prompts 500
+#   并发依次换成 2 4 8 16 32</code></pre>
+    <p>命令的形状来自 Handbook 的压测那一节，<code>--num-prompts 500</code> 也是它示例里用的量 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fllm-performance-benchmarks.md&amp;sec=Choosing%20the%20right%20benchmark%20tools">[源 Handbook §压测工具 · vLLM 示例]</a>。<b>为什么非要跑几百条</b>，算一下就清楚：</p>
+    <div class="calc">
+      跑 <b>100</b> 条请求：p99 由最慢的 <b>1</b> 条决定 → 换个随机种子就能变个样<br>
+      跑 <b>500</b> 条请求：p99 由最慢的 <b>5</b> 条决定<br>
+      跑 <b>2000</b> 条请求：p99 由最慢的 <b>20</b> 条决定 <a class="mk mk-calc">[算]</a><br>
+      <span>→ 想让 p99 稳下来，样本量至少要让"最慢那一撮"有十几条</span>
+    </div>
+    <p>把结果画成图 4-3 那样：横轴吞吐、纵轴 TPOT。<b>再用混合长度的请求重跑一遍</b>，对比两条曲线的 p99 差多少——按 Sarathi-Serve 那两个 trace 的分布（中位数 1730、P90 5696），混合长度这一轮的 p99 应该明显更差。</p>
+  </div>
+
+  <p class="verify"><b>验证点：</b>你测出的甜区位置，应该和第 2 章算的拐点、第 3 章算的显存上限中<b>较小的那个</b>吻合。三个数能对上，说明前三章的模型在你的环境里都成立。<b>对不上的那一项就是你真正的瓶颈所在</b>——这比任何教程都更能告诉你该优化什么。</p>
+</section>
+
+<section class="s-source" id="s-source">
+  <h2>想深入的话</h2>
+  <p>先读两篇 Handbook 的，再按顺序读三篇论文——它们正好把本章的三个核心量各往深处推了一层。</p>
+  <ul>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fllm-inference-basics%2Fllm-inference-metrics.md&amp;sec=Latency">Handbook · 推理指标</a>
+      <span class="why">每个指标的精确定义、多请求平均的两种算法、分位数的分工</span></li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fllm-performance-benchmarks.md&amp;sec=What%20metrics%20should%20you%20benchmark">Handbook · 性能压测</a>
+      <span class="why">怎么测才不骗自己；最后那张报告模板值得照抄</span></li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fapplied-inference.md&amp;sec=Visualizing%20the%20Latency%20Throughput%20Tradeoff">Scaling Book · 延迟吞吐权衡图</a>
+      <span class="why">图 4-3 的定量版本，带可运行的 roofline 代码</span></li>
+    <li><a href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=1">Sarathi-Serve</a>（2024）
+      <span class="why">本章「尾延迟」的来源论文。先看第 1 页图 1 的两张实测图，再看第 10 页表 2 的真实长度分布</span></li>
+    <li><a href="../../papers/03-serving-scheduling/distserve-pd-disaggregation.pdf#page=2">DistServe</a>（2024）
+      <span class="why">goodput 的严格定义，以及第 9 页表 1 那套按应用分的 TTFT/TPOT 指标</span></li>
+    <li><a href="../../papers/03-serving-scheduling/orca-continuous-batching.pdf#page=5">Orca</a>（2022）
+      <span class="why">排队延迟为什么存在。第 5 页 §3 的 C1 两段把问题讲透了，第 9 章会接着用</span></li>
+  </ul>
+</section>
+
+<section class="s-feynman" id="s-feynman">
+  <h2>讲给别人听</h2>
+
+  <div class="fey" data-fey="04-1" data-min="120">
+    <p class="fey-q"><b>L1 讲机制</b>　不用这几个词——<span class="fey-ban"><code>延迟</code><code>吞吐</code><code>p99</code></span>——向产品经理解释为什么两个工程师都说自己的方案"更快"，而且两人都没撒谎。</p>
+    <textarea placeholder="绕开术语讲清楚。"></textarea>
+    <div class="fey-bar"><span class="fey-count">0 / 120 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
+    <div class="fey-ref" hidden>
+      <p>"快"问的其实是两个不同的问题：<b>一个人要等多久</b>，和<b>一小时能招呼多少人</b>。这两件事通常是反着来的。</p>
+      <p>像一家餐厅：只接一桌客人时上菜飞快，但一晚上只赚一桌的钱；把店坐满，每桌都要多等一会儿，整晚的营收却高得多。老板说"效率高"，客人说"上菜慢"，两边说的都对，因为他们问的不是同一个问题。</p>
+      <p>所以要先问清楚：我们在乎的是让每个人少等，还是让同样的设备招呼更多人？想清楚了，两个方案谁好一目了然；想不清楚，这个争论永远吵不完。</p>
+    </div>
+  </div>
+
+  <div class="fey" data-fey="04-2" data-min="80">
+    <p class="fey-q"><b>L2 做预测</b>　先写预测再验算：某服务单次请求超出 SLO 的概率是 2%。(a) 一个需要 3 次调用的智能体，完整跑完不超时的概率？(b) 用户一天用 30 次，一天都不遇到慢的概率？(c) 如果把 p99 优化掉一半、超时概率降到 1%，(b) 变成多少？</p>
+    <textarea placeholder="三问都要算出数，再说说这个数意味着什么。"></textarea>
+    <div class="fey-bar"><span class="fey-count">0 / 80 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
+    <div class="fey-ref" hidden>
+      <p>(a) 0.98³ ≈ <b>0.941</b>，约 6% 的智能体任务会踩到。</p>
+      <p>(b) 0.98³⁰ ≈ <b>0.545</b>，<b>约 45% 的用户每天至少遇到一次</b>。</p>
+      <p>(c) 0.99³⁰ ≈ 0.740，降到约 26%。<b>超时概率减半，受影响用户几乎也减半</b>——尾部优化的收益是乘在用户数上的。</p>
+      <p>真正的要点在 (a)：<b>调用链越长，尾部越致命</b>。单看一次请求 2% 不算什么，串起三次就成了 6%，而智能体动辄十几步。这是为什么智能体类产品对 p99 的要求比聊天严苛得多。</p>
+    </div>
+  </div>
+
+  <div class="fey" data-fey="04-3" data-min="80">
+    <p class="fey-q"><b>L3 讲边界</b>　有人给你看一份压测报告：p50 和 p99 都很漂亮，吞吐也高。说出至少三种情况，这份报告可能掩盖了真实问题。</p>
+    <textarea placeholder="想想测的时候做了哪些简化。"></textarea>
+    <div class="fey-bar"><span class="fey-count">0 / 80 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
+    <div class="fey-ref" hidden>
+      <p>一，<b>提示词长度不真实</b>。用短提示词测出来的 TTFT 当然好看，而 TTFT 随提示词增长，并且<b>不止线性</b>（注意力那部分是平方的），所以照短提示词外推只会更乐观。</p>
+      <p>二，<b>请求等长</b>。全是同样长度的请求不会产生队头阻塞，真实世界里长短混杂才是 p99 的主要来源。</p>
+      <p>三，<b>吞吐不是 goodput</b>。如果压测时大量请求已经超出 SLO 却仍被算进吞吐，这个数字就是虚的。</p>
+      <p>四，<b>只测了服务端</b>。客户端排队、网络、序列化都不在里面，用户感受到的端到端会更长。</p>
+      <p>五，<b>样本量不够</b>。跑一百条请求，p99 就由最慢的那<b>一条</b>决定，基本是噪声。</p>
+      <p>六，<b>报告没写参数</b>。模型、框架版本、卡型、并发、输入输出长度，少写一项，这份报告就没法被别人复现，也没法和下一次比。</p>
+    </div>
+  </div>
+</section>
+
+<section class="ch-next">
+  <h2>第 1 部分到此结束</h2>
+  <p>前四章给了你一套能在部署前就算清楚的框架：<b>瓶颈在哪</b>（第 2 章）、<b>能装多少</b>（第 3 章）、<b>怎么衡量好坏</b>（第 4 章）。</p>
+  <p>第 2 部分往下走一层，进到硬件和 kernel：这些数字背后的硬件到底长什么样，以及为什么同样的数学换个写法能快一倍。</p>
+</section>
+
+</main>
+
+<script src="../app/toc.js"></script>
+<script src="../app/tutorial.js"></script>
+<script src="../app/md.js"></script>
+<script src="../app/excerpt.js"></script>
+</body>
+</html>

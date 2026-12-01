@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>复习 · 推理工程教程</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="app/tutorial.css">
+<style>
+/* 页面专属，待 T-CHROME-1 收编 */
+.hd{padding:2.5rem 0 1.2rem;border-bottom:1px solid var(--line)}
+.hd h1{font-size:clamp(1.7rem,4.5vw,2.3rem);letter-spacing:-.02em}
+.hd p{color:var(--muted);max-width:56ch;margin-top:.8rem}
+.bar2{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center;padding:1rem 0;border-bottom:1px solid var(--line);
+  position:sticky;top:3.1rem;background:var(--bg);z-index:9}
+.bar2 select{font:400 .8rem/1 var(--font-m);color:var(--fg);background:var(--surface);
+  border:1px solid var(--line);border-radius:6px;padding:.5rem}
+.bar2 .sp{margin-left:auto;font:400 .76rem/1 var(--font-m);color:var(--muted)}
+button.on{color:var(--accent);border-color:var(--accent)}
+
+.cards2{padding:1.5rem 0;display:grid;gap:.8rem}
+.cc{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:1.1rem 1.2rem}
+.cc.fuzzy{border-left:3px solid var(--gate)}
+.cc-h{display:flex;align-items:baseline;gap:.6rem;flex-wrap:wrap}
+.cc-en{font-family:var(--font-d);font-weight:600;font-size:1.1rem}
+.cc-zh{color:var(--muted);font-size:.95rem}
+.cc-ch{margin-left:auto;font:400 .7rem/1 var(--font-m);color:var(--muted)}
+.cc-def{margin:.7rem 0 0;font-size:1rem}
+.cc-why{margin:.5rem 0 0;font-size:.9rem;color:var(--muted)}
+.cc-act{display:flex;gap:.5rem;flex-wrap:wrap;margin-top:.9rem}
+.cc-act a{font:500 .74rem/1 var(--font-m);text-decoration:none;border:1px solid var(--line);border-radius:6px;padding:.5rem .7rem;color:var(--muted)}
+.cc-act a:hover{color:var(--fg);border-color:var(--muted)}
+.cc figure.fig{margin:1rem 0 0}
+.hidden-side{filter:blur(6px);user-select:none;cursor:pointer}
+.nofig{font:400 .74rem/1.6 var(--font-m);color:var(--muted);margin-top:.8rem}
+.empty{color:var(--muted);padding:2rem 0}
+</style>
+</head>
+<body>
+<nav id="site-nav"></nav>
+<div class="wrap">
+  <header class="hd">
+    <h1>复习</h1>
+    <p>只看定义和图，不看正文。<b>遮住</b>模式会把答案那面糊掉，点一下揭开——用来检验你是真记得，还是只是眼熟。标「模糊」的概念会排到前面。</p>
+  </header>
+
+  <div class="bar2">
+    <select id="f-ch"><option value="">全部章节</option></select>
+    <button type="button" id="t-dir">英 → 中</button>
+    <button type="button" id="t-mask">遮住答案</button>
+    <button type="button" id="t-fuzzy">只看模糊</button>
+    <span class="sp" id="cnt">—</span>
+  </div>
+
+  <main class="cards2" id="out"><p class="empty">加载中…</p></main>
+
+  <footer style="padding:2rem 0 3rem;color:var(--muted);font-size:.85rem">
+    <p>图解索引见 <a href="figures.html">图解</a>，英语练习见 <a href="english.html">中译英</a>。</p>
+  </footer>
+</div>
+
+<script src="app/toc.js"></script>
+<script src="app/tutorial.js"></script>
+<script src="app/data.js"></script>
+<script src="app/aggregate.js"></script>
+<script>
+var RK = "ie-tutorial-review", st = { fuzzy: {} };
+/* 模糊标记的键必须带章号。全书有 6 对跨章同名概念（KV cache 在 00/01、
+   goodput 在 04/12…），只用 c.en 的话标记第 0 章那张会把第 1 章那张也标红，
+   顶部还会显示「2 张 · 模糊 1」（第 6 轮）。 */
+function fkey(c) { return c.ch + ":" + c.en; }
+try { st = JSON.parse(localStorage.getItem(RK) || "{}") || {}; } catch (e) {}
+st.fuzzy = st.fuzzy || {};
+function persist() { try { localStorage.setItem(RK, JSON.stringify(st)); } catch (e) {} }
+
+var DOCS = [], dir = "en2zh", mask = false, onlyFuzzy = false;
+
+IEAgg.load("ch/").then(function (docs) {
+  DOCS = docs;
+  var sel = document.getElementById("f-ch");
+  IE.chapters.forEach(function (d) {
+    var o = document.createElement("option");
+    o.value = d.ch; o.textContent = "第 " + d.ch + " 章";
+    sel.appendChild(o);
+  });
+  sel.addEventListener("change", render);
+  document.getElementById("t-dir").addEventListener("click", function () {
+    dir = dir === "en2zh" ? "zh2en" : "en2zh";
+    this.textContent = dir === "en2zh" ? "英 → 中" : "中 → 英";
+    render();
+  });
+  document.getElementById("t-mask").addEventListener("click", function () {
+    mask = !mask; this.classList.toggle("on", mask); render();
+  });
+  document.getElementById("t-fuzzy").addEventListener("click", function () {
+    onlyFuzzy = !onlyFuzzy; this.classList.toggle("on", onlyFuzzy); render();
+  });
+  render();
+});
+
+function render() {
+  var ch = document.getElementById("f-ch").value;
+  var list = IE.allConcepts().filter(function (c) {
+    return (!ch || c.ch === ch) && (!onlyFuzzy || st.fuzzy[fkey(c)]);
+  });
+  /* 模糊的排前面 */
+  list.sort(function (a, b) { return (st.fuzzy[fkey(b)] ? 1 : 0) - (st.fuzzy[fkey(a)] ? 1 : 0); });
+
+  var out = document.getElementById("out");
+  document.getElementById("cnt").textContent =
+    list.length + " 张 · 模糊 " + Object.keys(st.fuzzy).length;
+  if (!list.length) { out.innerHTML = '<p class="empty">这个筛选下没有概念卡。</p>'; return; }
+
+  out.innerHTML = "";
+  list.forEach(function (c, i) {
+    var front = dir === "en2zh" ? c.en : c.zh;
+    var back = dir === "en2zh" ? c.zh : c.en;
+    var card = document.createElement("article");
+    card.className = "cc" + (st.fuzzy[fkey(c)] ? " fuzzy" : "");
+    card.innerHTML =
+      '<div class="cc-h"><span class="cc-en">' + front + "</span>" +
+      '<span class="cc-zh' + (mask ? " hidden-side" : "") + '">' + back + "</span>" +
+      '<span class="cc-ch">第 ' + c.ch + " 章</span></div>" +
+      '<p class="cc-def' + (mask ? " hidden-side" : "") + '">' + c.def + "</p>" +
+      (c.why ? '<p class="cc-why' + (mask ? " hidden-side" : "") + '">' + c.why + "</p>" : "") +
+      '<div class="cc-act">' +
+        '<a href="#" data-fz="' + fkey(c) + '">' + (st.fuzzy[fkey(c)] ? "取消模糊" : "标记模糊") + "</a>" +
+        (c.sec ? '<a href="ch/' + chFile(c.ch) + "#" + c.sec + '">回到正文 →</a>' : "") +
+      "</div>";
+
+    if (c.fig) {
+      var f = IEAgg.figureById(DOCS, c.fig);
+      if (f) {
+        IEAgg.dedupeMarkers(f.node, "rv-" + i);
+        if (mask) f.node.classList.add("hidden-side");
+        card.appendChild(f.node);
+      } else {
+        var p = document.createElement("p");
+        p.className = "nofig"; p.textContent = "图 " + c.fig + " 未找到";
+        card.appendChild(p);
+      }
+    } else {
+      var q = document.createElement("p");
+      /* 这些概念本来就没有对应的图（第 5 轮逐张核过：Triton、torch.compile、
+         热降频这类根本画不出一张图），不是「还没建」。 */
+      q.className = "nofig"; q.textContent = "这个概念没有配图——它讲的不是一张图能画出来的东西";
+      card.appendChild(q);
+    }
+    out.appendChild(card);
+  });
+
+  /* 遮住模式：点一下揭开 */
+  Array.prototype.forEach.call(out.querySelectorAll(".hidden-side"), function (el) {
+    el.addEventListener("click", function () { this.classList.remove("hidden-side"); });
+  });
+  Array.prototype.forEach.call(out.querySelectorAll("[data-fz]"), function (a) {
+    a.addEventListener("click", function (e) {
+      e.preventDefault();
+      var k = this.getAttribute("data-fz");
+      if (st.fuzzy[k]) delete st.fuzzy[k]; else st.fuzzy[k] = 1;
+      persist(); render();
+    });
+  });
+}
+
+function chFile(n) {
+  var c = (window.TOC.chapters || []).filter(function (x) { return x.n === n; })[0];
+  return c && c.file ? c.file : "";
+}
+</script>
+</body>
+</html>

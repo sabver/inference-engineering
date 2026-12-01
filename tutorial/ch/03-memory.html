@@ -1,0 +1,466 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>第 03 章 · 显存去哪了</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../app/tutorial.css">
+</head>
+<body>
+<nav id="site-nav"></nav>
+
+<main class="chapter wrap" data-ch="03">
+
+<header class="ch-head">
+  <p class="ch-kicker">第 03 章</p>
+  <h1>显存去哪了</h1>
+  <p class="ch-question">本章回答：这张卡到底能同时服务几个人，为什么常常轮不到算力说话？</p>
+</header>
+
+<section class="s-basis" id="s-basis">
+  <h2>本章依据</h2>
+  <ul>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fgetting-started%2Fcalculating-gpu-memory-for-llms.md">Handbook · 显存计算</a> —— <b>权重</b>那条估算式（<code>参数量 × 位宽/8 × (1+开销)</code>）与它的自我限定</li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=What%20about%20memory">Scaling Book · inference §What about memory?</a> —— <b>逐 token KV 公式</b>的出处，本章并发上限全从它来</li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=Improving%20generation">Scaling Book · inference §GQA</a> —— 分组查询为什么能把缓存按 Q:KV 比例压下来</li>
+    <li><a href="../../papers/03-serving-scheduling/vllm-pagedattention.pdf#page=2">vLLM / PagedAttention §1（p.2）</a> —— 预留式分配到底浪费了多少，有实测数字</li>
+    <li><a href="../../books/free/Machine-Learning-Systems-Vol1.pdf#page=762">MLSysBook Vol I · 模型服务（p.762 起）</a> —— 服务侧的资源视角</li>
+  </ul>
+  <p class="basis-note">本章有 <b>2</b> 处 <code>[判断]</code>，均已标出。</p>
+</section>
+
+<section class="s-scene" id="s-scene">
+  <h2>第 2 章说加批，可你加不上去</h2>
+  <p>上一章算出：这张 4070 要把批加到约 115，算力才算被喂饱。于是你去设 <code>--max-num-seqs 128</code>。</p>
+  <p>服务起来了。你发了 8 条并发请求，第 9 条开始排队。日志里写着一行你没太在意的话——KV cache 只分到了几 GB。</p>
+  <p><b>批大小 128 是你写的，8 才是显存允许的。</b></p>
+  <p>这不是配置错误，是算术。第 2 章告诉你应该往哪走，这一章告诉你能走多远——而<b>在大多数实际场景里，是显存先到顶，不是算力</b>。两份材料都把这句话说在了明处：手册说<b>权重之外只剩一点点显存，你就会被限制在短上下文、小批量、低并发</b> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fgetting-started%2Fcalculating-gpu-memory-for-llms.md">[源 Handbook · 显存计算]</a>；scaling-book 用 LLaMA 2-13B 算完 KV 缓存后那句更直接——<b>四条 8192 的序列就超过参数本身的显存占用</b> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=What%20about%20memory">[源 Scaling Book · inference §What about memory?]</a>。</p>
+</section>
+
+<section class="s-mech" id="s-mech">
+  <h2>显存里住着四样东西</h2>
+
+  <p>这四样的<b>量级差得很远</b>，而且和训练时完全不是一个结构。推理只存一份权重，
+  <b>没有优化器状态、没有梯度，也不需要为反向传播留激活</b>，所以激活那一块小到可以忽略：
+  预填充 8000 个 token，单个激活也只有 <code>8192 × 5120 × 2 字节 ≈ 80 MB</code>
+  <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=What%20about%20memory">[源 Scaling Book · inference §What about memory?]</a>。
+  <b>真正要算的只有两样：权重和 KV 缓存。</b></p>
+
+  <figure class="fig" id="fig-03-1">
+  <svg viewBox="0 0 720 230" role="img" aria-label="显存分成权重、KV 缓存、激活、框架预留四部分">
+    <rect x="40" y="50" width="640" height="56" rx="8" fill="none" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <rect x="40" y="50" width="300" height="56" fill="var(--fig-a)" opacity="0.35"/>
+    <rect x="340" y="50" width="250" height="56" fill="var(--fig-b)" opacity="0.35"/>
+    <rect x="590" y="50" width="50" height="56" fill="var(--fig-c)" opacity="0.35"/>
+    <rect x="640" y="50" width="40" height="56" fill="var(--fig-muted)" opacity="0.3"/>
+
+    <text x="190" y="84" text-anchor="middle" font-size="14" fill="var(--fig-ink)">权重</text>
+    <text x="465" y="84" text-anchor="middle" font-size="14" fill="var(--fig-ink)">KV 缓存</text>
+    <text x="615" y="78" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">激活</text>
+    <text x="660" y="78" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">预留</text>
+
+    <text x="190" y="128" text-anchor="middle" font-size="11.5" fill="var(--fig-muted)">固定不变　开服前就定了</text>
+    <text x="465" y="128" text-anchor="middle" font-size="11.5" fill="var(--fig-muted)">随并发和上下文长度增长</text>
+    <text x="640" y="128" text-anchor="middle" font-size="11.5" fill="var(--fig-muted)">零碎但别忽略</text>
+
+    <line x1="40" y1="156" x2="340" y2="156" stroke="var(--fig-a)" stroke-width="2"/>
+    <text x="190" y="176" text-anchor="middle" font-size="12" fill="var(--fig-a)">你唯一能改它的办法：量化</text>
+    <line x1="340" y1="156" x2="590" y2="156" stroke="var(--fig-b)" stroke-width="2"/>
+    <text x="465" y="176" text-anchor="middle" font-size="12" fill="var(--fig-b)">剩下多少，就决定能服务几个人</text>
+
+    <text x="360" y="212" text-anchor="middle" font-size="12.5" fill="var(--fig-c)">关键在于：权重先吃，剩下的才轮到并发</text>
+  </svg>
+  <figcaption>
+    <b>图 3-1</b> 显存的四个去处
+    <span class="fig-read">这张图在说：权重的大小是开服前就定死的，它吃掉多少，直接决定了你还能服务几个人。</span>
+  </figcaption>
+  </figure>
+
+  <figure class="fig" id="fig-03-2">
+  <svg viewBox="0 0 720 250" role="img" aria-label="同一张 12GB 卡上三种权重精度的显存分区对比">
+    <text x="30" y="26" font-size="12.5" fill="var(--fig-muted)">同一张 12 GB 卡，同一个 7B 模型，只改权重精度：</text>
+
+    <g>
+      <text x="30" y="62" font-size="12.5" fill="var(--fig-ink)">FP16</text>
+      <rect x="92" y="46" width="560" height="26" rx="4" fill="none" stroke="var(--fig-line)" stroke-width="1.5"/>
+      <rect x="92" y="46" width="560" height="26" rx="4" fill="var(--fig-bad)" opacity="0.4"/>
+      <text x="372" y="64" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)">权重 14 GB —— 已经超出整张卡</text>
+      <text x="664" y="64" font-size="11.5" fill="var(--fig-bad)">✕</text>
+    </g>
+
+    <g>
+      <text x="30" y="110" font-size="12.5" fill="var(--fig-ink)">INT8</text>
+      <rect x="92" y="94" width="560" height="26" rx="4" fill="none" stroke="var(--fig-line)" stroke-width="1.5"/>
+      <rect x="92" y="94" width="327" height="26" fill="var(--fig-a)" opacity="0.45"/>
+      <rect x="419" y="94" width="233" height="26" fill="var(--fig-b)" opacity="0.4"/>
+      <text x="255" y="112" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)">权重 7 GB</text>
+      <text x="535" y="112" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)">缓存 ≈ 3.8 GB</text>
+    </g>
+
+    <g>
+      <text x="30" y="158" font-size="12.5" fill="var(--fig-ink)">4-bit</text>
+      <rect x="92" y="142" width="560" height="26" rx="4" fill="none" stroke="var(--fig-line)" stroke-width="1.5"/>
+      <rect x="92" y="142" width="163" height="26" fill="var(--fig-a)" opacity="0.45"/>
+      <rect x="255" y="142" width="397" height="26" fill="var(--fig-b)" opacity="0.4"/>
+      <text x="173" y="160" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)">权重 3.5 GB</text>
+      <text x="453" y="160" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)">缓存 ≈ 7.3 GB</text>
+      <text x="664" y="160" font-size="11.5" fill="var(--fig-good)">✓</text>
+    </g>
+
+    <text x="30" y="200" font-size="12" fill="var(--fig-c)">权重每省 1 GB，缓存就多 1 GB——而缓存直接换算成能服务几个人。</text>
+    <text x="30" y="224" font-size="11.5" fill="var(--fig-muted)">从 INT8 到 4-bit，权重只少 3.5 GB，缓存却接近翻倍，因为它吃的是剩下的那部分。</text>
+  </svg>
+  <figcaption>
+    <b>图 3-2</b> 三种权重精度下的分区
+    <span class="fig-read">这张图在说：量化省下的每一 GB 都原样变成缓存，而在小显存卡上这个杠杆特别大。</span>
+  </figcaption>
+  </figure>
+
+  <p>权重好算：<b>参数量 × 每参数字节数</b>。难的是 KV 缓存，它随着「几个人」和「每人多长」两个维度一起涨 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=What%20about%20memory">[源 Scaling Book · inference §What about memory?]</a>——原书的写法是 <code>KV 缓存字节数 = 2 · 每元素字节 · H · K · L · T</code>，其中 H 是每个头的维度、K 是 KV 头数、L 是层数、T 是 token 数，<b>开头那个 2 来自要同时存 K 和 V</b>。下面这张图把它逐项拆开。</p>
+
+  <figure class="fig" id="fig-03-3">
+  <div class="fig-scroll">
+  <svg viewBox="0 0 720 250" role="img" aria-label="KV 缓存容量公式的各个因子及其来源">
+    <text x="30" y="34" font-size="13" fill="var(--fig-muted)">单个 token 的 KV 缓存字节数：</text>
+
+    <g font-size="13" fill="var(--fig-ink)">
+      <rect x="30" y="52" width="46" height="38" rx="6" fill="var(--fig-c)" opacity="0.2" stroke="var(--fig-c)" stroke-width="1.5"/>
+      <text x="53" y="76" text-anchor="middle">2</text>
+      <text x="86" y="76">×</text>
+      <rect x="102" y="52" width="86" height="38" rx="6" fill="var(--fig-a)" opacity="0.2" stroke="var(--fig-a)" stroke-width="1.5"/>
+      <text x="145" y="76" text-anchor="middle">层数</text>
+      <text x="198" y="76">×</text>
+      <rect x="214" y="52" width="104" height="38" rx="6" fill="var(--fig-a)" opacity="0.2" stroke="var(--fig-a)" stroke-width="1.5"/>
+      <text x="266" y="76" text-anchor="middle">KV 头数</text>
+      <text x="328" y="76">×</text>
+      <rect x="344" y="52" width="104" height="38" rx="6" fill="var(--fig-a)" opacity="0.2" stroke="var(--fig-a)" stroke-width="1.5"/>
+      <text x="396" y="76" text-anchor="middle">head_dim</text>
+      <text x="458" y="76">×</text>
+      <rect x="474" y="52" width="116" height="38" rx="6" fill="var(--fig-b)" opacity="0.2" stroke="var(--fig-b)" stroke-width="1.5"/>
+      <text x="532" y="76" text-anchor="middle">精度字节</text>
+    </g>
+
+    <text x="53" y="112" text-anchor="middle" font-size="10.5" fill="var(--fig-c)">K 和 V</text>
+    <text x="53" y="128" text-anchor="middle" font-size="10.5" fill="var(--fig-c)">两份</text>
+    <text x="266" y="112" text-anchor="middle" font-size="10.5" fill="var(--fig-a)">← 这三个来自模型的 config.json</text>
+    <text x="532" y="112" text-anchor="middle" font-size="10.5" fill="var(--fig-b)">你能调</text>
+
+    <line x1="30" y1="150" x2="690" y2="150" stroke="var(--fig-line)" stroke-width="1"/>
+    <text x="30" y="178" font-size="13" fill="var(--fig-muted)">整个服务要的总量：</text>
+    <text x="30" y="208" font-size="14" fill="var(--fig-ink)">单 token 字节数　×　<tspan fill="var(--fig-b)">并发数</tspan>　×　<tspan fill="var(--fig-b)">每条的上下文长度</tspan></text>
+    <text x="30" y="236" font-size="12" fill="var(--fig-b)">后两项就是 vLLM 的 --max-num-seqs 和 --max-model-len</text>
+  </svg>
+  </div>
+  <figcaption>
+    <b>图 3-3</b> KV 缓存公式的因子
+    <span class="fig-read">这张图在说：前三项由模型定死，后两项是你的配置——显存不够时能动的只有右边。</span>
+  </figcaption>
+  </figure>
+
+  <aside class="misconception">
+    <h3>常见误解</h3>
+    <p><b>很多人以为</b>「KV 头数」就等于注意力头数。<b>其实</b>现在多数模型用的是分组查询注意力（GQA），KV 头数<b>远少于</b>注意力头数。<b>因为</b>多个查询头共享同一组 K/V，这正是为了压缩缓存——<b>缓存正好按 Q:KV 的比例缩小</b>，极端情况下所有 Q 头共享一组 KV；而且<b>模型质量对这个改动相对不敏感</b>，这才是它被普遍采用的原因 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=Improving%20generation">[源 Scaling Book · inference §GQA]</a>。算错这一项，结果就按那个比例差——4 倍、8 倍都常见。这是本章最常见的算错点，<b>务必去 config.json 里看 <code>num_key_value_heads</code></b>——层数、隐藏维度、注意力头数这些架构参数都在那个文件里 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fkv-cache-offloading.md&amp;sec=How%20to%20calculate">[源 Handbook · KV 卸载 §怎么算缓存大小]</a>。</p>
+    <p><b>很多人以为</b>把权重量化到 4-bit，缓存也跟着变小。<b>其实</b>不会。<b>因为</b>缓存的精度是另一个独立设置（<code>--kv-cache-dtype</code>）。量化权重腾出的是空间，缓存本身的单价没变——两件事要分开算。<b>缓存的量只由一件事主导：序列长度</b>，它随长度<b>线性</b>增长，所以长上下文场景下它很快就成为瓶颈 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fkv-cache-offloading.md&amp;sec=Why%20does%20KV%20cache%20become">[源 Handbook · KV 卸载 §为什么成为瓶颈]</a>。</p>
+  </aside>
+</section>
+
+<section class="s-quant" id="s-quant">
+  <h2>在 12 GB 上算一遍</h2>
+
+  <p>用 RTX 4070（12 GB）跑一个 7B 模型。先看权重：</p>
+
+  <div class="calc">
+    FP16： 7×10⁹ × 2 字节 = <b>14 GB</b> ——　<span style="color:var(--fig-bad)">装不下</span> <a class="mk mk-calc">[算]</a><br>
+    4-bit： 7×10⁹ × 0.5 字节 ≈ <b>3.5 GB</b> ——　能装，还剩 8.5 GB
+  </div>
+
+  <p>这一步的通用写法，handbook 给的是
+    <code>显存(GB) = 参数量 × (位宽 ÷ 8) × (1 + 额外开销)</code>
+    <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fgetting-started%2Fcalculating-gpu-memory-for-llms.md">[源 Handbook · 显存计算 · 估算公式那段]</a>。
+    上面两行就是它在位宽 16 和 4 时的两个取值。</p>
+
+  <p>但那个「额外开销」不能当成一个百分比糊弄过去——<b>原文自己就这么说</b>：
+    百分比式的开销只是快速估算的捷径，不是精确的容量模型，
+    KV cache 实际占多少取决于序列长度、批大小和并发
+    <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fgetting-started%2Fcalculating-gpu-memory-for-llms.md">[源 同上，公式下方的说明]</a>。
+    <b>本章接下来整节就是在把那个百分比拆开算。</b></p>
+
+  <p>扣掉框架预留和激活，<span class="est">≈</span> 留 <b>7 GB</b> 给缓存 <a class="mk mk-judge">[判断]</a>（具体值随引擎和配置变，以日志为准）。</p>
+
+  <p>再看单 token 的缓存单价。取一个典型的 7B 配置，<b>分两种情况</b>——这个对比是本章的重点：</p>
+
+  <div class="calc">
+    <b>老式多头注意力</b>（32 层，32 个 KV 头，head_dim 128，FP16）<br>
+    　2 × 32 × 32 × 128 × 2 = 524,288 B ≈ <b>0.5 MB / token</b> <a class="mk mk-calc">[算]</a><br><br>
+    <b>分组查询注意力</b>（同样 32 层，但只有 8 个 KV 头）<br>
+    　2 × 32 × 8 × 128 × 2 = 131,072 B ≈ <b>0.125 MB / token</b> <a class="mk mk-calc">[算]</a>
+  </div>
+
+  <p>差 <b>4 倍</b>。代进 7 GB 的预算：</p>
+
+  <div class="calc">
+    多头：　7 GB ÷ 0.5 MB ≈ <b>14,000 token</b>　→　2048 长度下约 <b>7 条并发</b> <a class="mk mk-calc">[算]</a><br>
+    分组：　7 GB ÷ 0.125 MB = <b>57,344 token</b>　→　2048 长度下约 <b>28 条并发</b> <a class="mk mk-calc">[算]</a><br>
+    <span><b>这里的 GB 一律按 1024 MB 算</b>：单 token 的 KV 是 131,072 字节 = 128 KiB，本来就是二进制的；
+    显卡标称的「12 GB」也是 GiB。按十进制算会得到 27，差的就是这个 2.4% 的单位口径</span>
+  </div>
+
+  <p><b>现在把第 2 章接上来——但要先改一个数。</b>那一章算出「批到约 115 才喂得饱算力」，那是 <b>FP16</b> 权重下的拐点。本节算的这两个上限用的是 <b>4-bit</b> 模型，而算术强度是 <code>2 × 批 ÷ 每参数字节数</code>，<b>每参数字节数变小，算术强度就变大，拐点随之左移</b>：</p>
+  <div class="calc">
+    FP16（2 字节/参数）：算术强度 = 2 × 批 ÷ 2 = 批　　→　拐点在批 <b>115</b><br>
+    4-bit（0.5 字节/参数）：算术强度 = 2 × 批 ÷ 0.5 = 4 × 批　→　拐点在批 <b>≈ 29</b> <a class="mk mk-calc">[算]</a><br>
+    <span>→ <b>量化不只是省显存，它还把拐点往左拉</b>——同一张卡，4-bit 模型用小得多的批就能喂饱算力</span>
+  </div>
+  <p>拿正确的拐点再比一次，结论和原先很不一样：</p>
+  <div class="calc">
+    标准多头：显存上限 <b>7</b> 条　对　4-bit 拐点 <b>29</b>　→　还差约 <b>4 倍</b>，<b>显存先满</b><br>
+    分组查询：显存上限 <b>28</b> 条　对　4-bit 拐点 <b>29</b>　→　<b>几乎正好踩在拐点上</b> <a class="mk mk-calc">[算]</a>
+  </div>
+  <p style="font-size:1.05rem">所以分组查询那一档，<b>显存和算力这两个约束差不多同时到顶</b>——这其实是最理想的工作点，两样资源都没明显浪费。<b>标准多头那一档才是显存单边受限</b>。无论哪一档，开头那条 <code>--max-num-seqs 128</code> 都形同虚设。</p>
+  <p class="basis-note">这里原先写的是「离算力瓶颈还差四到十六倍」，那是拿 4-bit 的显存上限去比 FP16 的拐点，<b>两边的每参数字节数不一致，不能直接比</b>。第 8 章会把这条线索接下去：量化真正的作用是<b>同时</b>腾显存和左移拐点，而这两件事的收益在不同批大小下完全不同。</p>
+
+  <figure class="fig" id="fig-03-4">
+  <svg viewBox="0 0 720 350" role="img" aria-label="并发数与每条上下文长度构成的可行域，两条 B×S 为常数的双曲线分别对应多头与分组查询，并标出 4-bit 的算力拐点">
+    <line x1="80" y1="290" x2="690" y2="290" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <line x1="80" y1="40" x2="80" y2="290" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <text x="385" y="332" text-anchor="middle" font-size="13" fill="var(--fig-muted)">并发数</text>
+    <text x="24" y="165" font-size="13" fill="var(--fig-muted)" transform="rotate(-90 24 165)" text-anchor="middle">每条上下文长度 token</text>
+
+    <g font-size="11" fill="var(--fig-muted)">
+      <text x="80" y="308" text-anchor="middle">0</text>
+      <text x="183" y="308" text-anchor="middle">8</text>
+      <text x="286" y="308" text-anchor="middle">16</text>
+      <text x="440" y="308" text-anchor="middle">28</text>
+      <text x="594" y="308" text-anchor="middle">40</text>
+      <text x="72" y="294" text-anchor="end">0</text>
+      <text x="72" y="231" text-anchor="end">2k</text>
+      <text x="72" y="169" text-anchor="end">4k</text>
+      <text x="72" y="106" text-anchor="end">6k</text>
+      <text x="72" y="44" text-anchor="end">8k</text>
+    </g>
+
+    <path d="M102.5 40.0 L109.5 99.5 L116.5 136.1 L123.6 160.9 L130.6 178.8 L137.6 192.4 L144.6 203.0 L151.6 211.5 L158.7 218.5 L165.7 224.4 L172.7 229.4 L179.7 233.6 L186.7 237.3 L193.8 240.6 L200.8 243.5 L207.8 246.0 L214.8 248.3 L221.9 250.4 L228.9 252.2 L235.9 253.9 L242.9 255.5 L249.9 256.9 L257.0 258.2 L264.0 259.4 L271.0 260.6 L278.0 261.6 L285.0 262.6 L292.1 263.5 L299.1 264.3 L306.1 265.1 L313.1 265.9 L320.2 266.6 L327.2 267.3 L334.2 267.9 L341.2 268.5 L348.2 269.0 L355.3 269.6 L362.3 270.1 L369.3 270.6 L376.3 271.0 L383.4 271.5 L390.4 271.9 L397.4 272.3 L404.4 272.7 L411.4 273.0 L418.5 273.4 L425.5 273.7 L432.5 274.1 L439.5 274.4 L446.5 274.7 L453.6 275.0 L460.6 275.2 L467.6 275.5 L474.6 275.8 L481.7 276.0 L488.7 276.2 L495.7 276.5 L502.7 276.7 L509.7 276.9 L516.8 277.1 L523.8 277.3 L530.8 277.5 L537.8 277.7 L544.8 277.9 L551.9 278.1 L558.9 278.3 L565.9 278.4 L572.9 278.6 L580.0 278.8 L587.0 278.9 L594.0 279.1 L594.0 290.0 L102.5 290.0 Z" fill="var(--fig-bad)" opacity="0.14"/>
+    <path d="M102.5 40.0 L109.5 99.5 L116.5 136.1 L123.6 160.9 L130.6 178.8 L137.6 192.4 L144.6 203.0 L151.6 211.5 L158.7 218.5 L165.7 224.4 L172.7 229.4 L179.7 233.6 L186.7 237.3 L193.8 240.6 L200.8 243.5 L207.8 246.0 L214.8 248.3 L221.9 250.4 L228.9 252.2 L235.9 253.9 L242.9 255.5 L249.9 256.9 L257.0 258.2 L264.0 259.4 L271.0 260.6 L278.0 261.6 L285.0 262.6 L292.1 263.5 L299.1 264.3 L306.1 265.1 L313.1 265.9 L320.2 266.6 L327.2 267.3 L334.2 267.9 L341.2 268.5 L348.2 269.0 L355.3 269.6 L362.3 270.1 L369.3 270.6 L376.3 271.0 L383.4 271.5 L390.4 271.9 L397.4 272.3 L404.4 272.7 L411.4 273.0 L418.5 273.4 L425.5 273.7 L432.5 274.1 L439.5 274.4 L446.5 274.7 L453.6 275.0 L460.6 275.2 L467.6 275.5 L474.6 275.8 L481.7 276.0 L488.7 276.2 L495.7 276.5 L502.7 276.7 L509.7 276.9 L516.8 277.1 L523.8 277.3 L530.8 277.5 L537.8 277.7 L544.8 277.9 L551.9 278.1 L558.9 278.3 L565.9 278.4 L572.9 278.6 L580.0 278.8 L587.0 278.9 L594.0 279.1" fill="none" stroke="var(--fig-bad)" stroke-width="2.5"/>
+    <text x="112" y="88" font-size="11.5" fill="var(--fig-bad)">多头：B × S = 14336</text>
+
+    <path d="M169.9 40.0 L176.0 55.8 L182.1 69.7 L188.1 82.0 L194.2 93.1 L200.2 103.0 L206.3 111.9 L212.4 120.1 L218.4 127.5 L224.5 134.3 L230.5 140.6 L236.6 146.4 L242.6 151.7 L248.7 156.7 L254.8 161.3 L260.8 165.6 L266.9 169.7 L272.9 173.4 L279.0 177.0 L285.0 180.3 L291.1 183.5 L297.2 186.4 L303.2 189.3 L309.3 191.9 L315.3 194.4 L321.4 196.8 L327.5 199.1 L333.5 201.3 L339.6 203.4 L345.6 205.3 L351.7 207.2 L357.7 209.0 L363.8 210.8 L369.9 212.4 L375.9 214.0 L382.0 215.5 L388.0 217.0 L394.1 218.4 L400.1 219.8 L406.2 221.1 L412.3 222.3 L418.3 223.5 L424.4 224.7 L430.4 225.8 L436.5 226.9 L442.6 228.0 L448.6 229.0 L454.7 230.0 L460.7 230.9 L466.8 231.9 L472.8 232.8 L478.9 233.6 L485.0 234.5 L491.0 235.3 L497.1 236.1 L503.1 236.9 L509.2 237.6 L515.2 238.3 L521.3 239.0 L527.4 239.7 L533.4 240.4 L539.5 241.1 L545.5 241.7 L551.6 242.3 L557.7 242.9 L563.7 243.5 L569.8 244.1 L575.8 244.6 L581.9 245.2 L587.9 245.7 L594.0 246.2" fill="none" stroke="var(--fig-good)" stroke-width="2.5" stroke-dasharray="7 5"/>
+    <text x="238" y="100" font-size="11.5" fill="var(--fig-good)">分组查询：B × S = 57344（同样显存，可行域大四倍）</text>
+
+    <line x1="453" y1="40" x2="453" y2="290" stroke="var(--fig-a)" stroke-width="2" stroke-dasharray="5 4"/>
+    <text x="447" y="58" text-anchor="end" font-size="12" fill="var(--fig-a)">4-bit 的算力拐点 ≈ 29</text>
+    <text x="447" y="74" text-anchor="end" font-size="10.5" fill="var(--fig-muted)">FP16 的拐点在 115，远在图外</text>
+
+    <line x1="80" y1="227.5" x2="594" y2="227.5" stroke="var(--fig-c)" stroke-width="1.3" stroke-dasharray="4 4"/>
+    <text x="600" y="231" font-size="10.5" fill="var(--fig-c)">S = 2048</text>
+    <circle cx="169.9" cy="227.5" r="5" fill="var(--fig-bad)" stroke="var(--fig-surface)" stroke-width="1.3"/>
+    <text x="178" y="212" font-size="11" fill="var(--fig-bad)">7 条</text>
+    <circle cx="439.8" cy="227.5" r="5" fill="var(--fig-good)" stroke="var(--fig-surface)" stroke-width="1.3"/>
+    <text x="406" y="212" font-size="11" fill="var(--fig-good)">28 条</text>
+
+    <text x="84" y="262" font-size="12.5" fill="var(--fig-c)">沿 S = 2048 这条线读：多头只到 7 条，离拐点 29 差约 4 倍——显存单边受限</text>
+    <text x="84" y="280" font-size="12.5" fill="var(--fig-good)">分组查询到 28 条，几乎正好顶在拐点上——两个约束同时到顶</text>
+  </svg>
+  <figcaption>
+    <b>图 3-4</b> 并发 × 上下文的可行域
+    <span class="fig-read">这张图在说：拐点的位置跟着精度走。4-bit 把它拉到 29，于是分组查询那一档刚好两头都用满，而多头那一档仍被显存单边卡住。<b>两条边界是 B × S = 常数的双曲线</b>——所以它们向原点凸、且永远贴不到横轴：并发再大也总还能分到一点上下文，不存在「可行域到此为止」的那个点。</span>
+  </figcaption>
+  </figure>
+
+  <div data-widget="W2"></div>
+
+  <p class="verify"><b>验证点：</b>用你模型的 <code>config.json</code> 按上面的公式算出「总共能容纳多少 token」，再启动服务，<b>在日志里找引擎报告的 KV cache 块数或 token 容量</b>，两者比一比。差一倍以内算正常（框架预留的估计不同），<b>差四倍以上八成是 KV 头数取错了</b>——回去看 <code>num_key_value_heads</code>。</p>
+</section>
+
+<section class="s-tradeoff" id="s-tradeoff">
+
+  <h2>腾显存的三个旋钮，各有代价</h2>
+
+  <figure class="fig" id="fig-03-5">
+  <svg viewBox="0 0 720 280" role="img" aria-label="三种腾显存手段的收益与代价对比">
+    <g font-size="12">
+      <rect x="30" y="40" width="200" height="200" rx="10" fill="var(--fig-surface)" stroke="var(--fig-a)" stroke-width="2"/>
+      <rect x="260" y="40" width="200" height="200" rx="10" fill="var(--fig-surface)" stroke="var(--fig-b)" stroke-width="2"/>
+      <rect x="490" y="40" width="200" height="200" rx="10" fill="var(--fig-surface)" stroke="var(--fig-c)" stroke-width="2"/>
+
+      <text x="130" y="70" text-anchor="middle" font-size="14" fill="var(--fig-a)">量化权重</text>
+      <text x="360" y="70" text-anchor="middle" font-size="14" fill="var(--fig-b)">调小上下文</text>
+      <text x="590" y="70" text-anchor="middle" font-size="14" fill="var(--fig-c)">量化缓存</text>
+
+      <text x="46" y="100" fill="var(--fig-muted)">腾出：</text>
+      <text x="46" y="122" fill="var(--fig-good)">一次性一大块</text>
+      <text x="276" y="100" fill="var(--fig-muted)">腾出：</text>
+      <text x="276" y="122" fill="var(--fig-good)">按比例线性</text>
+      <text x="506" y="100" fill="var(--fig-muted)">腾出：</text>
+      <text x="506" y="122" fill="var(--fig-good)">缓存减半或更多</text>
+
+      <text x="46" y="156" fill="var(--fig-muted)">代价：</text>
+      <text x="46" y="178" fill="var(--fig-bad)">模型质量下降</text>
+      <text x="46" y="198" fill="var(--fig-muted)">第 8 章细算</text>
+      <text x="276" y="156" fill="var(--fig-muted)">代价：</text>
+      <text x="276" y="178" fill="var(--fig-bad)">长输入直接不支持</text>
+      <text x="276" y="198" fill="var(--fig-muted)">产品功能的取舍</text>
+      <text x="506" y="156" fill="var(--fig-muted)">代价：</text>
+      <text x="506" y="178" fill="var(--fig-bad)">短上下文时反而更慢</text>
+      <text x="506" y="198" fill="var(--fig-muted)">第 10 章细算</text>
+
+      <text x="130" y="226" text-anchor="middle" font-size="11" fill="var(--fig-muted)">先动这个</text>
+      <text x="360" y="226" text-anchor="middle" font-size="11" fill="var(--fig-muted)">问清业务再动</text>
+      <text x="590" y="226" text-anchor="middle" font-size="11" fill="var(--fig-muted)">最后才动</text>
+    </g>
+    <text x="360" y="268" text-anchor="middle" font-size="12.5" fill="var(--fig-c)">顺序是有道理的：代价越容易度量的，越该先试</text>
+  </svg>
+  <figcaption>
+    <b>图 3-5</b> 三个旋钮与它们的代价
+    <span class="fig-read">这张图在说：量化权重的代价能用评测量出来，调小上下文的代价是功能缺失——所以先动前者。</span>
+  </figcaption>
+  </figure>
+
+  <p>还有第四个办法：<b>换张显存更大的卡，或者用多张卡</b>。那是第 12 章的内容，代价是通信开销和复杂度。</p>
+  <p><b>这三个旋钮之外还有第零个，而且它不要你付质量的代价：把碎片消掉。</b>本章<a href="#s-limits">失效边界</a>那一节会给出的 <b>20.4%–38.2%</b> 实测说明，在按满预留的系统上，<b>光是换成分页管理就能多出两三倍的有效容量</b> <a class="mk mk-src" href="../../papers/03-serving-scheduling/vllm-pagedattention.pdf#page=2">[源 vLLM §1 图 2 p.2]</a>，而它不动精度、不动上下文长度。所以真实的调优顺序是：<b>先确认引擎已经在分页管理，再谈这三个旋钮</b>。</p>
+</section>
+
+<section class="s-limits" id="s-limits">
+  <h2>这套算法什么时候会失准</h2>
+  <ul>
+    <li><b>MoE 模型。</b>权重里只有一小部分在每次前向被激活，但<b>整套权重仍要常驻显存</b>。用总参数量算显存是对的，用它算计算量就错了</li>
+    <li><b>长上下文下激活不再是小头。</b>本章把激活当零头处理，在几千 token 时成立；到了几十万 token，某些实现里的中间张量会膨胀得很可观</li>
+    <li><b>分页式缓存管理会改变有效容量。</b>第 10 章会讲，按块分配能把碎片浪费压下去，实际装的比这里算的多 —— 所以<b>算出来的是下界</b></li>
+  </ul>
+
+  <figure class="fig" id="fig-03-6">
+  <svg viewBox="0 0 720 240" role="img" aria-label="按最大长度预留导致的内部碎片">
+    <text x="30" y="26" font-size="12.5" fill="var(--fig-muted)">按 max-model-len 给每条请求预留一整块：</text>
+
+    <g>
+      <rect x="40" y="44" width="200" height="30" rx="4" fill="none" stroke="var(--fig-line)" stroke-width="1.5"/>
+      <rect x="40" y="44" width="36" height="30" fill="var(--fig-b)" opacity="0.5"/>
+      <text x="252" y="64" font-size="11.5" fill="var(--fig-muted)">请求 A 只用了 180 token</text>
+      <rect x="40" y="82" width="200" height="30" rx="4" fill="none" stroke="var(--fig-line)" stroke-width="1.5"/>
+      <rect x="40" y="82" width="150" height="30" fill="var(--fig-b)" opacity="0.5"/>
+      <text x="252" y="102" font-size="11.5" fill="var(--fig-muted)">请求 B 用了 1500 token</text>
+      <rect x="40" y="120" width="200" height="30" rx="4" fill="none" stroke="var(--fig-line)" stroke-width="1.5"/>
+      <rect x="40" y="120" width="20" height="30" fill="var(--fig-b)" opacity="0.5"/>
+      <text x="252" y="140" font-size="11.5" fill="var(--fig-muted)">请求 C 只用了 60 token</text>
+    </g>
+
+    <text x="470" y="64" font-size="11.5" fill="var(--fig-bad)">灰白处是预留了却没用的</text>
+    <text x="470" y="140" font-size="11.5" fill="var(--fig-bad)">它占着位置，别人用不了</text>
+
+    <line x1="40" y1="166" x2="690" y2="166" stroke="var(--fig-line)" stroke-width="1"/>
+    <text x="40" y="192" font-size="12.5" fill="var(--fig-ink)">三条请求实际只用了预留量的约三分之一，</text>
+    <text x="40" y="214" font-size="12.5" fill="var(--fig-c)">但第四条请求进不来——因为按预留算，显存已经满了。</text>
+  </svg>
+  <figcaption>
+    <b>图 3-6</b> 预留式分配产生的碎片
+    <span class="fig-read">这张图在说：本章算出的并发上限是按满预留算的下界，第 10 章的分页管理正是来消灭这块浪费的。</span>
+  </figcaption>
+  </figure>
+
+  <p class="basis-note"><b>「约三分之一」不是估的，是量出来的。</b>PagedAttention 那篇论文对当时的几套系统做过剖析，
+  结论是<b>只有 20.4%–38.2% 的 KV 缓存显存真的用来存 token 状态</b>，其余全是内部碎片、外部碎片和冗余副本
+  <a class="mk mk-src" href="../../papers/03-serving-scheduling/vllm-pagedattention.pdf#page=2">[源 vLLM §1 图 2 p.2]</a>。
+  <b>所以本章算出的并发上限要分两种读法</b>：如果你的引擎按 <code>max-model-len</code> 满预留，
+  那它就是实际能跑的条数；如果用的是分页管理（vLLM 默认如此），实际能跑的会<b>明显多于</b>这个数——
+  这也解释了第 10 章开头那个「算出来 28 条、实际跑得更多」的落差。</p>
+
+  <ul>
+    <li><b>多模态模型。</b>图像和音频的编码器有自己的显存开销，而且视觉 token 的数量可能远超你以为的 <a class="mk mk-judge">[判断]</a></li>
+  </ul>
+  <p>还有一种失准是算式本身管不到的：<b>空闲会话也占着缓存</b>。用户打字打到一半走神、或者几小时后回来接着聊，他那份 KV 缓存一直躺在显存里，<b>明明没在用，却占着位置不让新请求进来</b>——于是实际能服务的并发比本章算出来的还少 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fkv-cache-offloading.md&amp;sec=Why%20does%20KV%20cache%20become">[源 Handbook · KV 卸载 §为什么成为瓶颈]</a>。第 10 章讲的卸载与驱逐就是针对这一类浪费。</p>
+  <p>用法还是那句：<b>算出来的数用来判断「大概能不能行」，上限以引擎日志为准。</b></p>
+</section>
+
+<section class="s-lab" id="s-lab">
+  <h2>动手：算出你的并发上限，再撞一次</h2>
+  <div class="lab-meta">
+    <span class="plat">本地（12 GB 正合适）</span><span>约 45 分钟</span>
+  </div>
+  <p>动手前先过一遍 <a href="E-cloud-setup.html">附录 E · 云环境搭建</a>——选卡、建 pod、参数默认值的核对状态都在那里。</p>
+
+  <div class="track">
+    <h3>纯算轨 <em>先做这个</em></h3>
+    <p>打开模型的 <code>config.json</code>，取四个字段：</p>
+    <pre><code>num_hidden_layers        层数
+num_key_value_heads      KV 头数   ← 没有这项才用 num_attention_heads
+hidden_size / num_attention_heads = head_dim
+torch_dtype              精度</code></pre>
+    <p>算出三个数：单 token 缓存字节、总可容纳 token 数、2048 长度下的并发上限。<b>写下预测：第几条请求开始排队？</b></p>
+  </div>
+
+  <div class="track">
+    <h3>有卡轨 <em>验证</em></h3>
+    <pre><code>vllm serve &lt;模型&gt; --max-model-len 2048 --max-num-seqs 128
+# 启动日志里找 KV cache 的块数 / token 容量，和你算的对比
+
+# 然后真的打满并发，看第几条开始等
+vllm bench serve --model &lt;模型&gt; --max-concurrency 32</code></pre>
+  </div>
+
+  <p class="verify"><b>验证点：</b>你算的并发上限和实际开始排队的位置应在同一量级。<b>顺带做个对照</b>：把 <code>--max-model-len</code> 砍半，并发上限应该翻倍——这验证了缓存和上下文长度是线性关系。如果没翻倍，说明瓶颈已经不在缓存上了。</p>
+</section>
+
+<section class="s-source" id="s-source">
+  <h2>想深入的话</h2>
+  <ul>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fgetting-started%2Fcalculating-gpu-memory-for-llms.md">Handbook · 显存计算</a>
+      <span class="why">权重那条估算式（<code>参数量 × 位宽/8 × (1+开销)</code>）与它自己写明的「这不是精确容量模型」。<b>注意它没有逐 token 的 KV 公式，也没讲 GQA</b></span></li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=What%20about%20memory%3F">Scaling Book · 显存</a>
+      <span class="why">带推导，并讨论了长上下文下各项占比的变化</span></li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fgetting-started%2Fchoosing-the-right-gpu.md">Handbook · 怎么选 GPU</a>
+      <span class="why">反过来用这套算法：先定负载，再倒推该买多大显存</span></li>
+  </ul>
+</section>
+
+<section class="s-feynman" id="s-feynman">
+  <h2>讲给别人听</h2>
+
+  <div class="fey" data-fey="03-1" data-min="120">
+    <p class="fey-q"><b>L1 讲机制</b>　不用这几个词——<span class="fey-ban"><code>KV cache</code><code>显存</code><code>并发</code></span>——解释为什么一张卡能同时服务的人数是有硬上限的，而且这个上限和卡算得快不快基本无关。</p>
+    <textarea placeholder="绕开术语讲清楚。"></textarea>
+    <div class="fey-bar"><span class="fey-count">0 / 120 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
+    <div class="fey-ref" hidden>
+      <p>把卡想成一张桌子。模型本身是一摞必须一直摊在桌上的参考书，占掉大半张桌子，而且挪不走。</p>
+      <p>每接待一位客人，还要在剩下的空位上给他摊开一叠草稿纸，记他说过的话。客人说得越多，他那叠纸越厚。桌子的剩余面积是固定的，所以能同时接待几位，取决于「还剩多少空位」除以「每人平均占多大」。</p>
+      <p>这件事和你算得多快没关系——手速再快，桌子也只有那么大。想多接几位，要么换一套更薄的参考书，要么限制每人能说多少话。</p>
+    </div>
+  </div>
+
+  <div class="fey" data-fey="03-2" data-min="80">
+    <p class="fey-q"><b>L2 做预测</b>　先写预测再验算：一个 7B 模型从多头注意力换成 8 个 KV 头的分组查询注意力。(a) 权重大小怎么变？(b) 单 token 缓存怎么变？(c) 在 12 GB 卡上的并发上限怎么变？</p>
+    <textarea placeholder="三问分开答，注意哪些量会变哪些不会。"></textarea>
+    <div class="fey-bar"><span class="fey-count">0 / 80 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
+    <div class="fey-ref" hidden>
+      <p>(a) <b>几乎不变。</b>KV 投影那部分参数确实变少了，但它在总参数里占比很小，7B 还是 7B 的量级。</p>
+      <p>(b) <b>变成 1/4</b>（32 个 KV 头 → 8 个，公式里就是这一项直接除以 4）。</p>
+      <p>(c) <b>约变成 4 倍</b>，从约 7 条到约 28 条。因为权重占用没变，留给缓存的预算不变，而每条的单价降到 1/4。</p>
+      <p>容易错的是 (a)：会下意识以为「头数少了，模型就小了」。实际上注意力头数没变，只是多个查询头共享同一组 K/V——<b>省的是缓存，不是参数</b>。</p>
+    </div>
+  </div>
+
+  <div class="fey" data-fey="03-3" data-min="80">
+    <p class="fey-q"><b>L3 讲边界</b>　本章算出的并发上限，在哪些情况下会明显偏离实际？举两种，并说明偏高还是偏低。</p>
+    <textarea placeholder="注意方向：偏高和偏低的后果完全不同。"></textarea>
+    <div class="fey-bar"><span class="fey-count">0 / 80 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
+    <div class="fey-ref" hidden>
+      <p><b>算得偏低</b>（实际能装更多）：一是分页式缓存管理把碎片浪费压下去了；二是实际请求的上下文长度远达不到 <code>max-model-len</code>，而我们是按满算的；三是多条请求共享前缀时缓存可以复用（第 10 章）。</p>
+      <p><b>算得偏高</b>（实际装不下）：一是长上下文下激活不再是小头；二是框架预留比估计的多；三是多模态模型的视觉 token 数量远超预期，一张图可能顶上千个 token。</p>
+      <p>方向很重要：<b>算偏低只是浪费，算偏高会 OOM。</b>所以实践中要留安全边际，并以引擎日志为准。</p>
+    </div>
+  </div>
+</section>
+
+<section class="ch-next">
+  <h2>下一章</h2>
+  <p>到这里你能算出「能服务几个人」和「算力有没有被喂饱」。但还缺一样：<b>怎么衡量服务得好不好</b>。第 4 章拆开「快」这个字——它至少有四五种互相冲突的意思，选错一种，前面所有优化都会用错地方。</p>
+</section>
+
+</main>
+
+<script src="../app/toc.js"></script>
+<script src="../app/tutorial.js"></script>
+<script src="../app/md.js"></script>
+<script src="../app/excerpt.js"></script>
+<script src="../app/widgets/w2.js"></script>
+</body>
+</html>

@@ -1,0 +1,544 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>第 07 章 · 注意力的演化</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../app/tutorial.css">
+</head>
+<body>
+<nav id="site-nav"></nav>
+
+<main class="chapter wrap" data-ch="07">
+
+<header class="ch-head">
+  <p class="ch-kicker">第 07 章</p>
+  <h1>注意力的演化</h1>
+  <p class="ch-question">本章回答：这四代优化，每一代到底省掉了什么？</p>
+</header>
+
+<section class="s-basis" id="s-basis">
+  <h2>本章依据</h2>
+  <ul>
+    <li><a href="../../papers/02-attention-kernels/online-softmax.pdf#page=3">Online normalizer calculation for softmax，Algorithm 3 与 Theorem 1（p.3）</a> —— 递推式的数学来源与它的归纳法证明</li>
+    <li><a href="../../papers/02-attention-kernels/flashattention.pdf#page=4">FlashAttention §2.2 Algorithm 0 与 §3.1 Tiling（p.4）</a>、<a href="../../papers/02-attention-kernels/flashattention.pdf#page=5">§3.1 Recomputation 与 Theorem 1（p.5）</a>、<a href="../../papers/02-attention-kernels/flashattention.pdf#page=6">§3.2 Theorem 2 与 Figure 2（p.6）</a> —— 第一代的动机、做法、访存量与实测数字</li>
+    <li><a href="../../papers/02-attention-kernels/flashattention-2.pdf#page=2">FlashAttention-2 §1（p.2）</a> 与 <a href="../../papers/02-attention-kernels/flashattention-2.pdf#page=8">§3.2 Parallelism（p.8）</a> —— 并行划分的改动及其动机</li>
+    <li><a href="../../papers/02-attention-kernels/flashattention-3.pdf#page=1">FlashAttention-3 摘要与 §1（p.1）</a>、<a href="../../papers/02-attention-kernels/flashattention-3.pdf#page=2">§1 三项技术与脚注 1（p.2）</a> —— 异步与低精度，以及它到底绑不绑架构</li>
+    <li><a href="../../papers/02-attention-kernels/flashinfer.pdf#page=1">FlashInfer 摘要与 §1（p.1）</a> —— 服务场景的不规则输入，以及它被哪些框架采用</li>
+    <li>第 5、6 章 —— 存储层级与访存规则</li>
+  </ul>
+  <p class="basis-note">本章有 <b>1</b> 处 <code>[判断]</code>。正文每一条关键论断后面都挂了可点开的页级出处，<b>点进去就是论文那一页</b>；所有示意图是自绘的，不是论文插图的复制。</p>
+</section>
+
+<section class="s-scene" id="s-scene">
+  <h2>一个放不下的方阵</h2>
+  <p>注意力要做的事，本质上是让每个 token 去看所有 token，算出一组权重。这意味着中间会出现一个 <b>N × N</b> 的分数矩阵——N 是序列长度。</p>
+  <p>算一下它多大。序列 4096，FP16，单个注意力头：</p>
+  <div class="calc">
+    4096 × 4096 × 2 字节 = <b>33.5 MB</b>　（单头） <a class="mk mk-calc">[算]</a><br>
+    32 个头 = <b>约 1.07 GB</b>　（单层、单条请求）
+  </div>
+  <p>而第 5 章那张存储层级图里，离计算单元最近的共享内存是<b>百 KB 量级</b>。论文自己给的 A100 数字是：HBM 40–80 GB、带宽 1.5–2.0 TB/s，而<b>每个 SM 上的共享内存只有 192 KB</b>，带宽约 19 TB/s <a class="mk mk-src" href="../../papers/02-attention-kernels/flashattention.pdf#page=3">[源 FlashAttention §2.1 p.3]</a>。</p>
+  <p>差了<b>三个数量级</b>。所以这个矩阵只能放在最慢的显存里，而且要写进去一次、再读出来一次——论文把朴素做法写成了三行伪码，中间矩阵 S 和 P 在那三行里<b>各被写进 HBM 一次、再读出来一次</b>，占用 Θ(N²) <a class="mk mk-src" href="../../papers/02-attention-kernels/flashattention.pdf#page=4">[源 FlashAttention §2.2 Algorithm 0 p.4]</a>。第 6 章讲的融合在这里失效了——<b>中间结果大到根本没地方藏</b>。</p>
+  <p>接下来四代工作做的是同一件事：<b>让这个矩阵根本不要被完整地造出来。</b></p>
+</section>
+
+<section class="s-mech" id="s-mech">
+  <h2>问题出在哪一步</h2>
+
+  <figure class="fig" id="fig-07-1">
+  <div class="fig-scroll">
+  <svg viewBox="0 0 720 300" role="img" aria-label="朴素注意力的三步，中间产生无法放入快速存储的大方阵">
+    <defs><marker id="ah-07-1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="var(--fig-muted)"/></marker></defs>
+
+    <rect x="24" y="80" width="86" height="90" rx="6" fill="var(--fig-a)" opacity="0.25" stroke="var(--fig-a)" stroke-width="1.5"/>
+    <text x="67" y="130" text-anchor="middle" font-size="12" fill="var(--fig-ink)">Q, K</text>
+    <text x="67" y="186" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">N × d　不大</text>
+
+    <line x1="112" y1="125" x2="146" y2="125" stroke="var(--fig-muted)" stroke-width="2" marker-end="url(#ah-07-1)"/>
+
+    <rect x="152" y="46" width="160" height="160" rx="6" fill="var(--fig-bad)" opacity="0.3" stroke="var(--fig-bad)" stroke-width="2"/>
+    <text x="232" y="118" text-anchor="middle" font-size="13" fill="var(--fig-ink)">分数矩阵</text>
+    <text x="232" y="140" text-anchor="middle" font-size="12" fill="var(--fig-bad)">N × N</text>
+    <text x="232" y="224" text-anchor="middle" font-size="11" fill="var(--fig-bad)">1 GB 量级，只能放显存</text>
+
+    <line x1="314" y1="125" x2="348" y2="125" stroke="var(--fig-muted)" stroke-width="2" marker-end="url(#ah-07-1)"/>
+
+    <rect x="354" y="46" width="160" height="160" rx="6" fill="var(--fig-bad)" opacity="0.3" stroke="var(--fig-bad)" stroke-width="2"/>
+    <text x="434" y="118" text-anchor="middle" font-size="13" fill="var(--fig-ink)">softmax 后</text>
+    <text x="434" y="140" text-anchor="middle" font-size="12" fill="var(--fig-bad)">还是 N × N</text>
+    <text x="434" y="224" text-anchor="middle" font-size="11" fill="var(--fig-bad)">又写一遍、又读一遍</text>
+
+    <line x1="516" y1="125" x2="550" y2="125" stroke="var(--fig-muted)" stroke-width="2" marker-end="url(#ah-07-1)"/>
+
+    <rect x="556" y="80" width="86" height="90" rx="6" fill="var(--fig-good)" opacity="0.3" stroke="var(--fig-good)" stroke-width="1.5"/>
+    <text x="599" y="130" text-anchor="middle" font-size="12" fill="var(--fig-ink)">输出</text>
+    <text x="599" y="186" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">N × d　又变小了</text>
+
+    <text x="360" y="266" text-anchor="middle" font-size="12.5" fill="var(--fig-c)">进去的小、出来的小，中间却鼓起一个巨大的包——而它纯属中间产物</text>
+    <text x="360" y="288" text-anchor="middle" font-size="11.5" fill="var(--fig-muted)">注意：softmax 要看完一整行才能归一化，这正是它难以分块的原因</text>
+  </svg>
+  </div>
+  <figcaption>
+    <b>图 7-1</b> 朴素注意力的中间膨胀
+    <span class="fig-read">这张图在说：真正的麻烦不是计算，是中间那个谁也装不下、却必须完整写出来的方阵。</span>
+  </figcaption>
+  </figure>
+
+  <p>最后那句话是关键。softmax 要先知道一整行的最大值和总和，才能算出任何一个元素的最终值。<b>看起来必须先把整行造出来。</b>FlashAttention 论文把这个障碍说成一句话：<b>softmax 把 K 的各列耦合在了一起</b> <a class="mk mk-src" href="../../papers/02-attention-kernels/flashattention.pdf#page=4">[源 FlashAttention §3.1 Tiling p.4]</a>。</p>
+
+  <p>解开这个锁的不是 FlashAttention，而是比它早四年的一篇小论文。<b>时间线值得记一下</b>：递推式 softmax 是 2018 年 Milakov 与 Gimelshein 做的，当时的目标只是让 softmax 少读几次显存；FlashAttention（2022）把它当成现成工具用在注意力上 <a class="mk mk-src" href="../../papers/02-attention-kernels/online-softmax.pdf#page=3">[源 Online softmax Algorithm 3 p.3]</a>。</p>
+
+  <figure class="fig" id="fig-07-2">
+  <svg viewBox="0 0 720 280" role="img" aria-label="online softmax 边看边修正，不需要先看完整行">
+    <text x="30" y="26" font-size="12.5" fill="var(--fig-bad)">常规做法：必须先扫完一整行</text>
+    <g>
+      <rect x="30" y="40" width="440" height="24" rx="4" fill="var(--fig-bad)" opacity="0.25" stroke="var(--fig-bad)" stroke-width="1.2"/>
+      <text x="250" y="57" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)">第一遍：找最大值</text>
+      <rect x="30" y="70" width="440" height="24" rx="4" fill="var(--fig-bad)" opacity="0.25" stroke="var(--fig-bad)" stroke-width="1.2"/>
+      <text x="250" y="87" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)">第二、三遍：求和，再逐个归一化</text>
+      <text x="486" y="72" font-size="11.5" fill="var(--fig-bad)">整行必须留着</text>
+    </g>
+
+    <line x1="30" y1="112" x2="690" y2="112" stroke="var(--fig-line)" stroke-width="1"/>
+
+    <text x="30" y="140" font-size="12.5" fill="var(--fig-good)">递推做法：来一块算一块，随时可以停</text>
+    <g>
+      <rect x="30" y="154" width="100" height="26" rx="4" fill="var(--fig-good)" opacity="0.3" stroke="var(--fig-good)" stroke-width="1.2"/>
+      <text x="80" y="172" text-anchor="middle" font-size="11" fill="var(--fig-ink)">块 1</text>
+      <rect x="140" y="154" width="100" height="26" rx="4" fill="var(--fig-good)" opacity="0.3" stroke="var(--fig-good)" stroke-width="1.2"/>
+      <text x="190" y="172" text-anchor="middle" font-size="11" fill="var(--fig-ink)">块 2</text>
+      <rect x="250" y="154" width="100" height="26" rx="4" fill="var(--fig-good)" opacity="0.3" stroke="var(--fig-good)" stroke-width="1.2"/>
+      <text x="300" y="172" text-anchor="middle" font-size="11" fill="var(--fig-ink)">块 3</text>
+      <text x="372" y="172" font-size="11.5" fill="var(--fig-muted)">…</text>
+    </g>
+    <g font-size="10.5" fill="var(--fig-muted)">
+      <text x="80" y="196" text-anchor="middle">记下目前</text><text x="80" y="210" text-anchor="middle">最大值和和</text>
+      <text x="190" y="196" text-anchor="middle">发现更大的？</text><text x="190" y="210" text-anchor="middle">把旧结果缩放一下</text>
+      <text x="300" y="196" text-anchor="middle">继续累加</text><text x="300" y="210" text-anchor="middle">结果始终正确</text>
+    </g>
+    <path d="M130,167 L138,167 M240,167 L248,167" stroke="var(--fig-good)" stroke-width="2"/>
+
+    <rect x="430" y="148" width="258" height="70" rx="8" fill="var(--fig-c)" opacity="0.12" stroke="var(--fig-c)" stroke-width="1.5"/>
+    <text x="446" y="170" font-size="11.5" fill="var(--fig-c)">关键在于"缩放"这一步：</text>
+    <text x="446" y="190" font-size="11.5" fill="var(--fig-ink)">遇到更大的值时，用一个比例因子</text>
+    <text x="446" y="208" font-size="11.5" fill="var(--fig-ink)">把已累积的结果修正过来。</text>
+
+    <text x="30" y="250" font-size="12.5" fill="var(--fig-c)">结论：softmax 不必先看完整行——它可以边走边修。</text>
+    <text x="30" y="272" font-size="11.5" fill="var(--fig-muted)">这个结果本身与性能无关，但它解开了"分块计算"的锁。</text>
+  </svg>
+  <figcaption>
+    <b>图 7-2</b> 递推式 softmax
+    <span class="fig-read">这张图在说：只要允许回头修正已有结果，就不必把整行留在手里——大方阵因此变得可以拆开算。</span>
+  </figcaption>
+  </figure>
+
+  <p>图里"记下两个数"不是打比方，论文里就是两个数：<b>目前见过的最大值 m，和一个累计量 d</b>。每读到一个新元素，先把 m 更新，再<b>按新旧最大值之差把 d 缩放一遍</b>，然后才把新值加进去 <a class="mk mk-src" href="../../papers/02-attention-kernels/online-softmax.pdf#page=3">[源 Online softmax Algorithm 3 p.3]</a>。</p>
+  <p>省下的遍数可以数清楚：<b>安全版 softmax 要扫三遍</b>（找最大值、求和、逐个归一化），<b>递推版只要两遍</b>——前两遍被合并了 <a class="mk mk-src" href="../../papers/02-attention-kernels/online-softmax.pdf#page=2">[源 Online softmax Algorithm 2 p.2]</a>。这个"少一遍"听着不起眼，但它的真正价值不在省那一遍，而在于<b>它让"只看过一部分数据也能给出正确的中间结果"成为可能</b>。</p>
+  <p>而且这不是"大概对"。论文给了 Theorem 1 并用数学归纳法证明：走完全部元素后，递推得到的 m 和 d <b>与先扫完整行再算的结果完全相同</b> <a class="mk mk-src" href="../../papers/02-attention-kernels/online-softmax.pdf#page=3">[源 Online softmax Theorem 1 p.3]</a>。</p>
+
+  <p>锁一解开，第一代的做法就顺理成章：<b>把 Q、K、V 切成小块，每次只把一小块搬进片上的快速存储，在那里把这一块的贡献算完、累加进输出，然后丢掉</b>。论文的说法是：把输入切块、载入 SRAM、<b>在相加之前先给每块的输出乘上正确的归一化因子，最后就能得到正确结果</b> <a class="mk mk-src" href="../../papers/02-attention-kernels/flashattention.pdf#page=4">[源 FlashAttention §3.1 p.4]</a>。大方阵从头到尾没有被完整造出来过。</p>
+
+  <figure class="fig" id="fig-07-3">
+  <div class="fig-scroll">
+    <svg viewBox="0 0 720 320" role="img" aria-label="分块计算：每次只把一小块载入片上存储，累加后丢弃">
+    <defs><marker id="ah-07-3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="var(--fig-good)"/></marker></defs>
+    <rect x="24" y="40" width="190" height="210" rx="8" fill="var(--fig-b)" opacity="0.14" stroke="var(--fig-b)" stroke-width="1.5"/>
+    <text x="119" y="62" text-anchor="middle" font-size="12.5" fill="var(--fig-b)">显存里的 K、V</text>
+    <g fill="var(--fig-b)" opacity="0.45">
+      <rect x="44" y="76" width="150" height="26" rx="3"/><rect x="44" y="108" width="150" height="26" rx="3"/>
+      <rect x="44" y="140" width="150" height="26" rx="3"/><rect x="44" y="172" width="150" height="26" rx="3"/>
+      <rect x="44" y="204" width="150" height="26" rx="3"/>
+    </g>
+    <text x="119" y="94" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">块 1</text>
+    <text x="119" y="126" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">块 2</text>
+
+    <path d="M200,89 C250,89 250,130 288,130" fill="none" stroke="var(--fig-a)" stroke-width="2"/>
+    <path d="M200,121 C250,121 250,140 288,140" fill="none" stroke="var(--fig-a)" stroke-width="2" stroke-dasharray="4 3"/>
+
+    <rect x="294" y="80" width="190" height="130" rx="8" fill="var(--fig-surface)" stroke="var(--fig-good)" stroke-width="2"/>
+    <text x="389" y="102" text-anchor="middle" font-size="12.5" fill="var(--fig-good)">片上快速存储</text>
+    <text x="389" y="124" text-anchor="middle" font-size="11" fill="var(--fig-ink)">一次只放一小块</text>
+    <text x="389" y="146" text-anchor="middle" font-size="11" fill="var(--fig-ink)">算完这块的贡献</text>
+    <text x="389" y="168" text-anchor="middle" font-size="11" fill="var(--fig-ink)">用递推式累加进输出</text>
+    <text x="389" y="192" text-anchor="middle" font-size="11" fill="var(--fig-bad)">然后丢掉，不写回</text>
+
+    <path d="M490,145 L540,145" stroke="var(--fig-good)" stroke-width="2.5" marker-end="url(#ah-07-3)"/>
+    <rect x="546" y="112" width="150" height="66" rx="8" fill="var(--fig-good)" opacity="0.25" stroke="var(--fig-good)" stroke-width="1.5"/>
+    <text x="621" y="140" text-anchor="middle" font-size="12" fill="var(--fig-ink)">输出 N × d</text>
+    <text x="621" y="162" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">边算边累加</text>
+
+    <text x="360" y="246" text-anchor="middle" font-size="12.5" fill="var(--fig-c)">大方阵从未完整存在过——它只是一连串转瞬即逝的小块</text>
+
+    <rect x="120" y="262" width="480" height="44" rx="8" fill="var(--fig-warn)" opacity="0.14" stroke="var(--fig-warn)" stroke-width="1.5"/>
+    <text x="360" y="282" text-anchor="middle" font-size="11.5" fill="var(--fig-warn)">代价：反向传播需要的中间值也没留，要用时重算一遍。</text>
+    <text x="360" y="300" text-anchor="middle" font-size="11.5" fill="var(--fig-muted)">多算一些、少搬很多——在受带宽限制时这笔买卖很划算。</text>
+  </svg>
+  </div>
+  <figcaption>
+    <b>图 7-3</b> 分块与重计算
+    <span class="fig-read">这张图在说：用「多算一点」换「少搬很多」，这是第 2 章那条规律最漂亮的一次应用。</span>
+  </figcaption>
+  </figure>
+
+  <p>图里"丢掉"的那部分要说清楚：丢掉的是 N×N 的中间矩阵，<b>留下的是输出 O 和每行那两个统计量</b>。有了这两样，反向传播时可以在片上从 Q、K、V 的块里<b>重算</b>出 S 和 P，而不必从 HBM 把它们读回来 <a class="mk mk-src" href="../../papers/02-attention-kernels/flashattention.pdf#page=5">[源 FlashAttention §3.1 Recomputation p.5]</a>。</p>
+  <p>这笔买卖划算到什么程度，论文把它写成了一句对照：<b>即使 FLOPs 更多，重算仍然让反向传播变快</b>，原因只有一个——访存少了 <a class="mk mk-src" href="../../papers/02-attention-kernels/flashattention.pdf#page=5">[源 FlashAttention §3.1 p.5]</a>。这句话值得你记住，它是整章的缩影。</p>
+
+  <aside class="misconception">
+    <h3>常见误解</h3>
+    <p><b>很多人以为</b>这类优化减少了计算量。<b>其实</b>计算量不降反升（因为要重算）。<b>因为</b>省下来的是显存访问：中间矩阵不再写入和读出。在受带宽限制的场景里，少搬远比少算值钱——这正是第 2 章和第 6 章反复讲的那条规律。</p>
+    <p><b>但对本教程要紧的是下一句：「计算量不降反升」说的是训练。</b>重算只发生在<b>反向传播</b>——而推理只有前向，<b>一次重算都不做</b>。所以在推理里，第一代给你的是<b>纯粹的访存收益，不用付任何额外的 FLOPs</b>。这条差别在读论文的基准时会咬人：论文里那些「前向 + 反向」的对比数字，不能直接搬来预测你的推理加速。</p>
+    <p>这一条不用你信我，论文有一张三列的小表，就是为了把它钉死的。同一个 GPT-2 medium、同一张 A100、前向加反向 <a class="mk mk-src" href="../../papers/02-attention-kernels/flashattention.pdf#page=6">[源 FlashAttention Figure 2 左 p.6]</a>：</p>
+    <div class="calc">
+      朴素实现：<b>66.6 GFLOPs</b>　/　HBM 读写 <b>40.3 GB</b>　/　<b>41.7 ms</b><br>
+      第一代：　<b>75.2 GFLOPs</b>　/　HBM 读写 <b>4.4 GB</b>　/　<b>7.3 ms</b><br>
+      <span>→ 算得多了 <b>13%</b>，搬得少了 <b>9.2 倍</b>，跑得快了 <b>5.7 倍</b></span> <a class="mk mk-calc">[算]</a>
+    </div>
+    <p><b>请盯着第一列看三秒</b>：FLOPs 是<b>升</b>的。如果你拿 FLOPs 当性能指标，会得出"这个优化让它变慢了"的结论。论文在引言里正是这样批评前人的——那些近似方法<b>只盯着减少 FLOPs，而 FLOPs 未必和实际耗时相关</b> <a class="mk mk-src" href="../../papers/02-attention-kernels/flashattention.pdf#page=1">[源 FlashAttention §1 p.1]</a>。</p>
+    <p><b>很多人以为</b>这是一种近似，会损失精度。<b>其实</b>它是<b>数学上精确</b>的，输出和朴素实现一致（除去浮点累加顺序造成的微小差异）。<b>因为</b>递推式 softmax 是恒等变形，不是近似。这一点很重要：你不需要在"快"和"对"之间做选择。</p>
+    <p>这个"精确"不是我的转述，是写进论文标题里的词——<b>Exact Attention</b> <a class="mk mk-src" href="../../papers/02-attention-kernels/flashattention.pdf#page=1">[源 FlashAttention 标题与摘要 p.1]</a>；第二代的摘要里也专门又说了一次「<b>with no approximation</b>」 <a class="mk mk-src" href="../../papers/02-attention-kernels/flashattention-2.pdf#page=1">[源 FlashAttention-2 摘要 p.1]</a>。两代作者都把这个词放在最显眼的位置，是因为当时一大片同期工作都是靠牺牲质量换速度的。</p>
+  </aside>
+</section>
+
+<section class="s-quant" id="s-quant">
+  <h2>四代各自动了什么</h2>
+
+  <p>第一代解决了"矩阵放不下"。后面三代解决的是不同的问题。</p>
+  <p>怎么知道"放不下"已经不是瓶颈了？看第二代论文给第一代打的分：<b>第一代只跑到理论峰值算力的 25–40%</b> <a class="mk mk-src" href="../../papers/02-attention-kernels/flashattention-2.pdf#page=1">[源 FlashAttention-2 摘要 p.1]</a>，<b>而优化过的矩阵乘能跑到 80–90%</b> <a class="mk mk-src" href="../../papers/02-attention-kernels/flashattention-2.pdf#page=2">[源 FlashAttention-2 §1 p.2]</a>。访存已经砍到很低了，<b>差距变成了"硬件没吃饱"</b>——所以第二代根本没再碰访存。</p>
+
+  <figure class="fig" id="fig-07-4">
+  <div class="fig-scroll">
+  <svg viewBox="0 0 720 300" role="img" aria-label="第一代与第二代在并行划分上的差别">
+    <text x="30" y="26" font-size="12.5" fill="var(--fig-muted)">第一代：并行主要按「批 × 注意力头」切</text>
+    <g>
+      <rect x="30" y="40" width="300" height="80" rx="7" fill="var(--fig-a)" opacity="0.15" stroke="var(--fig-a)" stroke-width="1.5"/>
+      <g fill="var(--fig-a)" opacity="0.5">
+        <rect x="44" y="54" width="52" height="52" rx="4"/><rect x="104" y="54" width="52" height="52" rx="4"/>
+        <rect x="164" y="54" width="52" height="52" rx="4"/><rect x="224" y="54" width="52" height="52" rx="4"/>
+      </g>
+      <text x="300" y="84" font-size="11" fill="var(--fig-muted)">…</text>
+    </g>
+    <text x="350" y="62" font-size="11.5" fill="var(--fig-ink)">批大、头多时，并行度充足</text>
+    <text x="350" y="84" font-size="11.5" fill="var(--fig-bad)">但推理时批常常很小——</text>
+    <text x="350" y="104" font-size="11.5" fill="var(--fig-bad)">SM 填不满，大量单元闲置</text>
+
+    <line x1="30" y1="138" x2="690" y2="138" stroke="var(--fig-line)" stroke-width="1"/>
+
+    <text x="30" y="166" font-size="12.5" fill="var(--fig-muted)">第二代：把序列维度也拿来切</text>
+    <g>
+      <rect x="30" y="180" width="300" height="80" rx="7" fill="var(--fig-good)" opacity="0.15" stroke="var(--fig-good)" stroke-width="1.5"/>
+      <g fill="var(--fig-good)" opacity="0.5">
+        <rect x="44" y="192" width="24" height="24" rx="3"/><rect x="74" y="192" width="24" height="24" rx="3"/>
+        <rect x="104" y="192" width="24" height="24" rx="3"/><rect x="134" y="192" width="24" height="24" rx="3"/>
+        <rect x="164" y="192" width="24" height="24" rx="3"/><rect x="194" y="192" width="24" height="24" rx="3"/>
+        <rect x="44" y="222" width="24" height="24" rx="3"/><rect x="74" y="222" width="24" height="24" rx="3"/>
+        <rect x="104" y="222" width="24" height="24" rx="3"/><rect x="134" y="222" width="24" height="24" rx="3"/>
+        <rect x="164" y="222" width="24" height="24" rx="3"/><rect x="194" y="222" width="24" height="24" rx="3"/>
+      </g>
+      <text x="250" y="220" font-size="11" fill="var(--fig-muted)">更多更小的任务</text>
+    </g>
+    <text x="350" y="202" font-size="11.5" fill="var(--fig-good)">即使批只有 1，长序列也能切出足够多的任务</text>
+    <text x="350" y="224" font-size="11.5" fill="var(--fig-ink)">同时减少了非矩阵乘运算的占比</text>
+    <text x="350" y="246" font-size="11.5" fill="var(--fig-muted)">让 Tensor Core 的占比更高</text>
+
+    <text x="30" y="288" font-size="12.5" fill="var(--fig-c)">同样的算法，换个切法——这一代解决的是「硬件没吃饱」，不是「放不下」。</text>
+  </svg>
+  </div>
+  <figcaption>
+    <b>图 7-4</b> 第二代改的是并行划分
+    <span class="fig-read">这张图在说：推理时批往往很小，按头切不够分——把序列也切开，才填得满几十个 SM。</span>
+  </figcaption>
+  </figure>
+
+  <p>这张图的两条论断在论文里分别对应一句话。<b>切序列这件事</b>：第二代"在批和头之外，额外沿序列长度维度做并行"，理由是<b>长序列场景通常意味着批很小或头很少</b>，不切序列就填不满 SM <a class="mk mk-src" href="../../papers/02-attention-kernels/flashattention-2.pdf#page=8">[源 FlashAttention-2 §3.2 Parallelism p.8]</a>。<b>非矩阵乘运算这件事</b>：它们虽然只占总 FLOPs 的一小部分，却<b>格外费时间——因为矩阵乘单元的吞吐可以比非矩阵乘高出 16 倍</b> <a class="mk mk-src" href="../../papers/02-attention-kernels/flashattention-2.pdf#page=2">[源 FlashAttention-2 §1 p.2]</a>。</p>
+  <p>那个 16 倍是本章最该带走的硬件常识之一：<b>在这种卡上，一次 exp 比一次乘加贵得多</b>。所以"减少非矩阵乘运算"不是抠细节，而是和减少访存同一量级的优化方向。</p>
+  <p class="basis-note">一处用词说明：论文把批小的原因归给"序列长"，而图里写的是"推理时批常常很小"。<b>机制是同一个</b>（批 × 头的乘积不够填满 SM），只是推理场景里批小还有别的原因——这层转述是作者加的，论文没有讨论推理。</p>
+
+  <figure class="fig" id="fig-07-5">
+  <svg viewBox="0 0 720 260" role="img" aria-label="第三代用异步让搬运和计算重叠，并引入更低精度">
+    <text x="30" y="26" font-size="12.5" fill="var(--fig-bad)">之前：搬一块、算一块，交替等待</text>
+    <g>
+      <rect x="30" y="40" width="90" height="22" rx="3" fill="var(--fig-b)" opacity="0.45"/>
+      <rect x="124" y="40" width="70" height="22" rx="3" fill="var(--fig-a)" opacity="0.45"/>
+      <rect x="198" y="40" width="90" height="22" rx="3" fill="var(--fig-b)" opacity="0.45"/>
+      <rect x="292" y="40" width="70" height="22" rx="3" fill="var(--fig-a)" opacity="0.45"/>
+      <rect x="366" y="40" width="90" height="22" rx="3" fill="var(--fig-b)" opacity="0.45"/>
+      <rect x="460" y="40" width="70" height="22" rx="3" fill="var(--fig-a)" opacity="0.45"/>
+    </g>
+    <text x="546" y="56" font-size="11.5" fill="var(--fig-bad)">总长 = 搬 + 算</text>
+
+    <text x="30" y="106" font-size="12.5" fill="var(--fig-good)">第三代：让下一块的搬运和这一块的计算同时进行</text>
+    <g>
+      <rect x="30" y="120" width="90" height="22" rx="3" fill="var(--fig-b)" opacity="0.45"/>
+      <rect x="124" y="120" width="90" height="22" rx="3" fill="var(--fig-b)" opacity="0.45"/>
+      <rect x="218" y="120" width="90" height="22" rx="3" fill="var(--fig-b)" opacity="0.45"/>
+      <rect x="312" y="120" width="90" height="22" rx="3" fill="var(--fig-b)" opacity="0.45"/>
+      <text x="420" y="136" font-size="11" fill="var(--fig-b)">搬运不停</text>
+      <rect x="124" y="148" width="70" height="22" rx="3" fill="var(--fig-a)" opacity="0.45"/>
+      <rect x="218" y="148" width="70" height="22" rx="3" fill="var(--fig-a)" opacity="0.45"/>
+      <rect x="312" y="148" width="70" height="22" rx="3" fill="var(--fig-a)" opacity="0.45"/>
+      <text x="420" y="164" font-size="11" fill="var(--fig-a)">计算也不停</text>
+    </g>
+    <text x="546" y="140" font-size="11.5" fill="var(--fig-good)">总长 ≈ 两者的较大者</text>
+
+    <rect x="30" y="192" width="660" height="52" rx="8" fill="var(--fig-warn)" opacity="0.12" stroke="var(--fig-warn)" stroke-width="1.5"/>
+    <text x="46" y="214" font-size="12" fill="var(--fig-warn)">这一代的实现依赖 Hopper 的异步单元：TMA 与 WGMMA。</text>
+    <text x="46" y="234" font-size="11.5" fill="var(--fig-muted)">在 Ada（如 RTX 4070）上装不上——所以本章这一节只读不做，想实测要租 H100。</text>
+  </svg>
+  <figcaption>
+    <b>图 7-5</b> 第三代：把搬运藏到计算背后
+    <span class="fig-read">这张图在说：前两代减少搬运量，这一代让剩下的搬运不再占用时间——但它绑定特定架构。</span>
+  </figcaption>
+  </figure>
+
+  <p>同一把尺子再量一次：<b>第二代在 H100 上只跑到 35%，而矩阵乘是 80–90%</b> <a class="mk mk-src" href="../../papers/02-attention-kernels/flashattention-3.pdf#page=1">[源 FlashAttention-3 §1 p.1]</a>。新卡出来，旧 kernel 的分数就掉回去了——这是本章一条反复出现的规律：<b>注意力实现的"代"是跟着硬件代际走的，不是跟着算法走的。</b></p>
+  <p>第三代的三件事，论文自己列成了三条 <a class="mk mk-src" href="../../papers/02-attention-kernels/flashattention-3.pdf#page=2">[源 FlashAttention-3 §1 三项技术 p.2]</a>：一是<b>生产者—消费者异步</b>，把搬数据的 warp 和算数据的 warp 分开（图里画的就是这件事）；二是<b>把 softmax 藏到异步矩阵乘底下</b>——softmax 在算这一块时，矩阵乘单元已经在算下一块了；三是<b>用 FP8 矩阵乘单元</b>，并用分块量化等手段把精度损失压住。</p>
+
+  <aside class="misconception">
+    <h3>一处需要澄清的说法</h3>
+    <p><b>很容易以为</b>第三代"只能在 Hopper 上跑"是算法本身的限制。<b>其实</b>论文在脚注里专门声明过：这套算法<b>对任何具备足够强的异步执行与低精度能力的架构都适用</b>，选 Hopper 讲只是因为它是当时的新卡 <a class="mk mk-src" href="../../papers/02-attention-kernels/flashattention-3.pdf#page=2">[源 FlashAttention-3 脚注 1 p.2]</a>。</p>
+    <p><b>所以"Ada 跑不了"的准确说法是</b>：卡死的是<b>这份实现</b>用到的 Hopper 专属指令（TMA、WGMMA），不是算法。这个区别对你有实际意义——它意味着等 Blackwell 的实现出来，你不需要重新学一套机制，只需要换一个轮子。</p>
+  </aside>
+
+  <p><b>先把一件事说清楚，免得记成错的：第四代是本章给的叙事编号，不是论文的血脉。</b>前三代是同一条线（FlashAttention 的作者 Tri Dao 一直在列），而这一代要讲的 FlashInfer <b>出自另一组人</b>（Zihao Ye 等，华盛顿大学 / NVIDIA / CMU），标题自称的是<b>「面向 LLM 推理服务的高效可定制注意力引擎」</b>，<b>它从来没有叫自己 FlashAttention-4</b> <a class="mk mk-src" href="../../papers/02-attention-kernels/flashinfer.pdf#page=1">[源 FlashInfer 标题与作者 p.1]</a>。本章把它排在第四位，是因为<b>它解决的问题恰好接在前三代之后</b>，不是因为它继承了那个名字。</p>
+  <p>第四代转了个方向。前三代都在优化<b>单个注意力算子</b>；而真实服务里，每条请求的长度不同、缓存是分块存放的、有的共享前缀——<b>算子要面对的输入形状千变万化</b>。这三件事都是 FlashInfer 列出的挑战原文：<b>同一批里的 query 长度和 KV 缓存长度各不相同、还会随时间变化，实现得不好就会负载不均</b>；<b>多条请求之间出现前缀复用的机会</b>；以及分页注意力、基数树这些<b>存储格式</b>本身的多样性 <a class="mk mk-src" href="../../papers/02-attention-kernels/flashinfer.pdf#page=1">[源 FlashInfer §1 两大挑战 p.1]</a>。</p>
+  <p>第四代的重点是<b>可定制</b>：论文的做法是提供一个<b>可定制的注意力模板</b>，靠 <b>JIT 编译</b>适配各种设定，再配一套<b>负载均衡的调度算法</b>去对付请求的动态性 <a class="mk mk-src" href="../../papers/02-attention-kernels/flashinfer.pdf#page=1">[源 FlashInfer 摘要 p.1]</a>。不是只做好一个理想形状，而是<b>让形状本身成为输入</b>。</p>
+  <p>收益也有数：相对各家编译器后端，它把<b>逐字间隔降低 29–69%</b>，
+  长上下文推理的延迟降低 <b>28–30%</b>，并行生成场景提速 <b>13–17%</b>
+  <a class="mk mk-src" href="../../papers/02-attention-kernels/flashinfer.pdf#page=1">[源 FlashInfer 摘要 p.1]</a>。
+  <b>注意这些数的口径是「相对编译器后端」而不是「相对前三代」</b>——
+  它和前三代根本不在比同一件事：前三代比的是单个算子有多快，它比的是面对千变万化的服务负载还能剩下多少性能。</p>
+  <p>"被 vLLM 和 SGLang 采用"也不是传闻，摘要里直接点了名：<b>已集成进 SGLang、vLLM 和 MLC-Engine</b> <a class="mk mk-src" href="../../papers/02-attention-kernels/flashinfer.pdf#page=1">[源 FlashInfer 摘要 p.1]</a>。这是本章对你最直接有用的一条——<b>你装 vLLM 时装进去的注意力实现，很可能就是它。</b></p>
+
+  <figure class="fig" id="fig-07-6">
+  <svg viewBox="0 0 720 304" role="img" aria-label="朴素实现与前三代的访存量对比，第四代不在这根轴上">
+    <line x1="110" y1="230" x2="690" y2="230" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <text x="24" y="130" font-size="12.5" fill="var(--fig-muted)" transform="rotate(-90 24 130)" text-anchor="middle">显存访问量</text>
+
+    <rect x="140" y="50" width="90" height="180" rx="5" fill="var(--fig-bad)" opacity="0.35" stroke="var(--fig-bad)" stroke-width="1.5"/>
+    <text x="185" y="248" text-anchor="middle" font-size="11.5" fill="var(--fig-muted)">朴素</text>
+    <text x="185" y="42" text-anchor="middle" font-size="11" fill="var(--fig-bad)">写 + 读大方阵</text>
+
+    <rect x="270" y="170" width="90" height="60" rx="5" fill="var(--fig-a)" opacity="0.4" stroke="var(--fig-a)" stroke-width="1.5"/>
+    <text x="315" y="248" text-anchor="middle" font-size="11.5" fill="var(--fig-muted)">第一代</text>
+    <text x="315" y="162" text-anchor="middle" font-size="11" fill="var(--fig-a)">方阵消失</text>
+
+    <rect x="400" y="170" width="90" height="60" rx="5" fill="var(--fig-a)" opacity="0.4" stroke="var(--fig-a)" stroke-width="1.5"/>
+    <text x="445" y="248" text-anchor="middle" font-size="11.5" fill="var(--fig-muted)">第二代</text>
+    <text x="445" y="146" text-anchor="middle" font-size="11" fill="var(--fig-good)">访存量相近</text>
+    <text x="445" y="162" text-anchor="middle" font-size="11" fill="var(--fig-good)">但硬件吃得更饱</text>
+
+    <rect x="530" y="170" width="90" height="60" rx="5" fill="var(--fig-a)" opacity="0.4" stroke="var(--fig-a)" stroke-width="1.5"/>
+    <text x="575" y="248" text-anchor="middle" font-size="11.5" fill="var(--fig-muted)">第三代</text>
+    <text x="575" y="162" text-anchor="middle" font-size="11" fill="var(--fig-good)">搬运被藏起来</text>
+
+    <text x="110" y="268" font-size="11.5" fill="var(--fig-c)">注意后三根柱子高度接近：第一代之后，减少访存量的空间已经不大了，</text>
+    <text x="110" y="284" font-size="11.5" fill="var(--fig-c)">后续各代改的是「怎么用好硬件」，而不是「搬多少」。</text>
+    <text x="110" y="300" font-size="11" fill="var(--fig-muted)">这里只有四根柱子（朴素 + 前三代）：第四代 FlashInfer 改的是服务层的可定制性，不在这根轴上。</text>
+  </svg>
+  <figcaption>
+    <b>图 7-6</b> 朴素与前三代的访存量对比
+    <span class="fig-read">这张图在说：真正的断崖只有一次——之后的进步来自并行划分、异步和可定制，而不是继续砍访存。</span>
+  </figcaption>
+  </figure>
+
+  <p>第一根柱子到第二根柱子那道断崖，论文给了精确的量：<b>朴素实现要 Θ(Nd + N²) 次 HBM 访问，第一代要 Θ(N²d²M⁻¹)</b>，其中 N 是序列长度、d 是头维度、M 是 SRAM 的大小（定理里限定 d ≤ M ≤ Nd） <a class="mk mk-src" href="../../papers/02-attention-kernels/flashattention.pdf#page=6">[源 FlashAttention Theorem 2 p.6]</a>。</p>
+
+  <p>这两个式子该怎么比？朴素那边占主导的是 <b>N²</b> 那一项（序列一长，Nd 就可以忽略）。所以两边一比，差的就是 <b>d²M⁻¹ 这个因子</b>——<b>注意不是"把第二项消掉了"，是整条上界被乘上了一个小于 1 的系数。</b>论文自己的话是："对常见的 d（64–128）和 M（约 100 KB），<b>d² 比 M 小很多倍</b>，因此 FlashAttention 的 HBM 访问次数比标准实现少很多倍。"</p>
+
+  <p class="basis-note">这句原文有两处值得留神，论文没有特意说明。<b>一是单位</b>：定理里的 M 是<b>元素个数</b>（由 d ≤ M ≤ Nd 这个约束可以看出来，d 是个计数），而"约 100 KB"是字节数——照字面把 128² 去除 100 会得到完全错的量级。100 KB 的 SRAM 装 FP16 大约是 5 万个元素。<b>二是余量并不总是宽裕</b>：按 5 万个元素算，d = 64 时 d²/M ≈ 0.08，确实"小很多倍"；但 d = 128 时 ≈ 0.33，只小了三倍。论文测出 9.2 倍访存收益的那个配置，用的正是 <b>d = 64</b>（GPT-2 medium，序列 1024、16 个头、批 64） <a class="mk mk-src" href="../../papers/02-attention-kernels/flashattention.pdf#page=6">[源 FlashAttention 图 2 图注 p.6]</a>。</p>
+  <p>更值得注意的是论文接着证的那条<b>下界</b>：在所有 SRAM 大小上，<b>不存在任何精确注意力算法能在访存次数上渐进地做得更好</b> <a class="mk mk-src" href="../../papers/02-attention-kernels/flashattention.pdf#page=6">[源 FlashAttention Proposition 3 p.6]</a>。这就是图里"断崖只有一次"的严格版本——<b>后面三代不是没想继续砍访存，是数学上砍不动了</b>。</p>
+</section>
+
+<section class="s-tradeoff" id="s-tradeoff">
+  <h2>序列越长，差距越大</h2>
+
+  <figure class="fig" id="fig-07-7">
+  <svg viewBox="0 0 720 340" role="img" aria-label="双对数坐标下，朴素注意力的中间结果占用随序列长度呈平方增长、分块实现呈线性，两条都是直线但斜率相差一倍">
+    <line x1="80" y1="270" x2="680" y2="270" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <line x1="80" y1="40" x2="80" y2="270" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <text x="380" y="312" text-anchor="middle" font-size="13" fill="var(--fig-muted)">序列长度 N（对数刻度，每格 ×4）</text>
+    <text x="24" y="155" font-size="12.5" fill="var(--fig-muted)" transform="rotate(-90 24 155)" text-anchor="middle">中间结果占用（对数刻度）</text>
+
+    <g font-size="11" fill="var(--fig-muted)">
+      <text x="80" y="288" text-anchor="middle">1k</text>
+      <text x="230" y="288" text-anchor="middle">4k</text>
+      <text x="380" y="288" text-anchor="middle">16k</text>
+      <text x="530" y="288" text-anchor="middle">64k</text>
+      <text x="680" y="288" text-anchor="middle">256k</text>
+      <text x="72" y="274" text-anchor="end">0.1 MB</text>
+      <text x="72" y="245" text-anchor="end">1 MB</text>
+      <text x="72" y="188" text-anchor="end">100 MB</text>
+      <text x="72" y="130" text-anchor="end">10 GB</text>
+      <text x="72" y="73" text-anchor="end">1 TB</text>
+    </g>
+
+    <line x1="80" y1="115" x2="680" y2="115" stroke="var(--fig-c)" stroke-width="2" stroke-dasharray="6 4"/>
+    <text x="676" y="108" text-anchor="end" font-size="11.5" fill="var(--fig-c)">一张 24 GB 卡的全部显存</text>
+
+    <path d="M80,189 L680,50" fill="none" stroke="var(--fig-bad)" stroke-width="3"/>
+    <text x="300" y="130" font-size="12" fill="var(--fig-bad)">朴素：随 N² 增长</text>
+    <text x="300" y="148" font-size="11" fill="var(--fig-muted)">双对数下是直线，斜率 2</text>
+
+    <path d="M80,258 L680,189" fill="none" stroke="var(--fig-good)" stroke-width="3"/>
+    <text x="440" y="214" font-size="12" fill="var(--fig-good)">分块：随 N 线性（斜率 1）</text>
+
+    <circle cx="398" cy="115" r="6" fill="var(--fig-bad)"/>
+    <line x1="398" y1="115" x2="398" y2="270" stroke="var(--fig-bad)" stroke-width="1.5" stroke-dasharray="4 4"/>
+    <text x="406" y="92" font-size="11.5" fill="var(--fig-bad)">N ≈ 19k 时朴素实现把整张卡吃光</text>
+
+    <text x="80" y="332" font-size="11.5" fill="var(--fig-muted)">按 32 头、FP16、单层、单条请求算；分块那条取 O(N) 的 softmax 统计量。</text>
+  </svg>
+  <figcaption>
+    <b>图 7-7</b> 中间结果占用随序列长度的增长（双对数，带刻度）
+    <span class="fig-read">这张图在说：没有分块实现，24 GB 的卡在两万 token 上下就已经放不下中间结果——长上下文不是模型愿不愿意支持，是工程上成不成立。</span>
+  </figcaption>
+  </figure>
+
+  <p class="basis-note"><b>这张图这一轮重画过，而且从示意改成了带刻度。</b>
+  原先横轴的刻度是 <code>0 / 4k / 16k / 64k / 128k</code> 等距排列——
+  <b>那是一条伪对数轴</b>：前两格各乘 4，最后一格只乘 2，而且<b>对数轴上不存在「0」这个刻度</b>；
+  纵轴则干脆没有刻度，却画了一条「显存上限」的横线，等于拿没有单位的图下定量结论。
+  现在两根轴都是标好的对数刻度，纵轴的数由下面这个式子直接算出来 <a class="mk mk-calc">[算]</a>：</p>
+
+  <div class="calc">
+    朴素：N² × 32 头 × 2 字节 = <b>64·N²</b> 字节（单层、单条请求，和本章开头那个 1.07 GB 同一口径）<br>
+    　N = 4k → <b>1.07 GB</b>　N = 16k → <b>17.2 GB</b>　N = 64k → <b>275 GB</b>　N = 256k → <b>4.4 TB</b> <a class="mk mk-calc">[算]</a><br>
+    分块：只需要 O(N) 的额外显存 <a class="mk mk-src" href="../../papers/02-attention-kernels/flashattention.pdf#page=5">[源 FlashAttention Theorem 1 p.5]</a>，
+    这里按每行两个统计量（m 和 ℓ）× 4 字节 × 32 头 = <b>256·N</b> 字节<br>
+    　N = 4k → <b>1.05 MB</b>　N = 256k → <b>67 MB</b> <a class="mk mk-calc">[算]</a><br>
+    <span>→ 撞上 24 GB 的位置：<code>64·N² = 24×10⁹</code> → <b>N ≈ 19,000</b> <a class="mk mk-calc">[算]</a></span>
+  </div>
+
+  <p><b>双对数下两条都是直线，这不是巧合</b>：幂函数取对数后就是直线，<b>指数变成斜率</b>。
+  所以「平方 vs 线性」在这张图上是<b>斜率 2 对斜率 1</b>——
+  比起看一条曲线弯得有多厉害，看斜率要可靠得多，这也是屋顶线（第 2 章图 2-3）用双对数的同一个理由。</p>
+
+  <p>这张图的两条曲线各有一个出处。<b>朴素那条是平方</b>：标准实现会把 S 和 P 完整落到 HBM，占用 Θ(N²) <a class="mk mk-src" href="../../papers/02-attention-kernels/flashattention.pdf#page=4">[源 FlashAttention §2.2 p.4]</a>。<b>分块那条是线性</b>：论文的 Theorem 1 说得很干净——算完要 O(N²d) 次浮点运算，但<b>除了输入和输出之外只需要 O(N) 的额外显存</b> <a class="mk mk-src" href="../../papers/02-attention-kernels/flashattention.pdf#page=5">[源 FlashAttention Theorem 1 p.5]</a>。</p>
+  <p><b>请把这条定理的两半拆开看</b>，它是本章最容易记错的地方：<b>显存从平方变成了线性，计算量仍然是平方</b>。所以长上下文不是变便宜了，是从"根本跑不了"变成了"算得久"。</p>
+
+  <p class="verify"><b>验证点：</b>用同一段输入，分别调用朴素实现和框架里的高效实现，<b>逐步加长序列并记录峰值显存</b>。朴素实现的峰值应随长度<b>平方</b>增长并很快 OOM，高效实现应接近<b>线性</b>。这条曲线的形状对不上，说明你调到的并不是你以为的那个实现。</p>
+</section>
+
+<section class="s-limits" id="s-limits">
+  <h2>什么时候这些优化帮不上忙</h2>
+  <ul>
+    <li><b>decode 阶段的收益小得多。</b>生成时每步只有一个新 query，根本不存在 N×N 方阵——这类优化主要吃在 prefill 和长上下文上 <a class="mk mk-judge">[判断]</a>。decode 的瓶颈是读缓存，那是第 10 章的问题</li>
+    <li><b>序列很短时几乎看不出差别。</b>N 小的时候方阵本来就不大，省不出什么</li>
+    <li><b>架构不支持就是不支持。</b>第三代的<b>实现</b>用了 Hopper 专属的 TMA 与 WGMMA 指令，Ada 和更早的卡装不上——但注意这是实现的限制，不是算法的：论文脚注声明算法对任何有足够异步与低精度能力的架构都适用 <a class="mk mk-src" href="../../papers/02-attention-kernels/flashattention-3.pdf#page=2">[源 FlashAttention-3 脚注 1 p.2]</a>。对你的影响是一样的：<b>版本号新不等于你的卡能跑</b></li>
+    <li><b>它优化的是算子内部。</b>如果你的瓶颈在显存容量（第 3 章）或调度（第 9 章），换再好的注意力实现也不会动</li>
+  </ul>
+  <p>还有一件实践上的事：<b>这些实现几乎都已经集成在推理引擎里了。</b>第二代论文在 2023 年就写下"第一代已在大规模训练和推理中被广泛采用" <a class="mk mk-src" href="../../papers/02-attention-kernels/flashattention-2.pdf#page=2">[源 FlashAttention-2 §1 p.2]</a>，而第四代更是直接列出了集成它的三个框架。你多半不需要自己接，但需要知道<b>自己用的是哪一代</b>——因为它决定了你能开多长的上下文。</p>
+</section>
+
+<section class="s-lab" id="s-lab">
+  <h2>动手：确认你在用哪一代</h2>
+  <div class="lab-meta">
+    <span class="plat">本地（第三代需 Hopper）</span><span>约 1 小时</span>
+  </div>
+  <p>动手前先过一遍 <a href="E-cloud-setup.html">附录 E · 云环境搭建</a>——选卡、建 pod、参数默认值的核对状态都在那里。</p>
+
+  <div class="track">
+    <h3>纯算轨 <em>先做这个</em></h3>
+    <p>按本章开头的算式，算出在你的卡上，<b>朴素注意力在什么序列长度会耗尽显存</b>（乘上头数，并留出权重的空间）。再算分块实现在同样显存下能支持多长。<b>写下两个数。</b></p>
+    <p class="basis-note"><b>这里有一个容易算错一个数量级的地方：不要乘层数。</b>本章开头那个「32 个头 ≈ 1.07 GB」标的是<b>单层、单条请求</b>——推理时各层是<b>依次</b>执行的，算完第 L 层的注意力矩阵就可以丢掉再算第 L+1 层，所以<b>峰值</b>只需要容纳<b>一层</b>。乘层数是<b>训练</b>的算法：那时要为反向传播把各层的激活都留着。（这条原先写的是「乘上头数和层数」，和正文的「单层」自相矛盾，已改。）</p>
+  </div>
+
+  <div class="track">
+    <h3>有卡轨 <em>验证</em></h3>
+    <pre><code>import torch, torch.nn.functional as F
+dev = "cuda"
+B, H, D = 1, 32, 128
+
+for N in (1024, 2048, 4096, 8192, 16384):
+    q, k, v = (torch.randn(B, H, N, D, device=dev, dtype=torch.float16) for _ in range(3))
+    for name, backend in (("高效实现", torch.nn.attention.SDPBackend.FLASH_ATTENTION),
+                          ("朴素实现", torch.nn.attention.SDPBackend.MATH)):
+        torch.cuda.reset_peak_memory_stats()
+        try:
+            with torch.nn.attention.sdpa_kernel(backend):
+                F.scaled_dot_product_attention(q, k, v)
+            print(f"N={N:6d} {name}: 峰值 {torch.cuda.max_memory_allocated()/1e9:.2f} GB")
+        except RuntimeError as e:
+            print(f"N={N:6d} {name}: 失败 —— {str(e)[:50]}")
+        torch.cuda.empty_cache()</code></pre>
+    <p><b>注意</b>：后端枚举的名字在不同 PyTorch 版本里有变化，跑不通就查一下当前版本的 API。</p>
+  </div>
+
+  <p class="verify"><b>验证点：</b>两条峰值显存曲线应该一条接近平方、一条接近线性，而且朴素实现会在某个长度直接报错——那个长度应该和你在纯算轨里算出的数接近。<b>这是本章唯一一个能亲眼看到「不可能变成可能」的地方。</b></p>
+</section>
+
+<section class="s-source" id="s-source">
+  <h2>想深入的话</h2>
+  <p>这一章的五篇论文建议<b>按顺序读</b>，每一篇的动机都写在它自己的引言里：</p>
+  <ul>
+    <li><a href="../../papers/02-attention-kernels/online-softmax.pdf#page=3">Online softmax，Algorithm 3 与 Theorem 1（p.3）</a>
+      <span class="why">先读这篇，只有几页。不懂它后面都看不明白。重点就是 p.3 那一页：十行伪码加一个归纳法证明</span></li>
+    <li><a href="../../papers/02-attention-kernels/flashattention.pdf#page=4">FlashAttention §3.1 Tiling 与 Recomputation（p.4–5）</a>
+      <span class="why">分块与重计算的完整推导。读完一定要翻到 <a href="../../papers/02-attention-kernels/flashattention.pdf#page=6">p.6 的 Figure 2 左</a>，那张三列小表是「FLOPs 升了却更快」最硬的证据</span></li>
+    <li><a href="../../papers/02-attention-kernels/flashattention-2.pdf#page=8">FlashAttention-2 §3.2 Parallelism（p.8）</a>
+      <span class="why">并行划分的改动，以及为什么前一代在小批时吃不饱硬件。想先看结论就读 <a href="../../papers/02-attention-kernels/flashattention-2.pdf#page=2">p.2 的三条列表</a></span></li>
+    <li><a href="../../papers/02-attention-kernels/flashattention-3.pdf#page=2">FlashAttention-3 §1 与脚注 1（p.2）</a>
+      <span class="why">三项技术的来由。脚注 1 单独值一读——它说清了「Hopper 专属」到底专属在哪一层</span></li>
+    <li><a href="../../papers/02-attention-kernels/flashinfer.pdf#page=1">FlashInfer 摘要与 §1（p.1）</a>
+      <span class="why">服务场景的不规则输入怎么处理，接第 10 章。它是你装 vLLM 时最可能真正跑着的那一个</span></li>
+  </ul>
+</section>
+
+<section class="s-feynman" id="s-feynman">
+  <h2>讲给别人听</h2>
+
+  <div class="fey" data-fey="07-1" data-min="120">
+    <p class="fey-q"><b>L1 讲机制</b>　不用这几个词——<span class="fey-ban"><code>FlashAttention</code><code>分块</code><code>softmax</code></span>——解释为什么一个中间结果大到装不下的计算，仍然可以算出完全正确的答案，而且更快。</p>
+    <textarea placeholder="绕开术语讲清楚。"></textarea>
+    <div class="fey-bar"><span class="fey-count">0 / 120 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
+    <div class="fey-ref" hidden>
+      <p>原来的做法像是：要给一万个数排名次，就先把一万个数全抄在一张大纸上，再统一处理。纸太大，只能摊在很远的仓库里，每看一眼都要跑一趟。</p>
+      <p>新做法是：一次只拿一小叠过来，在手边算出它们的小结，记下两个数——目前见过的最大值，和一个累计量。下一叠来了，如果出现更大的值，就按比例把之前的小结修正一下，再接着累加。全部过完，结果和用大纸算出来的<b>一模一样</b>。</p>
+      <p>关键在于允许回头修正。因为可以修正，就不必等所有数都到齐——大纸于是根本不用存在。代价是有些中间值没留下，要用时得重算，但重算很便宜，跑仓库很贵。</p>
+    </div>
+  </div>
+
+  <div class="fey" data-fey="07-2" data-min="80">
+    <p class="fey-q"><b>L2 做预测</b>　先写预测再验算：序列长度从 4k 加到 16k。(a) 朴素实现的中间矩阵占用变几倍？(b) 分块实现的中间占用变几倍？(c) 两者的<b>计算量</b>各变几倍？</p>
+    <textarea placeholder="注意 (c) 和 (a)(b) 的答案不一样，想清楚为什么。"></textarea>
+    <div class="fey-bar"><span class="fey-count">0 / 80 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
+    <div class="fey-ref" hidden>
+      <p>(a) <b>16 倍。</b>矩阵是 N×N，长度翻 4 倍，面积翻 16 倍。</p>
+      <p>(b) <b>约 4 倍</b>，线性。因为它只存输出和每行的几个累计量，这些都正比于 N。</p>
+      <p>(c) <b>两者都是约 16 倍。</b>注意力的计算量本身就随 N² 增长，分块实现并没有改变这一点——它改变的只是存储和搬运。这三个答案可以在一条定理里同时核对：<b>O(N²d) 的浮点运算 + O(N) 的额外显存</b> <a class="mk mk-src" href="../../papers/02-attention-kernels/flashattention.pdf#page=5">[源 FlashAttention Theorem 1 p.5]</a>。</p>
+      <p>这题的要点在 (c)：<b>这类优化解决的是显存和带宽问题，不解决计算量问题。</b>长上下文仍然越来越贵，只是从"根本跑不了"变成了"算得久"。真正要降低计算量得靠别的手段，比如稀疏注意力。</p>
+    </div>
+  </div>
+
+  <div class="fey" data-fey="07-3" data-min="80">
+    <p class="fey-q"><b>L3 讲边界</b>　你把推理引擎升级到了支持最新一代注意力实现的版本，但线上 p99 几乎没变。给出至少三种可能的原因。</p>
+    <textarea placeholder="想想它优化的是哪一段，你的瓶颈又在哪一段。"></textarea>
+    <div class="fey-bar"><span class="fey-count">0 / 80 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
+    <div class="fey-ref" hidden>
+      <p>一，<b>你的卡不支持</b>。最新一代依赖特定架构能力，引擎会悄悄回退到上一代实现，版本号新不代表跑的是新代码。</p>
+      <p>二，<b>你的负载以 decode 为主</b>。这类优化主要吃在 prefill 和长序列上；如果提示词短、输出长，作用面很小。</p>
+      <p>三，<b>瓶颈根本不在注意力算子</b>。可能卡在显存容量导致排队（第 3 章），或调度没填满批（第 9 章）——这两种情况下算子再快也不动。</p>
+      <p>四，<b>序列太短</b>。N 小的时候中间矩阵本来就不大，省不出什么。</p>
+      <p>五，<b>p99 由排队主导</b>。尾延迟常常来自队列而非计算，优化计算对它影响有限（第 4 章、第 9 章）。</p>
+    </div>
+  </div>
+</section>
+
+<section class="ch-next">
+  <h2>第 2 部分到此结束</h2>
+  <p>第 5 到 7 章走完了硬件这一层：卡长什么样、kernel 怎么省访存、以及最贵的那个算子是怎么被重写的。</p>
+  <p>第 3 部分回到系统层面，也是篇幅最大的一段。从第 8 章的量化开始——那是你在 12 GB 卡上唯一能真正腾出空间的手段。</p>
+</section>
+
+</main>
+
+<script src="../app/toc.js"></script>
+<script src="../app/tutorial.js"></script>
+<script src="../app/md.js"></script>
+<script src="../app/excerpt.js"></script>
+</body>
+</html>

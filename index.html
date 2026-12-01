@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Inference Engineering 复习台</title>
+<link rel="stylesheet" href="app/styles.css">
+</head>
+<body>
+<div id="app">
+  <header class="topbar">
+    <button class="icon-btn menu-btn" id="menuBtn" aria-label="菜单">☰</button>
+    <div class="brand">
+      <span class="brand-mark">IE</span>
+      <span class="brand-text">
+        <strong>Inference Engineering</strong>
+        <em>复习 · 图解 · 英语训练</em>
+      </span>
+    </div>
+    <div class="search-wrap">
+      <input id="globalSearch" type="search" placeholder="搜索概念 / 术语 / 英文表达…" autocomplete="off">
+      <div id="searchResults" class="search-results" hidden></div>
+    </div>
+    <div class="topbar-right">
+      <span class="streak" id="streakBadge" title="连续学习天数"></span>
+      <button class="icon-btn" id="themeBtn" aria-label="切换主题">◐</button>
+    </div>
+  </header>
+
+  <nav class="sidebar" id="sidebar">
+    <div class="side-section">
+      <div class="side-label">总览</div>
+      <a class="side-link" data-route="#/home">学习面板</a>
+      <a class="side-link" data-route="#/map">知识地图</a>
+    </div>
+    <div class="side-section">
+      <div class="side-label">章节</div>
+      <div id="chapterNav"></div>
+    </div>
+    <div class="side-section">
+      <div class="side-label">训练</div>
+      <a class="side-link" data-route="#/drill">英语训练场</a>
+      <a class="side-link" data-route="#/mistakes">错题本 <span class="side-count" id="mistakeCount"></span></a>
+      <a class="side-link" data-route="#/flash">概念速记卡</a>
+    </div>
+    <div class="side-section">
+      <div class="side-label">资料</div>
+      <a class="side-link" data-route="#/glossary">双语用语集</a>
+      <a class="side-link" data-route="#/settings">设置与数据</a>
+    </div>
+  </nav>
+
+  <main class="content" id="view"></main>
+</div>
+
+<script src="app/core.js"></script>
+<script src="app/diagrams.js"></script>
+<script src="app/diagrams2.js"></script>
+<script src="app/diagrams3.js"></script>
+<script src="app/diagrams4.js"></script>
+<script src="data/ch0.js"></script>
+<script src="data/ch1.js"></script>
+<script src="data/ch2.js"></script>
+<script src="data/ch3.js"></script>
+<script src="data/ch4.js"></script>
+<script src="data/ch5.js"></script>
+<script src="data/ch6.js"></script>
+<script src="data/ch7.js"></script>
+<script src="data/glossary.js"></script>
+<script src="app/exercise.js"></script>
+<script src="app/views.js"></script>
+<script src="app/boot.js"></script>
+</body>
+</html>

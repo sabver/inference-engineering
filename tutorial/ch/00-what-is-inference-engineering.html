@@ -1,0 +1,429 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>第 00 章 · 推理工程是什么</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../app/tutorial.css">
+</head>
+<body>
+<nav id="site-nav"></nav>
+
+<main class="chapter wrap" data-ch="00">
+
+<header class="ch-head">
+  <p class="ch-kicker">第 00 章</p>
+  <h1>推理工程是什么</h1>
+  <p class="ch-question">本章回答：为什么「模型能跑」离「服务能用」还差很远？</p>
+</header>
+
+<section class="s-basis" id="s-basis">
+  <h2>本章依据</h2>
+  <ul>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fllm-inference-basics%2Ftraining-inference-differences.md">Handbook · 训练与推理的差别</a> —— 本章前半部分的拆分方式跟随它</li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fllm-inference-basics%2Fllm-inference-metrics.md">Handbook · 推理指标</a> —— 延迟、吞吐、尾延迟的定义</li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fgetting-started%2Fcalculating-gpu-memory-for-llms.md">Handbook · 显存计算</a> —— 挑卡用的快速估算，以及它自己写明的「这不是精确容量模型」</li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=What%20about%20memory">Scaling Book · inference §What about memory?</a> —— <b>本章逐 token KV 公式的出处</b></li>
+    <li><a href="../../books/free/Machine-Learning-Systems-Vol1.pdf#page=762">Machine Learning Systems Vol I · 模型服务（p.762 起）</a> —— 训练与推理的生命周期差异</li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Fcomprehensive-observability.md&amp;sec=Why%20LLM%20inference%20needs">Handbook · 可观测性</a> —— 「利用率低却很慢」这个症状的出处，以及按层分开看的做法</li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Froofline.md">How to Scale Your Model · Rooflines</a> —— 只在本章末尾作为下一步的指路</li>
+  </ul>
+  <p class="basis-note">本章有 <b>3</b> 处 <code>[判断]</code>，均已标出。</p>
+  <p class="basis-note"><b>这一轮改掉了一处出处挂错。</b>本章定量那节的 KV cache 公式原先挂在
+  「Handbook · 显存计算」上，但<b>那一页并没有这条公式</b>——它给的是
+  <code>显存 ≈ 参数量 × 精度字节 × (1 + 开销百分比)</code> 这种百分比估算，
+  而且自己注明了<b>那不是精确的容量模型</b>。按 token 计的那条公式出自
+  scaling-book 的 inference.md，现已改挂到那里。</p>
+</section>
+
+<section class="s-scene" id="s-scene">
+  <h2>两秒和四十秒</h2>
+  <p>你在本地跑通了一个 7B 模型。单条请求两秒出结果，答案质量不错，你觉得这事成了。</p>
+  <p>上线，接进来 50 个并发用户。p99 延迟变成 40 秒，用户开始抱怨。你打开监控，看到一件说不通的事：<b>GPU 利用率只有 30%</b>。</p>
+  <p>卡没跑满，服务却慢得没法用。模型代码一行没错，权重没变，提示词没变。</p>
+  <p>这个症状<b>有名有姓</b>，不是你运气差：手册的诊断表里第一行就是它——「<b>负载一上来 TTFT 就涨</b>」，要查的是等待中的请求数、排队时间、KV cache 占用，最常见的原因是<b>副本已经饱和、请求在排队</b> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Fcomprehensive-observability.md&amp;sec=How%20to%20diagnose">[源 Handbook · 可观测性 §诊断表]</a>。</p>
+  <p>这个落差就是推理工程要处理的全部问题。它不在模型里，在模型之外。</p>
+</section>
+
+<section class="s-mech" id="s-mech">
+  <h2>模型能跑，和服务能用，中间隔着三件事</h2>
+
+  <p>先把训练和推理分清楚。它们对系统的要求几乎是相反的 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fllm-inference-basics%2Ftraining-inference-differences.md">[源 Handbook · 训练与推理 对照表]</a>。</p>
+
+  <figure class="fig" id="fig-00-1">
+  <svg viewBox="0 0 720 290" role="img" aria-label="训练是一次性离线任务，推理是长期在线服务，两者对系统的要求不同">
+    <rect x="20" y="30" width="660" height="100" rx="10" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <rect x="20" y="160" width="660" height="100" rx="10" fill="var(--fig-surface)" stroke="var(--fig-a)" stroke-width="2"/>
+
+    <text x="40" y="58" font-size="15" fill="var(--fig-ink)">训练</text>
+    <text x="40" y="80" font-size="12" fill="var(--fig-muted)">一次性 · 离线 · 可以重跑</text>
+    <text x="40" y="188" font-size="15" fill="var(--fig-a)">推理</text>
+    <text x="40" y="210" font-size="12" fill="var(--fig-muted)">7×24 · 在线 · 用户在等</text>
+
+    <g font-size="12">
+      <text x="250" y="58" fill="var(--fig-muted)">优化目标</text>
+      <text x="250" y="80" fill="var(--fig-ink)">总时长与最终质量</text>
+      <text x="250" y="188" fill="var(--fig-muted)">优化目标</text>
+      <text x="250" y="210" fill="var(--fig-ink)">延迟、吞吐、成本，三者打架</text>
+
+      <text x="480" y="58" fill="var(--fig-muted)">慢一点的后果</text>
+      <text x="480" y="80" fill="var(--fig-ink)">多等几天</text>
+      <text x="480" y="188" fill="var(--fig-muted)">慢一点的后果</text>
+      <text x="480" y="210" fill="var(--fig-bad)">用户流失、成本翻倍</text>
+
+      <text x="40" y="110" fill="var(--fig-muted)">失败了重跑就行</text>
+      <text x="250" y="110" fill="var(--fig-muted)">可以等</text>
+      <text x="480" y="110" fill="var(--fig-muted)">没有尾延迟概念</text>
+      <text x="40" y="240" fill="var(--fig-muted)">失败就是事故</text>
+      <text x="250" y="240" fill="var(--fig-muted)">不能等</text>
+      <text x="480" y="240" fill="var(--fig-muted)">p99 比均值更要命</text>
+    </g>
+  </svg>
+  <figcaption>
+    <b>图 0-1</b> 训练与推理的生命周期
+    <span class="fig-read">这张图在说：训练慢了只是多等，推理慢了是产品事故——所以两者该优化的东西根本不同。</span>
+  </figcaption>
+  </figure>
+
+  <p class="basis-note">图里这几格不是比喻，手册的对照表就是这么列的：<b>时间尺度</b>一边是
+  「数小时到数周」另一边是「毫秒到秒」，<b>成本模型</b>一边是「基本一次性」另一边是
+  「持续发生、随流量增长」 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fllm-inference-basics%2Ftraining-inference-differences.md">[源 Handbook · 训练与推理 对照表]</a>。
+  它还专门有一问回答「为什么推理往往比训练更贵」：训练通常只发生一次，
+  而<b>推理每来一个请求就跑一次</b>，流量涨上去之后，长期开销可能反超训练
+  <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fllm-inference-basics%2Ftraining-inference-differences.md&amp;sec=Why%20does%20LLM%20inference%20often%20cost">[源 Handbook · 训练与推理 §FAQ]</a>。</p>
+
+  <p>回到开头那个场景。从「本地能跑」到「线上能用」，中间有三个落差：</p>
+
+  <ul>
+    <li><b>一条请求快，不等于一百条同时来也快。</b>单条请求独占整张卡，并发时要抢显存、抢算力、排队</li>
+    <li><b>平均快，不等于尾部快。</b>用户感受到的是 p99，不是 p50 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fllm-inference-basics%2Fllm-inference-metrics.md&amp;sec=Understanding%20mean">[源 Handbook · 推理指标 §mean/median/P99]</a>——手册的原话是「<b>中位数看着健康，可以藏住一批等了十倍时间的用户</b>」 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Fcomprehensive-observability.md&amp;sec=Requests%20and%20latency">[源 Handbook · 可观测性 §请求与延迟]</a>。一个超长请求能拖垮一整批，这也在诊断表里：「TTFT 看着正常但 ITL 尖刺」，原因是<b>长预填充打断了正在进行的生成</b> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Fcomprehensive-observability.md&amp;sec=How%20to%20diagnose">[源 Handbook · 可观测性 §诊断表]</a></li>
+    <li><b>快，不等于划算。</b>把延迟压到极致的配置，每百万 token 的成本可能高到做不成生意</li>
+  </ul>
+
+  <p>这三个落差分别落在不同的地方。<b>分层看</b>是手册自己的做法——它把该监控的东西按
+  「集群与容器 / GPU / 推理引擎 / 请求与延迟 / 应用与质量」五层列开，
+  并特别指出<b>推理引擎那一层是通用监控最常漏掉的</b>
+  <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Fcomprehensive-observability.md&amp;sec=What%20to%20monitor">[源 Handbook · 可观测性 §按层监控]</a>。
+  本章把它归并成三层来讲——这个归并是我为了对上后面的章节顺序做的，手册没有这个三分法 <a class="mk mk-judge">[判断]</a>：</p>
+
+  <figure class="fig" id="fig-00-2">
+  <div class="fig-scroll">
+  <svg viewBox="0 0 720 330" role="img" aria-label="一个请求依次穿过接入层、实例内调度层、硬件与 kernel 层，每层有各自的问题">
+    <defs>
+      <marker id="ah-00-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M0,0 L10,5 L0,10 z" fill="var(--fig-muted)"/>
+      </marker>
+    </defs>
+
+    <circle cx="48" cy="60" r="18" fill="var(--fig-surface)" stroke="var(--fig-a)" stroke-width="2"/>
+    <text x="48" y="65" text-anchor="middle" font-size="12" fill="var(--fig-a)">请求</text>
+
+    <rect x="100" y="30" width="180" height="60" rx="9" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <rect x="310" y="30" width="180" height="60" rx="9" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <rect x="520" y="30" width="170" height="60" rx="9" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1.5"/>
+
+    <text x="190" y="55" text-anchor="middle" font-size="14" fill="var(--fig-ink)">接入与路由</text>
+    <text x="190" y="75" text-anchor="middle" font-size="11" fill="var(--fig-muted)">排队 · 负载均衡 · 扩缩</text>
+    <text x="400" y="55" text-anchor="middle" font-size="14" fill="var(--fig-ink)">实例内调度</text>
+    <text x="400" y="75" text-anchor="middle" font-size="11" fill="var(--fig-muted)">批处理 · KV cache · 显存</text>
+    <text x="605" y="55" text-anchor="middle" font-size="14" fill="var(--fig-ink)">kernel 与硬件</text>
+    <text x="605" y="75" text-anchor="middle" font-size="11" fill="var(--fig-muted)">算子 · 带宽 · 算力</text>
+
+    <line x1="70" y1="60" x2="94" y2="60" stroke="var(--fig-muted)" stroke-width="2" marker-end="url(#ah-00-2)"/>
+    <line x1="282" y1="60" x2="304" y2="60" stroke="var(--fig-muted)" stroke-width="2" marker-end="url(#ah-00-2)"/>
+    <line x1="492" y1="60" x2="514" y2="60" stroke="var(--fig-muted)" stroke-width="2" marker-end="url(#ah-00-2)"/>
+
+    <text x="30" y="130" font-size="12" fill="var(--fig-muted)">这一层出问题，表现是：</text>
+    <rect x="100" y="145" width="180" height="120" rx="9" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1" stroke-dasharray="4 4"/>
+    <rect x="310" y="145" width="180" height="120" rx="9" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1" stroke-dasharray="4 4"/>
+    <rect x="520" y="145" width="170" height="120" rx="9" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1" stroke-dasharray="4 4"/>
+
+    <g font-size="11.5" fill="var(--fig-muted)">
+      <text x="115" y="170">· 卡没满但请求在等</text>
+      <text x="115" y="192">· 扩容慢，冷启动久</text>
+      <text x="115" y="214">· 流量尖峰直接打崩</text>
+      <text x="115" y="236">· 跨区域延迟</text>
+
+      <text x="325" y="170">· 并发上不去</text>
+      <text x="325" y="192">· 长请求拖垮整批</text>
+      <text x="325" y="214">· 显存不够或浪费</text>
+      <text x="325" y="236">· p99 远大于 p50</text>
+
+      <text x="535" y="170">· 单步就是慢</text>
+      <text x="535" y="192">· 算力闲着搬数据</text>
+      <text x="535" y="214">· 显存带宽吃满</text>
+      <text x="535" y="236">· 算子没融合</text>
+    </g>
+
+    <text x="190" y="294" text-anchor="middle" font-size="12" fill="var(--fig-c)">第 13 章</text>
+    <text x="400" y="294" text-anchor="middle" font-size="12" fill="var(--fig-c)">第 3、9、10、11 章</text>
+    <text x="605" y="294" text-anchor="middle" font-size="12" fill="var(--fig-c)">第 2、5、6、7 章</text>
+    <text x="360" y="318" text-anchor="middle" font-size="11" fill="var(--fig-muted)">开头那个「卡只用了 30% 却很慢」，几乎总是中间那层的问题</text>
+  </svg>
+  </div>
+  <figcaption>
+    <b>图 0-2</b> 一个请求穿过的三层，以及每层出问题时的表现
+    <span class="fig-read">这张图在说：同样是「慢」，三层的症状不一样——先定位在哪一层，再谈优化。</span>
+  </figcaption>
+  </figure>
+
+  <p class="basis-note">图里每层那几条症状，取自手册的「症状 → 查哪个指标 → 大概原因 → 怎么办」
+  四列诊断表 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Fcomprehensive-observability.md&amp;sec=How%20to%20diagnose">[源 Handbook · 可观测性 §诊断表]</a>：
+  「流量尖峰时延迟尖刺」对应<b>新副本冷启动</b>（接入层）、
+  「抢占数一直涨」对应<b>KV cache 空间耗尽</b>（调度层）、
+  「利用率高但吞吐低」对应<b>批太小或瓶颈不在算力</b>（硬件层）。
+  <b>这张表值得你自己打开读一遍</b>——它是本章唯一一处可以直接当排查手册用的材料。</p>
+
+  <aside class="misconception">
+    <h3>常见误解</h3>
+    <p><b>很多人以为</b>「GPU 利用率低 = 卡有富余 = 还能多接请求」。<b>其实</b>利用率高不代表在干有用的事，利用率低也不代表闲着。<b>因为</b>这个指标（<code>nvidia-smi</code> 里的 <code>utilization.gpu</code>）统计的只是
+    <b>采样周期里「至少有一个 kernel 在跑」的时间占比</b>——它<b>既不统计有多少 SM 被占用，
+    也不看用掉了多少显存带宽</b>。所以一个 kernel 可以一直跑着、只用掉一小部分资源，而利用率照样显示 100%
+    <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Fcomprehensive-observability.md&amp;sec=Why%20LLM%20inference%20needs">[源 Handbook · 可观测性 §为什么需要专门的可观测性]</a>。
+    手册在 GPU 指标表里把它的用途写得很克制：<b>适合发现闲着的卡，不适合衡量卡有多忙</b>
+    <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Fcomprehensive-observability.md&amp;sec=GPUs">[源 Handbook · 可观测性 §GPU 指标]</a>。
+    反过来，显存被占满导致新请求排队时，卡上确实没什么在跑——但你一个请求也挤不进去。</p>
+    <p><b>很多人以为</b>推理优化就是把模型调快。<b>其实</b>大半的工作是在延迟、吞吐、成本之间选一个点。<b>因为</b>这三者互相拉扯：把 batch 开大，吞吐和成本都改善，但每个用户等得更久。<b>不存在</b>一个在三个维度上同时最优的配置。</p>
+  </aside>
+</section>
+
+<section class="s-quant" id="s-quant">
+  <h2>为什么并发上不去：先算一遍</h2>
+
+  <p>开头场景里「50 个并发就崩」不是玄学，是能提前算出来的。核心在于<b>每条正在处理的请求都要占一块显存</b>，用来存它已经生成的上下文。这块东西叫 KV cache，第 1 章讲它为什么存在，这里只算它多大。</p>
+
+  <p>先记住一句话，它决定了这一节该怎么算：<b>权重只是固定底盘，KV cache 通常才是运行期最大的那块开销</b>，
+  而且它<b>随序列长度和活跃请求数一起长</b> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fgetting-started%2Fcalculating-gpu-memory-for-llms.md">[源 Handbook · 显存计算]</a>。</p>
+
+  <p>单条序列的 KV cache 大小 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=What%20about%20memory">[源 Scaling Book · inference §What about memory?]</a>：</p>
+
+  <div class="calc">
+    KV 字节数 = <b>2</b> × 层数 × KV 头数 × head_dim × 序列长度 × 每元素字节数<br>
+    <span style="color:var(--fig-muted)">开头的 2 是因为要存 K 和 V 两份——原文的措辞就是
+    「the 2 comes from storing both the keys and values」</span>
+  </div>
+
+  <aside class="misconception">
+    <h3>常见误解</h3>
+    <p><b>很多人以为</b>容量可以用「参数量 × 精度字节 × (1 + 开销百分比)」这种一行估算定下来。
+    <b>其实</b>那个式子只够用来挑卡，不够用来定并发。<b>因为</b>提出它的那一页自己就写明了：
+    百分比开销是<b>快速估算的捷径，不是精确的容量模型</b>，而 KV cache 取决于序列长度、批大小、
+    并发数、层数和隐藏维度，<b>长上下文的负载需要的余量可能远超 10–30% 这个范围</b>
+    <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fgetting-started%2Fcalculating-gpu-memory-for-llms.md">[源 Handbook · 显存计算]</a>。
+    所以本节用的是按 token 计的那条公式——它把「每条请求多大」算清楚了，才谈得上「能装几条」。</p>
+  </aside>
+
+  <p>代入一个典型的 7B 模型配置：32 层、32 个 KV 头、head_dim 128、FP16（每元素 2 字节）<a class="mk mk-calc">[算]</a>：</p>
+
+  <div class="calc">
+    每个 token = 2 × 32 × 32 × 128 × 2 字节 = <b>524,288 字节 ≈ 0.5 MB</b><br>
+    一条 2048 token 的序列 = 0.5 MB × 2048 ≈ <b>1 GB</b>
+  </div>
+
+  <p><b>一条请求 1 GB。</b>这个数字一出来，并发上限就不是谜了。24 GB 的卡，FP16 权重先吃掉 14 GB
+  （70 亿参数 × 2 字节）<a class="mk mk-calc">[算]</a>——这个数手册也直接写了：
+  <b>「7B 模型在 FP16 下光权重就需要约 14 GB，所以它能装进一张 16 GB 的卡」</b>，
+  紧接着那一句才是关键：<b>装得进不等于有生产可用的余量</b>
+  <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fgetting-started%2Fcalculating-gpu-memory-for-llms.md">[源 Handbook · 显存计算]</a>。
+  剩下大约 10 GB——<b>十条请求就满了</b>。</p>
+
+  <p>这个量级不是本教程特有的。scaling-book 用 LLaMA 2-13B 算过同一件事：
+  单条 8192 token 的序列在 bf16 下 KV cache 就是 <b>6.7 GB</b>，于是它给了一句很狠的结论——
+  <b>「四条这样的序列就超过参数本身的显存占用」</b>
+  <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=What%20about%20memory">[源 Scaling Book · inference §What about memory?]</a>。</p>
+
+  <div class="calc">
+    8192（T）× 40（KV 头）× 128（head_dim）× 40（层）× 2（字节）× 2 = <b>6.7 GB</b>　单条<br>
+    13B 的参数本身（bf16）≈ 26 GB　→　6.7 × 4 = 26.8 GB <b>&gt;</b> 26 GB <a class="mk mk-calc">[算]</a><br>
+    <span style="color:var(--fig-muted)">注意这是 LLaMA 2 的配置，它的 KV 头数没有收窄（K = N = 40）。
+    换成分组查询的模型，K 会小很多，这一项跟着小很多——第 3、7 章就在算这件事</span>
+  </div>
+
+  <figure class="fig" id="fig-00-3">
+  <svg viewBox="0 0 720 360" role="img" aria-label="并发请求数增加时 KV cache 线性增长，在十条左右撞到可用显存上限">
+    <line x1="70" y1="300" x2="690" y2="300" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <line x1="70" y1="40" x2="70" y2="300" stroke="var(--fig-line)" stroke-width="1.5"/>
+
+    <text x="380" y="342" text-anchor="middle" font-size="13" fill="var(--fig-muted)">并发请求数（每条 2048 token）</text>
+    <text x="20" y="170" font-size="13" fill="var(--fig-muted)" transform="rotate(-90 20 170)" text-anchor="middle">KV cache 占用 GB</text>
+
+    <g font-size="11" fill="var(--fig-muted)">
+      <text x="70" y="318" text-anchor="middle">0</text>
+      <text x="225" y="318" text-anchor="middle">4</text>
+      <text x="380" y="318" text-anchor="middle">8</text>
+      <text x="535" y="318" text-anchor="middle">12</text>
+      <text x="690" y="318" text-anchor="middle">16</text>
+      <text x="62" y="304" text-anchor="end">0</text>
+      <text x="62" y="235" text-anchor="end">4</text>
+      <text x="62" y="170" text-anchor="end">8</text>
+      <text x="62" y="105" text-anchor="end">12</text>
+      <text x="62" y="46" text-anchor="end">16</text>
+    </g>
+
+    <rect x="70" y="138" width="620" height="162" fill="var(--fig-good)" opacity="0.08"/>
+    <rect x="70" y="40" width="620" height="98" fill="var(--fig-bad)" opacity="0.08"/>
+
+    <line x1="70" y1="138" x2="690" y2="138" stroke="var(--fig-bad)" stroke-width="2" stroke-dasharray="6 4"/>
+    <text x="684" y="130" text-anchor="end" font-size="12" fill="var(--fig-bad)">可用显存上限 ≈ 10 GB（24 GB 卡 − 14 GB 权重）</text>
+
+    <line x1="70" y1="300" x2="690" y2="40" stroke="var(--fig-a)" stroke-width="2.5"/>
+    <text x="470" y="152" font-size="12" fill="var(--fig-a)">每条请求 ≈ 1 GB</text>
+
+    <circle cx="458" cy="138" r="5" fill="var(--fig-bad)"/>
+    <line x1="458" y1="138" x2="458" y2="300" stroke="var(--fig-bad)" stroke-width="1.5" stroke-dasharray="4 4"/>
+    <text x="458" y="60" text-anchor="middle" font-size="12" fill="var(--fig-bad)">撞线：约 10 条</text>
+    <text x="458" y="78" text-anchor="middle" font-size="11" fill="var(--fig-muted)">再多的请求只能排队</text>
+
+    <text x="180" y="268" font-size="12" fill="var(--fig-good)">这个区间：请求能进来</text>
+  </svg>
+  <figcaption>
+    <b>图 0-3</b> 并发数与 KV cache 的硬上限（按上面的算式画出）
+    <span class="fig-read">这张图在说：并发上限不是性能问题，是显存的算术问题——50 个并发从一开始就装不下。</span>
+  </figcaption>
+  </figure>
+
+  <p>所以开头那个场景里，第 11 个请求之后的人全在排队。卡上确实没多少活在跑（利用率 30%），但新请求挤不进去。<b>这不是性能不够，是容量算错了。</b></p>
+
+  <p>注意上面用的模型配置是个例子。<b>你该用自己模型的参数算一遍</b>——这就是本章的验证点。</p>
+</section>
+
+<section class="s-tradeoff" id="s-tradeoff">
+  <h2>三个目标互相拉扯</h2>
+  <p>知道上限之后，下一个问题是：在上限之内怎么配。这里没有最优解，只有取舍。</p>
+  <ul>
+    <li><b>把 batch 开大</b> → 吞吐上升、每 token 成本下降，但每个用户等得更久。
+      注意「吞吐」有两种口径：<b>每秒请求数</b>不区分一句问候和一篇长文，
+      所以<b>跨负载比 RPS 会误导人</b>；要看细的就用<b>每秒 token 数</b>，而且得说清是输入侧还是输出侧
+      <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fllm-inference-basics%2Fllm-inference-metrics.md&amp;sec=Throughput">[源 Handbook · 推理指标 §Throughput]</a></li>
+    <li><b>把序列长度限小</b> → 能塞更多并发，但长输入的场景直接不支持</li>
+    <li><b>上量化</b> → 权重和 KV 都变小，能开更大并发，但要付质量的代价（第 8 章细算）</li>
+    <li><b>多卡切分</b> → 装得下更大的模型，但引入通信开销，小模型上反而更慢（第 12 章）</li>
+  </ul>
+  <p>这四条每一条都是后面某一章的主题。<b>推理工程的日常工作，基本就是在这些轴上找你的业务能接受的那个点。</b> <a class="mk mk-judge">[判断]</a></p>
+</section>
+
+<section class="s-limits" id="s-limits">
+  <h2>什么时候不需要这套东西</h2>
+  <p>这份教程讲的是在线服务的推理。下面几种情况，它的大部分内容用不上：</p>
+  <ul>
+    <li><b>离线批处理。</b>没人在等结果，只要总时长可接受。这时该把 batch 开到显存允许的最大，
+      延迟完全不用管——本教程大半篇幅在处理的张力不存在。
+      对照着看会更清楚：手册给在线服务定的指标是 TTFT、ITL、尾延迟百分位，
+      而这些量<b>全都以「有人在等」为前提</b>
+      <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fllm-inference-basics%2Fllm-inference-metrics.md&amp;sec=Understanding%20mean">[源 Handbook · 推理指标 §mean/median/P99]</a></li>
+    <li><b>单用户本地推理。</b>只有你一个人用，没有并发、没有排队、没有尾延迟。瓶颈通常只剩「装不装得下」</li>
+    <li><b>调用别人的 API。</b>推理在供应商那边，你能动的只有提示词和并发策略。了解机制仍然有用（能判断为什么贵、为什么慢），但工具层面插不上手</li>
+    <li><b>模型足够小。</b>几亿参数的模型在现代卡上怎么跑都够快，优化的收益可能小于工程成本 <a class="mk mk-judge">[判断]</a></li>
+  </ul>
+  <p>一句话：<b>当延迟、吞吐、成本三者不打架时，你不需要推理工程。</b>这份教程存在的前提，是它们一定会打架。</p>
+</section>
+
+<section class="s-lab" id="s-lab">
+  <h2>动手：把你自己的数算出来</h2>
+  <div class="lab-meta">
+    <span class="plat">本地即可</span><span>不需要 GPU</span><span>约 20 分钟</span>
+  </div>
+  <p>动手前先过一遍 <a href="E-cloud-setup.html">附录 E · 云环境搭建</a>——选卡、建 pod、参数默认值的核对状态都在那里。</p>
+
+  <div class="track">
+    <h3>纯算轨 <em>先做这个</em></h3>
+    <p>找到你打算用的模型的 <code>config.json</code>，取出这四个值：</p>
+    <pre><code>num_hidden_layers     层数
+num_key_value_heads   KV 头数（没有这一项就用 num_attention_heads）
+hidden_size / num_attention_heads   = head_dim
+torch_dtype           精度，决定每元素字节数</code></pre>
+    <p>代入上面的公式，算出两个数：<b>单条 2048-token 序列的 KV cache</b>，以及<b>你的卡最多能同时装几条</b>。先写下来再往下做。</p>
+  </div>
+
+  <div class="track">
+    <h3>有卡轨 <em>验证你算得对不对</em></h3>
+    <p>起一个 vLLM 服务，<b>在启动日志里找它报告的 KV cache 可用块数或显存量</b>（参数和环境见 <a href="../read.html?src=tutorial%2FCLOUD.md">CLOUD.md</a>）：</p>
+    <pre><code>vllm serve &lt;你的模型&gt; --max-model-len 2048</code></pre>
+    <p>把它报告的数字和你算的对一下。</p>
+  </div>
+
+  <p class="verify"><b>验证点：</b>你手算的「能装几条」和 vLLM 实际分配的应该在同一量级。如果差得离谱，要么是公式里的某个参数取错了（最常见的是 GQA 模型的 KV 头数比注意力头数少），要么是没算上框架预留的那部分。<b>两种都值得查清楚——这个落差本身就是第 3 章的内容。</b></p>
+</section>
+
+<section class="s-source" id="s-source">
+  <h2>想深入的话</h2>
+  <p>下面的链接都直接落到对应那一节，Markdown 在阅读器里渲染，PDF 带页码锚点——不用自己翻。</p>
+
+  <ul>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fllm-inference-basics%2Fhow-does-llm-inference-work.md">Handbook · 推理是怎么跑的</a>
+      <span class="why">本章只讲了「装不装得下」，这篇讲一次推理内部的步骤</span></li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fllm-inference-basics%2Fllm-inference-metrics.md">Handbook · 推理指标</a>
+      <span class="why">TTFT、TPOT、吞吐、尾延迟的准确定义，第 4 章会用到</span></li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fgetting-started%2Fcalculating-gpu-memory-for-llms.md">Handbook · 显存计算</a>
+      <span class="why">挑卡用的那条百分比估算式，以及为什么它不够用来定并发。<b>注意它没有逐 token 的 KV 公式，也没讲 GQA</b>——那两样在下一条</span></li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=What%20about%20memory">How to Scale Your Model · inference §What about memory?</a>
+      <span class="why">本章 KV cache 公式的出处，还有 LLaMA 2-13B 那个 6.7 GB 的算例</span></li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Fcomprehensive-observability.md&amp;sec=How%20to%20diagnose">Handbook · 可观测性 §诊断表</a>
+      <span class="why">「症状 → 查哪个指标 → 大概原因 → 怎么办」四列对照，本章图 0-2 的来源</span></li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Froofline.md">How to Scale Your Model · Rooflines</a>
+      <span class="why">下一步。本章讲「装不装得下」，它讲「装下之后为什么还是慢」</span></li>
+    <li><a href="../../books/free/Machine-Learning-Systems-Vol1.pdf#page=762">Machine Learning Systems Vol I · 模型服务（p.762 起）</a>
+      <span class="why">想把推理放回整个 ML 系统的脉络里看</span></li>
+  </ul>
+
+  <p style="margin-top:1.2rem">本章定量那一节的<b>逐 token KV 公式来自 scaling-book</b>（上面第四条）。
+  下面这段摘录是 Handbook 显存页的开头——它提供的是<b>另一件事</b>：挑卡用的快速估算，
+  以及「权重之外只剩一点点显存，你就会被限制在短上下文、小批量、低并发」这个判断。
+  <b>本章定量那一节正是从这句话开始，把它算成具体数字的。</b></p>
+  <div class="excerpt"
+       data-src="books/web-books/llm-inference-handbook/docs/getting-started/calculating-gpu-memory-for-llms.md"
+       data-n="2">加载中…</div>
+</section>
+
+<section class="s-feynman" id="s-feynman">
+  <h2>讲给别人听</h2>
+  <p style="color:var(--muted);font-size:.92rem">写够字数才会解锁参考解释。写不出来的地方，就是没懂的地方——这正是这一步的用处。</p>
+
+  <div class="fey" data-fey="00-1" data-min="120">
+    <p class="fey-q"><b>L1 讲机制</b>　不用这三个词——<span class="fey-ban"><code>吞吐</code><code>延迟</code><code>并发</code></span>——向一个只写过 Web 后端的同事解释：为什么一个在你笔记本上两秒出结果的模型，上线后可能完全不能用？</p>
+    <textarea placeholder="写下来。禁用词是故意的——术语是理解的替身，绕开它们才看得出你是不是真懂。"></textarea>
+    <div class="fey-bar"><span class="fey-count">0 / 120 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
+    <div class="fey-ref" hidden>
+      <p>本地那次，整张卡只服务你一个人，模型的每一部分都能独占显存。上线后几十个人同时发请求，每个人都要在卡上占一块地方，存自己那段对话——这块地方不共享，而且随着对话变长还会一直变大。卡上的地方是固定的，装满之后新来的人只能排队。</p>
+      <p>于是出现一个看起来矛盾的现象：卡并不忙，但服务很慢。因为慢的原因不是算得慢，是人进不来。本地那次之所以快，不是因为模型快，是因为没有别人跟你抢。</p>
+    </div>
+  </div>
+
+  <div class="fey" data-fey="00-2" data-min="80">
+    <p class="fey-q"><b>L2 做预测</b>　先写下你的预测，再回到上面的算式验算：如果把每条请求的最大长度从 2048 砍到 1024，可同时服务的请求数会怎么变？变多少倍？如果同时还把权重从 FP16 换成 INT8，又会怎么变？</p>
+    <textarea placeholder="先写预测的方向和倍数，再算。算完回来补一句：预测对了没有，哪里差了。"></textarea>
+    <div class="fey-bar"><span class="fey-count">0 / 80 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
+    <div class="fey-ref" hidden>
+      <p>长度砍半，单条 KV cache 从约 1 GB 变成约 0.5 GB，可用的 10 GB 能装的条数从约 10 条变成约 20 条——<b>翻倍</b>，因为 KV cache 和序列长度是线性关系。</p>
+      <p>权重换成 INT8 则是另一个方向：权重从 14 GB 降到约 7 GB，可用显存从 10 GB 变成约 17 GB。配合 1024 的长度，能装约 34 条。注意这一步改的是<b>分母之外的那一项</b>——它不改变每条请求的开销，而是腾出更多空间。两种手段叠加，效果相乘。</p>
+      <p>容易预测错的地方：以为换 INT8 权重会让 KV cache 也变小。不会，KV cache 的精度是另一个独立的设置（第 10 章）。</p>
+    </div>
+  </div>
+
+  <div class="fey" data-fey="00-3" data-min="80">
+    <p class="fey-q"><b>L3 讲边界</b>　你的团队要做一个每晚跑一次、给一百万条商品生成描述的任务。有人提议照搬线上那套推理优化配置。说出至少两条理由，解释为什么这套配置在这个场景下是错的。</p>
+    <textarea placeholder="能说出一个技术什么时候不该用，才算真懂它。"></textarea>
+    <div class="fey-bar"><span class="fey-count">0 / 80 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
+    <div class="fey-ref" hidden>
+      <p>第一，线上配置为了压低单个用户的等待时间，会刻意把 batch 控制得偏小。但夜间批处理没有人在等，batch 应该开到显存允许的最大——照搬只会让总时长变长、卡的利用率变低。</p>
+      <p>第二，线上为了应对流量尖峰会预留容量、保持实例常驻。批处理的负载是已知且一次性的，预留和常驻都是纯浪费，跑完就该把资源释放掉。</p>
+      <p>还可以说：线上关心 p99，批处理只关心总时长和总成本，两者该监控的指标都不一样。</p>
+    </div>
+  </div>
+</section>
+
+<section class="ch-next">
+  <h2>下一章</h2>
+  <p>本章只回答了「装不装得下」。第 1 章拆开一次生成的内部过程，解释 KV cache 为什么必须存在——以及为什么生成第 1 个 token 和第 50 个 token，是两件机制完全不同的事。</p>
+  <p><b>不过在往下走之前，先把环境搭好。</b>第 1 章起每一章都有动手环节，而它们都假设你已经有一台能跑 vLLM 的机器。<a href="E-cloud-setup.html">附录 E · 云环境搭建</a>是那一步：去哪开机、开哪张卡、参数怎么填、以及怎么确认真的跑通了。走完它，在本地留一份 <code>ENV.md</code>，后面每章的实验都回头和里面那组基线对比。</p>
+</section>
+
+</main>
+
+<script src="../app/toc.js"></script>
+<script src="../app/tutorial.js"></script>
+<script src="../app/md.js"></script>
+<script src="../app/excerpt.js"></script>
+</body>
+</html>

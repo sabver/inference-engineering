@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>附录 D · 费曼练习总表</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../app/tutorial.css">
+</head>
+<body>
+<nav id="site-nav"></nav>
+
+<main class="chapter wrap" data-ch="D">
+
+<header class="ch-head">
+  <p class="ch-kicker">附录 D</p>
+  <h1>费曼练习总表</h1>
+  <p class="ch-question">本附录回答：全教程一共要我讲清楚哪些事，我已经讲过哪些？</p>
+</header>
+
+<div class="apx-box">
+  <h3>三件事，按这个顺序用</h3>
+  <ol>
+    <li><b>当总表</b>——一眼看完全部题目，知道这套教程到底要求你能讲出什么</li>
+    <li><b>当答卷</b>——<b>你在各章写过的答案会自动出现在这里</b>（存在本机浏览器里，没有上传任何地方）。
+      哪一道还空着，就是还没真正过关的地方</li>
+    <li><b>当打印稿</b>——直接 <button type="button" class="noprint" id="pr">打印这一页</button>，
+      打印时会自动隐藏导航和工具条；选「留空白格」就得到一份纸质练习卷</li>
+  </ol>
+  <p><b>题目和参考解释都是运行时从各章现读的</b>（<code>fetch</code> + <code>DOMParser</code>），
+  所以改了章节这里会跟着变，不存在两份内容不一致的问题。</p>
+</div>
+
+<div class="apx-bar">
+  <input type="search" id="q" placeholder="搜题干…" autocomplete="off">
+  <select id="lv">
+    <option value="">全部层级</option>
+    <option value="L1">只看 L1 讲机制</option>
+    <option value="L2">只看 L2 做预测</option>
+    <option value="L3">只看 L3 讲边界</option>
+  </select>
+  <select id="st">
+    <option value="">全部</option>
+    <option value="todo">只看我还没写的</option>
+    <option value="done">只看我写过的</option>
+  </select>
+  <label><input type="checkbox" id="ref"> 显示参考解释</label>
+  <label><input type="checkbox" id="blank"> 留空白格（给打印用）</label>
+  <span class="count" id="count">加载中…</span>
+</div>
+
+<div class="fey-sheet" id="out"><p>正在从各章读取题目…</p></div>
+
+<section class="ch-next">
+  <h2>相关</h2>
+  <p>概念卡复习去 <a href="../review.html">review.html</a>，公式速查去
+  <a href="B-formulas.html">附录 B</a>，资料索引去 <a href="C-sources.html">附录 C</a>。</p>
+</section>
+
+</main>
+
+<script src="../app/toc.js"></script>
+<script src="../app/aggregate.js"></script>
+<script src="../app/tutorial.js"></script>
+<script>
+(function () {
+  "use strict";
+  var FK = "ie-tutorial-fey-";           /* 和 app/tutorial.js 用的是同一个键前缀 */
+  var out = document.getElementById("out"),
+      qEl = document.getElementById("q"), lvEl = document.getElementById("lv"),
+      stEl = document.getElementById("st"), refEl = document.getElementById("ref"),
+      blEl = document.getElementById("blank"), cntEl = document.getElementById("count");
+  var ITEMS = [];
+
+  document.getElementById("pr").addEventListener("click", function () { window.print(); });
+
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"]/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c];
+    });
+  }
+
+  function mine(id) { try { return localStorage.getItem(FK + id) || ""; } catch (e) { return ""; } }
+
+  function levelOf(qText) {
+    var m = /\bL([123])\b/.exec(qText);
+    return m ? "L" + m[1] : "";
+  }
+
+  function collect(docs) {
+    docs.forEach(function (d) {
+      /* 只要正文章节：附录没有费曼题，而且 fetchDocs 会把附录自己也抓回来 */
+      if (!d.doc || !/^\d\d$/.test(d.ch)) return;
+      var blocks = d.doc.querySelectorAll(".fey[data-fey]");
+      Array.prototype.forEach.call(blocks, function (b) {
+        var qEl2 = b.querySelector(".fey-q"), refEl2 = b.querySelector(".fey-ref");
+        var qHtml = qEl2 ? qEl2.innerHTML : "";
+        var qText = qEl2 ? (qEl2.textContent || "") : "";
+        ITEMS.push({
+          ch: d.ch, file: d.file, title: d.title,
+          id: b.getAttribute("data-fey") || "",
+          min: b.getAttribute("data-min") || "",
+          lv: levelOf(qText), q: qHtml, qText: qText,
+          ref: refEl2 ? refEl2.innerHTML : ""
+        });
+      });
+    });
+  }
+
+  function render() {
+    var q = qEl.value.trim().toLowerCase(), lv = lvEl.value, st = stEl.value,
+        showRef = refEl.checked, blank = blEl.checked;
+
+    var list = ITEMS.filter(function (it) {
+      if (lv && it.lv !== lv) return false;
+      var has = !!mine(it.id).trim();
+      if (st === "todo" && has) return false;
+      if (st === "done" && !has) return false;
+      if (q && it.qText.toLowerCase().indexOf(q) < 0) return false;
+      return true;
+    });
+
+    var done = ITEMS.filter(function (it) { return !!mine(it.id).trim(); }).length;
+    cntEl.textContent = "显示 " + list.length + " / 全书 " + ITEMS.length +
+      " 道 · 你写过 " + done + " 道";
+
+    if (!list.length) { out.innerHTML = "<p>没有匹配的题目。</p>"; return; }
+
+    var byCh = {}, order = [];
+    list.forEach(function (it) {
+      if (!byCh[it.ch]) { byCh[it.ch] = []; order.push(it.ch); }
+      byCh[it.ch].push(it);
+    });
+
+    out.innerHTML = order.map(function (ch) {
+      var items = byCh[ch], f = items[0].file;
+      return "<h3>第 " + ch + " 章 · " + esc(items[0].title) +
+        (f ? ' <a href="' + f + '#s-feynman">回到本章 →</a>' : "") + "</h3>" +
+        items.map(function (it) {
+          var ans = mine(it.id).trim();
+          return '<div class="fey-item">' +
+            '<div class="lvl">' + (it.lv || "费曼") + (it.min ? " · 门槛 " + it.min + " 字" : "") + "</div>" +
+            '<div class="q">' + it.q + "</div>" +
+            (blank ? '<div class="fey-blank"></div>' : "") +
+            /* 门槛判定在 tutorial.js 里是去掉所有空白再数（value.replace(/\s/g,"")），
+               这里原先用 ans.length 含空白，会出现「附录显示 125 字 / 门槛 120 字」
+               而正文仍然锁着的分裂（第 4 轮）。 */
+            (ans && !blank ? '<div class="mine"><em>你写的（' + ans.replace(/\s/g, "").length + " 字）</em>" +
+              ans.replace(/[&<>]/g, function (c) {
+                return { "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c];
+              }) + "</div>" : "") +
+            (showRef && it.ref ? '<div class="ref">' + it.ref + "</div>" : "") +
+          "</div>";
+        }).join("");
+    }).join("");
+  }
+
+  IEAgg.fetchDocs("./").then(function (docs) {
+    collect(docs);
+    render();
+    [qEl, lvEl, stEl, refEl, blEl].forEach(function (el) {
+      el.addEventListener("input", render);
+      el.addEventListener("change", render);
+    });
+  }).catch(function (e) {
+    out.innerHTML = "<p>读取失败：" + esc(e && e.message ? e.message : e) +
+      "。<b>这一页必须通过本地服务器打开</b>（见首页的服务器说明），直接用 file:// 打开会被浏览器拦住。</p>";
+  });
+})();
+</script>
+</body>
+</html>

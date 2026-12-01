@@ -1,0 +1,598 @@
+/* ── Container ── */
+
+.container {
+  border: 1px solid var(--Elements-Twilight-20-70);
+  border-radius: 4px;
+  margin-bottom: 1.5rem;
+}
+
+.header {
+  padding: 1.5rem;
+  border-top-left-radius: 6px;
+  border-top-right-radius: 6px;
+  background: var(--Elements-Twilight-5-90);
+}
+
+.headerTitle {
+  font-size: 1.25rem;
+  font-weight: 400;
+  letter-spacing: -0.025em;
+  color: var(--Elements-Twilight-100-0);
+}
+
+.headerDesc {
+  font-size: 0.875rem;
+  color: var(--Elements-Twilight-70-20);
+  margin-top: 0.375rem;
+}
+
+.body {
+  padding: 1.5rem;
+}
+
+/* ── Tabs ── */
+
+.tabs {
+  display: flex;
+  border: 1px solid var(--Elements-Twilight-20-70);
+  border-radius: 4px;
+  overflow: hidden;
+  margin-bottom: 1rem;
+}
+
+.tab {
+  flex: 1;
+  padding: 0.5rem 0.75rem;
+  border: none;
+  border-right: 1px solid var(--Elements-Twilight-20-70);
+  background: var(--Elements-Twilight-1-90);
+  font-size: 0.875rem;
+  font-weight: 500;
+  color: var(--Elements-Twilight-60-40);
+  cursor: pointer;
+  font-family: inherit;
+  transition: all 120ms;
+}
+
+.tab:last-child {
+  border-right: none;
+}
+
+.tab:hover:not(.tabActive) {
+  background: #f1f5f9;
+  color: var(--Elements-Twilight-70-20);
+}
+
+.tabActive {
+  background: var(--Elements-Neb-Ultra);
+  color: var(--Elements-Twilight-0-100);
+}
+
+/* ── Mode description ── */
+
+.modeDesc {
+  font-size: 0.875rem;
+  color: var(--Elements-Twilight-70-20);
+  line-height: 1.6;
+  margin-bottom: 1.25rem;
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  align-items: flex-start;
+}
+
+.badge {
+  display: inline-block;
+  padding: 0.125rem 0.5rem;
+  border-radius: 4px;
+  font-size: 0.75rem;
+  font-weight: 400;
+  background: var(--Elements-Neb-20-Alpha);
+  color: var(--Elements-Neb-Ultra);
+  border: 1px solid var(--Elements-Neb-40);
+  white-space: nowrap;
+  flex-shrink: 0;
+  margin-top: 0.125rem;
+}
+
+/* ── Timeline ── */
+
+.timelineOuter {
+  position: relative;
+  margin-bottom: 1rem;
+  user-select: none;
+}
+
+.labelCol {
+  position: absolute;
+  top: 0;
+  left: 0;
+}
+
+.rowLabel {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  font-size: 0.6875rem;
+  font-weight: 400;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.trackArea {
+  position: absolute;
+  right: 0;
+}
+
+/* ── Batch band shading ── */
+
+.batchBand {
+  position: absolute;
+  top: 0;
+  pointer-events: none;
+  border-radius: 2px;
+}
+
+.bandEven {
+  background: rgba(239, 246, 255, 0.55);
+}
+
+.bandOdd {
+  background: rgba(240, 253, 244, 0.55);
+}
+
+/* ── Bars ── */
+
+.arrivalDot {
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  transform: translateX(-50%);
+  z-index: 3;
+}
+
+.waitBar {
+  position: absolute;
+  background: var(--Elements-Twilight-20-70);
+  border-radius: 2px;
+  z-index: 1;
+}
+
+.runBar {
+  position: absolute;
+  border-radius: 2px;
+  z-index: 2;
+  opacity: 0.85;
+  overflow: hidden;
+}
+
+.holdBar {
+  position: absolute;
+  background: transparent;
+  border: 2px dashed var(--Elements-Twilight-60-50);
+  border-radius: 2px;
+  opacity: 0.55;
+  z-index: 1;
+}
+
+.check {
+  position: absolute;
+  font-size: 0.6875rem;
+  font-weight: 400;
+  transform: translateX(-50%);
+  z-index: 5;
+  line-height: 1;
+}
+
+/* ── Batch markers ── */
+
+.batchMarker {
+  position: absolute;
+  top: 0;
+  width: 1px;
+  background: var(--Elements-Neb-Ultra-Super);
+  opacity: 0.7;
+  pointer-events: none;
+  z-index: 1;
+}
+
+/* ── Playhead ── */
+
+.playhead {
+  position: absolute;
+  top: 0;
+  width: 2px;
+  background: #ef4444;
+  opacity: 0.75;
+  pointer-events: none;
+  z-index: 6;
+  border-radius: 1px;
+}
+
+/* ── Time axis ── */
+
+.axis {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 20px;
+}
+
+.axisLine {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: var(--Elements-Twilight-20-70);
+}
+
+.tick {
+  position: absolute;
+  transform: translateX(-50%);
+}
+
+.tickMark {
+  width: 1px;
+  height: 4px;
+  background: var(--Elements-Twilight-60-50);
+  margin: 0 auto;
+}
+
+.tickNum {
+  font-size: 0.5625rem;
+  color: var(--Elements-Twilight-60-50);
+  text-align: center;
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+/* ── Controls ── */
+
+.controls {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem 1rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.875rem;
+}
+
+.ctrlBtns {
+  display: flex;
+  gap: 0.375rem;
+}
+
+.btnPlay,
+.btnPause,
+.btnReset {
+  padding: 0.375rem 0.875rem;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  cursor: pointer;
+  font-family: inherit;
+  transition: all 120ms;
+}
+
+.btnPlay {
+  background: var(--Elements-Neb-Ultra);
+  border-color: var(--Elements-Neb-Ultra);
+  color: var(--Elements-Twilight-0-100);
+}
+
+.btnPlay:hover {
+  background: #1d4ed8;
+}
+
+.btnPause {
+  background: #f59e0b;
+  border-color: #f59e0b;
+  color: var(--Elements-Twilight-0-100);
+}
+
+.btnPause:hover {
+  background: #d97706;
+}
+
+.btnReset {
+  background: var(--Elements-Twilight-1-90);
+  border-color: var(--Elements-Twilight-30-60);
+  color: var(--Elements-Twilight-70-20);
+}
+
+.btnReset:hover {
+  background: #f1f5f9;
+}
+
+.timeDisplay {
+  font-size: 0.8125rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  color: var(--Elements-Twilight-60-40);
+  min-width: 5rem;
+}
+
+.ctrlStats {
+  display: flex;
+  gap: 1rem;
+  font-size: 0.8125rem;
+  color: var(--Elements-Twilight-60-40);
+  flex-wrap: wrap;
+}
+
+.ctrlStats strong {
+  color: var(--Elements-Twilight-100-0);
+}
+
+/* ── Legend ── */
+
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem 1rem;
+  margin-bottom: 1rem;
+}
+
+.legendItem {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+  font-size: 0.75rem;
+  color: var(--Elements-Twilight-60-40);
+}
+
+.swatch {
+  width: 1.125rem;
+  height: 0.75rem;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+
+.swatchGroup {
+  display: flex;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.swatchHold {
+  background: transparent;
+  border: 2px dashed var(--Elements-Twilight-60-50);
+}
+
+.checkLegend {
+  font-size: 0.75rem;
+  font-weight: 400;
+  color: #16a34a;
+  line-height: 1;
+}
+
+/* ── Token-iteration grid (continuous mode) ── */
+
+.tokenGridWrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 1rem;
+  overflow-x: auto;
+  user-select: none;
+}
+
+.gridHeaderRow,
+.gridDataRow {
+  display: flex;
+  gap: 4px;
+  min-width: 400px;
+}
+
+.gridRowLabel {
+  width: 44px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  font-size: 0.6875rem;
+  font-weight: 400;
+  color: var(--Elements-Twilight-60-40);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.gridColHeader {
+  flex: 1;
+  text-align: center;
+  font-size: 0.625rem;
+  font-weight: 400;
+  color: var(--Elements-Twilight-60-50);
+  padding: 2px 0 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  transition: color 200ms ease;
+}
+
+.gridColHeaderDone {
+  color: var(--Elements-Twilight-70-20);
+}
+
+/* Base cell — shared shape + transition */
+.gridCellBase {
+  flex: 1;
+  height: 44px;
+  border-radius: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.625rem;
+  font-weight: 400;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  transition:
+    background-color 200ms ease,
+    opacity 200ms ease,
+    border-color 200ms ease;
+  min-width: 0;
+  overflow: hidden;
+}
+
+/* Not yet revealed */
+.gridCellFuture {
+  background: var(--Elements-Twilight-1-90);
+  border: 1px solid var(--Elements-Twilight-20-70);
+  opacity: 0.4;
+}
+
+/* Active token generation */
+.gridCellActive {
+  opacity: 0.88;
+  color: rgba(0, 0, 0, 0.5);
+  border: none;
+}
+
+/* Final token — slot freed next iteration */
+.gridCellEnd {
+  background: #ef4444;
+  color: var(--Elements-Twilight-0-100);
+  border: none;
+  font-size: 0.5625rem;
+  letter-spacing: 0.03em;
+}
+
+/* Slot idle — no queued request */
+.gridCellIdle {
+  background: var(--Elements-Twilight-5-90);
+  border: 1px dashed var(--Elements-Twilight-30-60);
+  opacity: 0.5;
+}
+
+/* END swatch in legend */
+.swatchEnd {
+  background: #ef4444;
+}
+
+/* ── Batch notes (static / dynamic) ── */
+
+.batchNotes {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  margin-bottom: 0.875rem;
+}
+
+.batchNoteItem {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  font-size: 0.8125rem;
+  color: var(--Elements-Twilight-70-20);
+  line-height: 1.5;
+}
+
+.batchNoteNum {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.125rem;
+  height: 1.125rem;
+  border-radius: 50%;
+  background: var(--Elements-Twilight-20-70);
+  color: var(--Elements-Twilight-70-20);
+  font-size: 0.6875rem;
+  font-weight: 400;
+  flex-shrink: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+/* ── Decode note ── */
+
+.decodeNote {
+  font-size: 0.8125rem;
+  color: var(--Elements-Twilight-70-20);
+  background: #fffbeb;
+  border: 1px solid var(--Elements-Twilight-30-60);
+  border-radius: 4px;
+  padding: 0.5rem 0.75rem;
+  margin-bottom: 0.875rem;
+  line-height: 1.55;
+}
+
+/* ── Strategy comparison table ── */
+
+.cmpTable {
+  border: 1px solid var(--Elements-Twilight-20-70);
+  border-radius: 4px;
+  overflow: hidden;
+  font-size: 0.8125rem;
+}
+
+.cmpRow {
+  display: grid;
+  grid-template-columns: 1.6fr 1fr 1fr 1fr;
+  border-bottom: 1px solid #f1f5f9;
+}
+
+.cmpRow:last-child {
+  border-bottom: none;
+}
+
+.cmpHead {
+  background: var(--Elements-Twilight-1-90);
+}
+
+.cmpFeature {
+  padding: 0.5rem 0.875rem;
+  font-size: 0.75rem;
+  font-weight: 400;
+  color: var(--Elements-Twilight-70-20);
+  border-right: 1px solid #f1f5f9;
+}
+
+.cmpCell {
+  padding: 0.5rem 0.75rem;
+  color: var(--Elements-Twilight-60-40);
+  border-right: 1px solid #f1f5f9;
+  font-size: 0.8125rem;
+}
+
+.cmpCell:last-child {
+  border-right: none;
+}
+
+.cmpHead .cmpCell {
+  font-size: 0.6875rem;
+  font-weight: 400;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--Elements-Twilight-60-40);
+  text-align: center;
+}
+
+.cmpHead .cmpFeature {
+  font-size: 0.6875rem;
+  font-weight: 400;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--Elements-Twilight-60-50);
+}
+
+.cmpCellHighlight {
+  background: #f0fdf4;
+  color: #15803d;
+  font-weight: 500;
+}
+
+/* ── Dark mode ──────────────────────────────────────────────────────────────
+   Light hover/note/table fills and the green comparison highlight are swapped
+   for dark-legible tints; the green "best" highlight hue is preserved. */
+
+:global(html[data-theme='dark']) .tab:hover:not(.tabActive),
+:global(html[data-theme='dark']) .btnReset:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+:global(html[data-theme='dark']) .decodeNote {
+  background: rgba(245, 158, 11, 0.1);
+}
+:global(html[data-theme='dark']) .cmpRow,
+:global(html[data-theme='dark']) .cmpFeature,
+:global(html[data-theme='dark']) .cmpCell {
+  border-color: rgba(255, 255, 255, 0.08);
+}
+:global(html[data-theme='dark']) .cmpCellHighlight {
+  background: rgba(34, 197, 94, 0.12);
+  color: #86efac;
+}
