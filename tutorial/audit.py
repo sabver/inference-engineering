@@ -326,8 +326,8 @@ for w in WFILES:
             hit = [x for x in CHS if x[0] == c2]
             if not hit:
                 fail("%s 注释说「见第 %s 章」，但没有这一章" % (name, c))
-            elif "mk-src" not in hit[0][2]:
-                fail("%s 把出处推给第 %s 章，而那一章本身没有任何 [源]" % (name, c))
+            elif "mk-src" not in hit[0][2] and 'class="fn"' not in hit[0][2]:
+                fail("%s 把出处推给第 %s 章，而那一章本身没有任何 [源] 或角标出处" % (name, c))
     elif stem != "w0-demo":
         fail("%s 顶部注释没有可解析的出处（既无资料路径也无章节指向）" % name)
     # (c) 契约：纯客户端、有默认值

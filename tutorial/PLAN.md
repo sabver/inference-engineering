@@ -88,6 +88,9 @@ tutorial/
       …
   labs/
     ch01_decode_loop.py           每章可独立运行的 CPU/单卡配套实验脚本
+    ch02_roofline_bench.py
+    ch03_memory_ledger.py
+    ch04_latency_sim.py
     ch10_nano_block_manager.py
     …
   fig/
@@ -792,7 +795,7 @@ v1 已完成全部 15 章 + 5 附录的技术定稿与审计封版。v2 在**完
 | 批次 | 范围 | 状态 |
 |---|---|---|
 | **v2-M1 地基与样板合入** | 收编 `app/tutorial.css` / `app/code-hl.js` / `toc.js` / `index.html` + 合入 **Ch01**、**Ch10**、**附录 F** | 已完成 |
-| **v2-M2 Phase 1 定量地基** | Ch02 屋顶线、Ch03 显存、Ch04 延迟指标学（+ Ch00） | 待推进 |
+| **v2-M2 Phase 1 定量地基** | Ch02 屋顶线、Ch03 显存、Ch04 延迟指标学（+ 附录 F 补全 GQA / Goodput 可视化） | 已完成 |
 | **v2-M3 Phase 3 Nano-vLLM 闭环** | Ch09 调度（`scheduler.py`）、Ch11 投机解码、Ch12 并行与 PD 分离 | 待推进 |
 | **v2-M4 Phase 2 & 4 全书收口** | Ch05–Ch08 硬件/Kernel/量化 + Ch13 服务工程 + Ch14 多模态 | 待推进 |
 

@@ -14,9 +14,9 @@ window.TOC = {
   chapters: [
     { n: "00", phase: "p0", title: "推理工程是什么", file: "00-what-is-inference-engineering.html", status: "built" },
     { n: "01", phase: "p1", title: "一次生成里到底发生了什么", file: "01-decode-loop.html", status: "built", lab: "含手写实验" },
-    { n: "02", phase: "p1", title: "算术强度与屋顶线", file: "02-roofline.html", status: "built" },
-    { n: "03", phase: "p1", title: "显存去哪了", file: "03-memory.html", status: "built" },
-    { n: "04", phase: "p1", title: "延迟指标学", file: "04-latency-metrics.html", status: "built" },
+    { n: "02", phase: "p1", title: "算术强度与屋顶线", file: "02-roofline.html", status: "built", lab: "含屋顶线实测" },
+    { n: "03", phase: "p1", title: "显存去哪了", file: "03-memory.html", status: "built", lab: "含显存账本" },
+    { n: "04", phase: "p1", title: "延迟指标学", file: "04-latency-metrics.html", status: "built", lab: "含排队仿真" },
     { n: "05", phase: "p2", title: "GPU 心智模型", file: "05-gpu-model.html", status: "built" },
     { n: "06", phase: "p2", title: "kernel 与融合", file: "06-kernels.html", status: "built" },
     { n: "07", phase: "p2", title: "注意力的演化", file: "07-attention.html", status: "built" },

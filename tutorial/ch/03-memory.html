@@ -13,39 +13,40 @@
 <main class="chapter wrap" data-ch="03">
 
 <header class="ch-head">
-  <p class="ch-kicker">第 03 章</p>
+  <p class="ch-kicker">第 03 章 · 显存账本 · v0 OOM → v1 7 条 → v2 28 条</p>
   <h1>显存去哪了</h1>
-  <p class="ch-question">本章回答：这张卡到底能同时服务几个人，为什么常常轮不到算力说话？</p>
+  <p class="ch-question">第 2 章叫你把批加到 115，为什么第 9 条请求就开始排队？用 PyTorch 逐字节盘清显存，算出部署前的并发硬上限。</p>
 </header>
 
-<section class="s-basis" id="s-basis">
-  <h2>本章依据</h2>
-  <ul>
-    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fgetting-started%2Fcalculating-gpu-memory-for-llms.md">Handbook · 显存计算</a> —— <b>权重</b>那条估算式（<code>参数量 × 位宽/8 × (1+开销)</code>）与它的自我限定</li>
-    <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=What%20about%20memory">Scaling Book · inference §What about memory?</a> —— <b>逐 token KV 公式</b>的出处，本章并发上限全从它来</li>
-    <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=Improving%20generation">Scaling Book · inference §GQA</a> —— 分组查询为什么能把缓存按 Q:KV 比例压下来</li>
-    <li><a href="../../papers/03-serving-scheduling/vllm-pagedattention.pdf#page=2">vLLM / PagedAttention §1（p.2）</a> —— 预留式分配到底浪费了多少，有实测数字</li>
-    <li><a href="../../books/free/Machine-Learning-Systems-Vol1.pdf#page=762">MLSysBook Vol I · 模型服务（p.762 起）</a> —— 服务侧的资源视角</li>
-  </ul>
-  <p class="basis-note">本章有 <b>2</b> 处 <code>[判断]</code>，均已标出。</p>
-</section>
+<div class="scoreboard">
+  <h3>本章演进记分牌 · 12 GiB 卡跑 7B（S=2048）· <code>labs/ch03_memory_ledger.py</code></h3>
+  <div class="sb-grid">
+    <div class="sb-cell"><span class="lbl">v0 FP16 + MHA (32 KV 头)</span><b>权重 14.0 GiB</b> <span class="bad">OOM（0 并发）</span></div>
+    <div class="sb-cell"><span class="lbl">v1 4-bit + MHA (32 KV 头)</span><b>7 条并发</b> <span class="bad">远低于 4-bit 拐点 29</span></div>
+    <div class="sb-cell"><span class="lbl">v2 4-bit + GQA (8 KV 头)</span><b>28 条并发</b> <span class="delta">↑ 4.0× · 刚好踩在拐点</span></div>
+    <div class="sb-cell"><span class="lbl">PyTorch 真张量核验</span><b>KV 精确缩 4.00×</b>（公式零误差）</div>
+  </div>
+</div>
 
+<!-- ══ ① 撞墙（Run & Break / OSTEP Crux） ══ -->
 <section class="s-scene" id="s-scene">
-  <h2>第 2 章说加批，可你加不上去</h2>
-  <p>上一章算出：这张 4070 要把批加到约 115，算力才算被喂饱。于是你去设 <code>--max-num-seqs 128</code>。</p>
-  <p>服务起来了。你发了 8 条并发请求，第 9 条开始排队。日志里写着一行你没太在意的话——KV cache 只分到了几 GB。</p>
-  <p><b>批大小 128 是你写的，8 才是显存允许的。</b></p>
-  <p>这不是配置错误，是算术。第 2 章告诉你应该往哪走，这一章告诉你能走多远——而<b>在大多数实际场景里，是显存先到顶，不是算力</b>。两份材料都把这句话说在了明处：手册说<b>权重之外只剩一点点显存，你就会被限制在短上下文、小批量、低并发</b> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fgetting-started%2Fcalculating-gpu-memory-for-llms.md">[源 Handbook · 显存计算]</a>；scaling-book 用 LLaMA 2-13B 算完 KV 缓存后那句更直接——<b>四条 8192 的序列就超过参数本身的显存占用</b> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=What%20about%20memory">[源 Scaling Book · inference §What about memory?]</a>。</p>
+  <h2>第 2 章让你加批到 115，可你刚发 8 条就撞墙了</h2>
+
+  <p>上一章算出 RTX 4070 在 FP16 下要把批推到约 115 才能喂饱算力，于是你信心满满地写上 <code>--max-num-seqs 128</code>。结果服务一跑，刚发 8 条并发请求，第 9 条就开始排队——日志里静静躺着一行提示：剩余留给 <a class="concept" href="F-concepts.html#c-kv-cache" title="点此看 KV Cache 矩阵动态增长演示">KV cache</a> 的空间只有几 GB。</p>
+
+  <p><b>128 是你写在配置里的愿望，8 才是显存允许的现实。</b>权重吃掉大半之后只剩一点边角料，就会把你锁死在短上下文和低并发里<sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fgetting-started%2Fcalculating-gpu-memory-for-llms.md" title="Handbook · 显存计算">[1]</a></sup>；哪怕在更宽裕的卡上，LLaMA 2-13B 只要同时跑 4 条 8192 长度的序列，KV 缓存体积就能直接反超整个模型权重<sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=What%20about%20memory" title="Scaling Book · inference §What about memory?">[2]</a></sup>。</p>
+
+  <div class="crux">
+    <span class="k">核心难题（The Crux）</span>
+    <p>一张显卡里到底住着哪几块内存？为什么换用 <a class="concept" href="F-concepts.html#c-gqa" title="点此看 MHA vs GQA vs MQA 共享结构图解">GQA</a> 模型或 <a class="concept" href="F-concepts.html#c-precision" title="点此看 FP16 vs INT4 位宽图解">4-bit 量化</a> 后，显存上限和第 2 章的算力拐点会<b>同时移动</b>？我们能不能在开服前就把最大并发算准到个位数？</p>
+  </div>
 </section>
 
+<!-- ══ ② 机制（四块显存 + 真张量盘点 + KV 因子拆解） ══ -->
 <section class="s-mech" id="s-mech">
-  <h2>显存里住着四样东西</h2>
+  <h2>先拿 PyTorch 逐字节称重：显存里真正是大头的只有两样</h2>
 
-  <p>这四样的<b>量级差得很远</b>，而且和训练时完全不是一个结构。推理只存一份权重，
-  <b>没有优化器状态、没有梯度，也不需要为反向传播留激活</b>，所以激活那一块小到可以忽略：
-  预填充 8000 个 token，单个激活也只有 <code>8192 × 5120 × 2 字节 ≈ 80 MB</code>
-  <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=What%20about%20memory">[源 Scaling Book · inference §What about memory?]</a>。
-  <b>真正要算的只有两样：权重和 KV 缓存。</b></p>
+  <p>推理和训练的显存结构完全不同：推理<b>没有优化器状态、没有梯度、也不必为反向传播保存所有层的中间激活</b><sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=What%20about%20memory" title="Scaling Book · inference §What about memory?">[2]</a></sup>。在常规上下文长度下，单层激活只有几十 MB（例如预填充 8192 token 的单个激活约 <code>8192 × 5120 × 2B ≈ 80 MB</code>），真正决定生死的只有两块：<b>静态的权重</b>和<b>动态暴涨的 KV cache</b>。</p>
 
   <figure class="fig" id="fig-03-1">
   <svg viewBox="0 0 720 230" role="img" aria-label="显存分成权重、KV 缓存、激活、框架预留四部分">
@@ -73,7 +74,7 @@
   </svg>
   <figcaption>
     <b>图 3-1</b> 显存的四个去处
-    <span class="fig-read">这张图在说：权重的大小是开服前就定死的，它吃掉多少，直接决定了你还能服务几个人。</span>
+    <span class="fig-read">这张图在说：权重的大小开服前就定死了，它吃掉多少，直接决定了你还能服务几个人。</span>
   </figcaption>
   </figure>
 
@@ -113,11 +114,25 @@
   </svg>
   <figcaption>
     <b>图 3-2</b> 三种权重精度下的分区
-    <span class="fig-read">这张图在说：量化省下的每一 GB 都原样变成缓存，而在小显存卡上这个杠杆特别大。</span>
+    <span class="fig-read">这张图在说：量化省下的每一 GB 都原样变成缓存，在小显存卡上这个杠杆特别大。</span>
   </figcaption>
   </figure>
 
-  <p>权重好算：<b>参数量 × 每参数字节数</b>。难的是 KV 缓存，它随着「几个人」和「每人多长」两个维度一起涨 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=What%20about%20memory">[源 Scaling Book · inference §What about memory?]</a>——原书的写法是 <code>KV 缓存字节数 = 2 · 每元素字节 · H · K · L · T</code>，其中 H 是每个头的维度、K 是 KV 头数、L 是层数、T 是 token 数，<b>开头那个 2 来自要同时存 K 和 V</b>。下面这张图把它逐项拆开。</p>
+  <p>别光看公式，直接跑 <code>python tutorial/labs/ch03_memory_ledger.py</code> 的实验 1：我们用 PyTorch 建两个一模一样的 8 层小模型，只把 <code>n_kv_heads</code> 从 8（MHA）改成 2（<a class="concept" href="F-concepts.html#c-gqa" title="点此看 MHA vs GQA 头共享图解">GQA 4:1</a>），用 <code>tensor.nelement() * tensor.element_size()</code> 逐字节称重：</p>
+
+  <div class="code-file"><span>tutorial/labs/ch03_memory_ledger.py · KV 单价精确公式与张量校验</span><span>Python</span></div>
+  <pre><code class="lang-python">def kv_bytes_per_token(cfg: ModelConfig, kv_dtype_bytes: int = 2) -&gt; int:
+<span class="code-add">    # 2(K和V) × 层数 L × KV头数(不是Q头数!) × head_dim × 精度字节
+    return 2 * cfg.num_layers * cfg.n_kv_heads * cfg.head_dim * kv_dtype_bytes</span>
+
+assert measured_kv_bytes == kv_bytes_per_token(cfg) * batch * seq_len  # 逐字节完全相等</code></pre>
+
+  <div class="term">=== [实验 1] 真实 PyTorch 张量字节盘点：8 层小模型 (D=512, H_q=8, seq=512, B=16, FP16) ===
+  MHA (H_kv=8)       | 权重:  48.00 MiB | KV缓存(B=16,S=512): 128.00 MiB (公式精确吻合) | 单层激活:  8.00 MiB
+  GQA (H_kv=2, 4:1)  | 权重:  42.00 MiB | KV缓存(B=16,S=512):  32.00 MiB (公式精确吻合) | 单层激活:  8.00 MiB
+  对比：GQA 让权重仅减少 12.5%，但 KV 缓存精确缩小了 4.00×！</div>
+
+  <p>把上面那行精确公式拆开成 5 个因子，一眼分清哪些写死在 <code>config.json</code> 里，哪些是你手里的调参旋钮<sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=What%20about%20memory" title="Scaling Book · inference §What about memory?">[2]</a></sup>：</p>
 
   <figure class="fig" id="fig-03-3">
   <div class="fig-scroll">
@@ -160,72 +175,44 @@
 
   <aside class="misconception">
     <h3>常见误解</h3>
-    <p><b>很多人以为</b>「KV 头数」就等于注意力头数。<b>其实</b>现在多数模型用的是分组查询注意力（GQA），KV 头数<b>远少于</b>注意力头数。<b>因为</b>多个查询头共享同一组 K/V，这正是为了压缩缓存——<b>缓存正好按 Q:KV 的比例缩小</b>，极端情况下所有 Q 头共享一组 KV；而且<b>模型质量对这个改动相对不敏感</b>，这才是它被普遍采用的原因 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=Improving%20generation">[源 Scaling Book · inference §GQA]</a>。算错这一项，结果就按那个比例差——4 倍、8 倍都常见。这是本章最常见的算错点，<b>务必去 config.json 里看 <code>num_key_value_heads</code></b>——层数、隐藏维度、注意力头数这些架构参数都在那个文件里 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fkv-cache-offloading.md&amp;sec=How%20to%20calculate">[源 Handbook · KV 卸载 §怎么算缓存大小]</a>。</p>
-    <p><b>很多人以为</b>把权重量化到 4-bit，缓存也跟着变小。<b>其实</b>不会。<b>因为</b>缓存的精度是另一个独立设置（<code>--kv-cache-dtype</code>）。量化权重腾出的是空间，缓存本身的单价没变——两件事要分开算。<b>缓存的量只由一件事主导：序列长度</b>，它随长度<b>线性</b>增长，所以长上下文场景下它很快就成为瓶颈 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fkv-cache-offloading.md&amp;sec=Why%20does%20KV%20cache%20become">[源 Handbook · KV 卸载 §为什么成为瓶颈]</a>。</p>
+    <p><b>很多人以为</b>「KV 头数」就是注意力头数。<b>其实</b>现代模型普遍采用 <a class="concept" href="F-concepts.html#c-gqa" title="点此看 GQA 头共享图解">分组查询注意力（GQA）</a>，多个查询头共享一组 K/V<sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=Improving%20generation" title="Scaling Book · inference §GQA">[3]</a></sup>——KV 缓存精确按 Q:KV 比例缩小 4–8 倍。算显存务必去 <code>config.json</code> 里看 <b><code>num_key_value_heads</code></b><sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fkv-cache-offloading.md&amp;sec=How%20to%20calculate" title="Handbook · KV 卸载 §怎么算缓存大小">[4]</a></sup>。</p>
+    <p><b>很多人以为</b>把权重量化到 4-bit，KV 缓存也会跟着变小。<b>其实不会。</b>缓存精度是独立开关（<code>--kv-cache-dtype</code>）。权重量化腾出的是总预算，KV 单价本身没变，依然随序列长度线性增长<sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fkv-cache-offloading.md&amp;sec=Why%20does%20KV%20cache%20become" title="Handbook · KV 卸载 §为什么成为瓶颈">[5]</a></sup>。</p>
   </aside>
 </section>
 
+<!-- ══ ③ 定量（12 GiB 演进账本 + 4-bit 拐点联动 + W2） ══ -->
 <section class="s-quant" id="s-quant">
-  <h2>在 12 GB 上算一遍</h2>
+  <h2>在 12 GiB 卡上算透 v0 → v1 → v2（把第 2 章的拐点接上来）</h2>
 
-  <p>用 RTX 4070（12 GB）跑一个 7B 模型。先看权重：</p>
+  <p>先看快速估权重的通用写法：<code>显存(GB) = 参数量 × (位宽 ÷ 8) × (1 + 额外开销)</code><sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fgetting-started%2Fcalculating-gpu-memory-for-llms.md" title="Handbook · 显存计算">[1]</a></sup>。但原文自己就提醒：百分比开销只是粗估捷径，真要做容量规划必须把 KV 缓存单独拆开算。拿 RTX 4070（12 GiB）跑 7B 模型、扣掉框架与激活预留后约留 <b>7 GiB</b> 给 KV 缓存 <a class="mk mk-judge">[判断]</a>（具体值以引擎启动日志为准），跑实验 2 得到三步演进账本：</p>
 
-  <div class="calc">
-    FP16： 7×10⁹ × 2 字节 = <b>14 GB</b> ——　<span style="color:var(--fig-bad)">装不下</span> <a class="mk mk-calc">[算]</a><br>
-    4-bit： 7×10⁹ × 0.5 字节 ≈ <b>3.5 GB</b> ——　能装，还剩 8.5 GB
-  </div>
+  <div class="term">=== [实验 2] RTX 4070 (12 GiB) 跑 7B 模型：v0 → v1 → v2 显存账本 (S=2048, 预留=1.5 GiB) ===
+  v0 FP16 + MHA (32 KV头)   | 权重 14.0 GiB &gt; 12.0 GiB -&gt; OOM 装不下! (0 条并发)
+  v1 4-bit + MHA (32 KV头)  | 权重  3.5 GiB | KV预算 7.0 GiB | 0.500 MiB/tok -&gt;  7 条并发 (显存单边卡死!)
+  v2 4-bit + GQA ( 8 KV头)  | 权重  3.5 GiB | KV预算 7.0 GiB | 0.125 MiB/tok -&gt; 28 条并发 (刚好踩在拐点!)</div>
 
-  <p>这一步的通用写法，handbook 给的是
-    <code>显存(GB) = 参数量 × (位宽 ÷ 8) × (1 + 额外开销)</code>
-    <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fgetting-started%2Fcalculating-gpu-memory-for-llms.md">[源 Handbook · 显存计算 · 估算公式那段]</a>。
-    上面两行就是它在位宽 16 和 4 时的两个取值。</p>
-
-  <p>但那个「额外开销」不能当成一个百分比糊弄过去——<b>原文自己就这么说</b>：
-    百分比式的开销只是快速估算的捷径，不是精确的容量模型，
-    KV cache 实际占多少取决于序列长度、批大小和并发
-    <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fgetting-started%2Fcalculating-gpu-memory-for-llms.md">[源 同上，公式下方的说明]</a>。
-    <b>本章接下来整节就是在把那个百分比拆开算。</b></p>
-
-  <p>扣掉框架预留和激活，<span class="est">≈</span> 留 <b>7 GB</b> 给缓存 <a class="mk mk-judge">[判断]</a>（具体值随引擎和配置变，以日志为准）。</p>
-
-  <p>再看单 token 的缓存单价。取一个典型的 7B 配置，<b>分两种情况</b>——这个对比是本章的重点：</p>
+  <p>拆开手算核对每一笔（按二进制 <code>1 GiB = 1024 MiB</code>，单 token KV 本来就是 128 KiB 整块）：</p>
 
   <div class="calc">
-    <b>老式多头注意力</b>（32 层，32 个 KV 头，head_dim 128，FP16）<br>
-    　2 × 32 × 32 × 128 × 2 = 524,288 B ≈ <b>0.5 MB / token</b> <a class="mk mk-calc">[算]</a><br><br>
-    <b>分组查询注意力</b>（同样 32 层，但只有 8 个 KV 头）<br>
-    　2 × 32 × 8 × 128 × 2 = 131,072 B ≈ <b>0.125 MB / token</b> <a class="mk mk-calc">[算]</a>
+    多头 MHA（32 层 × 32 KV 头 × 128 × 2B × 2）= <b>0.500 MiB/tok</b> → 7 GiB ÷ 0.500 = <b>14,336 tok</b> → S=2048 仅 <b>7 条</b> <a class="mk mk-calc">[算]</a><br>
+    分组 GQA（32 层 ×  8 KV 头 × 128 × 2B × 2）= <b>0.125 MiB/tok</b> → 7 GiB ÷ 0.125 = <b>57,344 tok</b> → S=2048 达 <b>28 条</b> <a class="mk mk-calc">[算]</a>
   </div>
 
-  <p>差 <b>4 倍</b>。代进 7 GB 的预算：</p>
+  <p><b>最容易被算错的一步来了——把第 2 章的 <a class="concept" href="F-concepts.html#c-flops-intensity" title="点此回顾算术强度与拐点">算力拐点</a>接上来时，必须同步换算精度！</b>第 2 章算的拐点 <code>115</code> 是 FP16（2 字节/参数）的；现在你把权重压成了 4-bit（0.5 字节/参数），算术强度变成 <code>2 × B ÷ 0.5 = 4 × B</code>，<b>拐点同步左移 4 倍到 B ≈ 29</b> <a class="mk mk-calc">[算]</a>！</p>
 
   <div class="calc">
-    多头：　7 GB ÷ 0.5 MB ≈ <b>14,000 token</b>　→　2048 长度下约 <b>7 条并发</b> <a class="mk mk-calc">[算]</a><br>
-    分组：　7 GB ÷ 0.125 MB = <b>57,344 token</b>　→　2048 长度下约 <b>28 条并发</b> <a class="mk mk-calc">[算]</a><br>
-    <span><b>这里的 GB 一律按 1024 MB 算</b>：单 token 的 KV 是 131,072 字节 = 128 KiB，本来就是二进制的；
-    显卡标称的「12 GB」也是 GiB。按十进制算会得到 27，差的就是这个 2.4% 的单位口径</span>
+    v1 4-bit + MHA：显存上限 <b>7 条</b> vs 4-bit 拐点 <b>29</b> → 差 4 倍，<b>显存单边卡死</b><br>
+    v2 4-bit + GQA：显存上限 <b>28 条</b> vs 4-bit 拐点 <b>29</b> → <b>显存与算力几乎同时到顶！</b> <a class="mk mk-calc">[算]</a>
   </div>
 
-  <p><b>现在把第 2 章接上来——但要先改一个数。</b>那一章算出「批到约 115 才喂得饱算力」，那是 <b>FP16</b> 权重下的拐点。本节算的这两个上限用的是 <b>4-bit</b> 模型，而算术强度是 <code>2 × 批 ÷ 每参数字节数</code>，<b>每参数字节数变小，算术强度就变大，拐点随之左移</b>：</p>
-  <div class="calc">
-    FP16（2 字节/参数）：算术强度 = 2 × 批 ÷ 2 = 批　　→　拐点在批 <b>115</b><br>
-    4-bit（0.5 字节/参数）：算术强度 = 2 × 批 ÷ 0.5 = 4 × 批　→　拐点在批 <b>≈ 29</b> <a class="mk mk-calc">[算]</a><br>
-    <span>→ <b>量化不只是省显存，它还把拐点往左拉</b>——同一张卡，4-bit 模型用小得多的批就能喂饱算力</span>
-  </div>
-  <p>拿正确的拐点再比一次，结论和原先很不一样：</p>
-  <div class="calc">
-    标准多头：显存上限 <b>7</b> 条　对　4-bit 拐点 <b>29</b>　→　还差约 <b>4 倍</b>，<b>显存先满</b><br>
-    分组查询：显存上限 <b>28</b> 条　对　4-bit 拐点 <b>29</b>　→　<b>几乎正好踩在拐点上</b> <a class="mk mk-calc">[算]</a>
-  </div>
-  <p style="font-size:1.05rem">所以分组查询那一档，<b>显存和算力这两个约束差不多同时到顶</b>——这其实是最理想的工作点，两样资源都没明显浪费。<b>标准多头那一档才是显存单边受限</b>。无论哪一档，开头那条 <code>--max-num-seqs 128</code> 都形同虚设。</p>
-  <p class="basis-note">这里原先写的是「离算力瓶颈还差四到十六倍」，那是拿 4-bit 的显存上限去比 FP16 的拐点，<b>两边的每参数字节数不一致，不能直接比</b>。第 8 章会把这条线索接下去：量化真正的作用是<b>同时</b>腾显存和左移拐点，而这两件事的收益在不同批大小下完全不同。</p>
+  <p>这正是 4-bit + GQA 组合在 12 GiB 卡上最迷人的地方：量化同时干了两件事——<b>既腾出了 7 GiB 给 KV，又把算力拐点从 115 拉低到 29</b>，让两道硬天花板严丝合缝地撞在了一起。</p>
 
   <figure class="fig" id="fig-03-4">
   <svg viewBox="0 0 720 350" role="img" aria-label="并发数与每条上下文长度构成的可行域，两条 B×S 为常数的双曲线分别对应多头与分组查询，并标出 4-bit 的算力拐点">
     <line x1="80" y1="290" x2="690" y2="290" stroke="var(--fig-line)" stroke-width="1.5"/>
     <line x1="80" y1="40" x2="80" y2="290" stroke="var(--fig-line)" stroke-width="1.5"/>
-    <text x="385" y="332" text-anchor="middle" font-size="13" fill="var(--fig-muted)">并发数</text>
-    <text x="24" y="165" font-size="13" fill="var(--fig-muted)" transform="rotate(-90 24 165)" text-anchor="middle">每条上下文长度 token</text>
+    <text x="385" y="332" text-anchor="middle" font-size="13" fill="var(--fig-muted)">并发数 B</text>
+    <text x="24" y="165" font-size="13" fill="var(--fig-muted)" transform="rotate(-90 24 165)" text-anchor="middle">每条上下文长度 S (token)</text>
 
     <g font-size="11" fill="var(--fig-muted)">
       <text x="80" y="308" text-anchor="middle">0</text>
@@ -258,23 +245,25 @@
     <circle cx="439.8" cy="227.5" r="5" fill="var(--fig-good)" stroke="var(--fig-surface)" stroke-width="1.3"/>
     <text x="406" y="212" font-size="11" fill="var(--fig-good)">28 条</text>
 
-    <text x="84" y="262" font-size="12.5" fill="var(--fig-c)">沿 S = 2048 这条线读：多头只到 7 条，离拐点 29 差约 4 倍——显存单边受限</text>
+    <text x="84" y="262" font-size="12.5" fill="var(--fig-c)">沿 S = 2048 读：多头只到 7 条，离拐点 29 差 4 倍——显存单边受限</text>
     <text x="84" y="280" font-size="12.5" fill="var(--fig-good)">分组查询到 28 条，几乎正好顶在拐点上——两个约束同时到顶</text>
   </svg>
   <figcaption>
-    <b>图 3-4</b> 并发 × 上下文的可行域
-    <span class="fig-read">这张图在说：拐点的位置跟着精度走。4-bit 把它拉到 29，于是分组查询那一档刚好两头都用满，而多头那一档仍被显存单边卡住。<b>两条边界是 B × S = 常数的双曲线</b>——所以它们向原点凸、且永远贴不到横轴：并发再大也总还能分到一点上下文，不存在「可行域到此为止」的那个点。</span>
+    <b>图 3-4</b> 并发 × 上下文的可行域（两条 <code>B × S = 常数</code> 双曲线）
+    <span class="fig-read">这张图在说：4-bit 把算力拐点拉到 29，于是 GQA 刚好两头同时吃满，而 MHA 仍被显存单边卡死。</span>
   </figcaption>
   </figure>
 
   <div data-widget="W2"></div>
 
-  <p class="verify"><b>验证点：</b>用你模型的 <code>config.json</code> 按上面的公式算出「总共能容纳多少 token」，再启动服务，<b>在日志里找引擎报告的 KV cache 块数或 token 容量</b>，两者比一比。差一倍以内算正常（框架预留的估计不同），<b>差四倍以上八成是 KV 头数取错了</b>——回去看 <code>num_key_value_heads</code>。</p>
+  <p class="verify"><b>验证点：</b>把 <code>config.json</code> 的参数代入公式算出「可容纳总 token 数」，再对照引擎启动日志里报出的 KV cache 容量。差一倍以内算正常（框架预留差异）；<b>若差 4 倍或 8 倍，九成是把 <code>num_attention_heads</code> 当成了 <code>num_key_value_heads</code></b>。</p>
 </section>
 
+<!-- ══ ④ Trade-off ══ -->
 <section class="s-tradeoff" id="s-tradeoff">
+  <h2>腾显存的三个旋钮，以及排在它们前面的「第零个」</h2>
 
-  <h2>腾显存的三个旋钮，各有代价</h2>
+  <p>在动任何有损旋钮之前，先确认你的引擎已经打开了<b><a class="concept" href="F-concepts.html#c-batching-paged" title="点此看 PagedAttention 分块图解">分页管理（PagedAttention）</a></b>：vLLM 论文剖析旧系统发现，按满预留时只有 <b>20.4%–38.2%</b> 的 KV 显存真的存着 token<sup><a class="fn" href="../../papers/03-serving-scheduling/vllm-pagedattention.pdf#page=2" title="vLLM §1 图 2 p.2">[6]</a></sup>。消灭碎片完全无损，之后才按「代价越容易度量越先动」的顺序试这三个旋钮：</p>
 
   <figure class="fig" id="fig-03-5">
   <svg viewBox="0 0 720 280" role="img" aria-label="三种腾显存手段的收益与代价对比">
@@ -308,24 +297,26 @@
       <text x="360" y="226" text-anchor="middle" font-size="11" fill="var(--fig-muted)">问清业务再动</text>
       <text x="590" y="226" text-anchor="middle" font-size="11" fill="var(--fig-muted)">最后才动</text>
     </g>
-    <text x="360" y="268" text-anchor="middle" font-size="12.5" fill="var(--fig-c)">顺序是有道理的：代价越容易度量的，越该先试</text>
+    <text x="360" y="268" text-anchor="middle" font-size="12.5" fill="var(--fig-c)">顺序是有道理的：先分页去碎片，再按「代价越容易度量越先试」动旋钮</text>
   </svg>
   <figcaption>
     <b>图 3-5</b> 三个旋钮与它们的代价
-    <span class="fig-read">这张图在说：量化权重的代价能用评测量出来，调小上下文的代价是功能缺失——所以先动前者。</span>
+    <span class="fig-read">这张图在说：量化权重的代价能用评测量出来，调小上下文直接砍业务功能——所以先动前者。</span>
   </figcaption>
   </figure>
 
-  <p>还有第四个办法：<b>换张显存更大的卡，或者用多张卡</b>。那是第 12 章的内容，代价是通信开销和复杂度。</p>
-  <p><b>这三个旋钮之外还有第零个，而且它不要你付质量的代价：把碎片消掉。</b>本章<a href="#s-limits">失效边界</a>那一节会给出的 <b>20.4%–38.2%</b> 实测说明，在按满预留的系统上，<b>光是换成分页管理就能多出两三倍的有效容量</b> <a class="mk mk-src" href="../../papers/03-serving-scheduling/vllm-pagedattention.pdf#page=2">[源 vLLM §1 图 2 p.2]</a>，而它不动精度、不动上下文长度。所以真实的调优顺序是：<b>先确认引擎已经在分页管理，再谈这三个旋钮</b>。</p>
+  <p>如果单卡压到 4-bit 依然塞不下（如实验 3 的 Llama-3-70B FP16 权重 140 GiB 塞不进单张 80 GiB H100），就走第四条路：多卡张量并行（第 12 章），代价是卡间通信开销。</p>
 </section>
 
+<!-- ══ ⑤ 失效边界 ══ -->
 <section class="s-limits" id="s-limits">
   <h2>这套算法什么时候会失准</h2>
   <ul>
-    <li><b>MoE 模型。</b>权重里只有一小部分在每次前向被激活，但<b>整套权重仍要常驻显存</b>。用总参数量算显存是对的，用它算计算量就错了</li>
-    <li><b>长上下文下激活不再是小头。</b>本章把激活当零头处理，在几千 token 时成立；到了几十万 token，某些实现里的中间张量会膨胀得很可观</li>
-    <li><b>分页式缓存管理会改变有效容量。</b>第 10 章会讲，按块分配能把碎片浪费压下去，实际装的比这里算的多 —— 所以<b>算出来的是下界</b></li>
+    <li><b>MoE 模型。</b>每次前向只激活少数专家，但<b>全部专家权重必须常驻显存</b>——算显存用总参数量，算 FLOPs 用激活参数量。</li>
+    <li><b>超长上下文下激活不再是零头。</b>几千 token 时激活可以忽略；到了几十万 token，中间张量膨胀到必须计入预算。</li>
+    <li><b>分页管理会大幅抬高有效容量。</b>本章算出的 28 条是按「每条用满 2048」算的安全下界；开启第 10 章的分页分配 + 前缀共享后，真实并发会高出几倍。</li>
+    <li><b>多模态模型。</b>视觉/音频编码器有独立显存开销，且单张高分辨率图片拆出来的视觉 token 往往远超直觉 <a class="mk mk-judge">[判断]</a>。</li>
+    <li><b>空闲会话长期占坑。</b>用户停顿几十分钟不关会话，如果缓存不下放主存，实际并发会比算出来的还低<sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fkv-cache-offloading.md&amp;sec=Why%20does%20KV%20cache%20become" title="Handbook · KV 卸载 §为什么成为瓶颈">[5]</a></sup>。</li>
   </ul>
 
   <figure class="fig" id="fig-03-6">
@@ -348,70 +339,60 @@
     <text x="470" y="140" font-size="11.5" fill="var(--fig-bad)">它占着位置，别人用不了</text>
 
     <line x1="40" y1="166" x2="690" y2="166" stroke="var(--fig-line)" stroke-width="1"/>
-    <text x="40" y="192" font-size="12.5" fill="var(--fig-ink)">三条请求实际只用了预留量的约三分之一，</text>
-    <text x="40" y="214" font-size="12.5" fill="var(--fig-c)">但第四条请求进不来——因为按预留算，显存已经满了。</text>
+    <text x="40" y="192" font-size="12.5" fill="var(--fig-ink)">实测旧系统仅 20.4%–38.2% 的 KV 显存真的在存 token，</text>
+    <text x="40" y="214" font-size="12.5" fill="var(--fig-c)">所以本章算出的数是安全下界——第 10 章的分页管理专门来把余量榨出来。</text>
   </svg>
   <figcaption>
     <b>图 3-6</b> 预留式分配产生的碎片
-    <span class="fig-read">这张图在说：本章算出的并发上限是按满预留算的下界，第 10 章的分页管理正是来消灭这块浪费的。</span>
+    <span class="fig-read">这张图在说：按满预留算的是下界；算偏低只是保守，算偏高会直接 OOM，上线前以引擎日志为准。</span>
   </figcaption>
   </figure>
-
-  <p class="basis-note"><b>「约三分之一」不是估的，是量出来的。</b>PagedAttention 那篇论文对当时的几套系统做过剖析，
-  结论是<b>只有 20.4%–38.2% 的 KV 缓存显存真的用来存 token 状态</b>，其余全是内部碎片、外部碎片和冗余副本
-  <a class="mk mk-src" href="../../papers/03-serving-scheduling/vllm-pagedattention.pdf#page=2">[源 vLLM §1 图 2 p.2]</a>。
-  <b>所以本章算出的并发上限要分两种读法</b>：如果你的引擎按 <code>max-model-len</code> 满预留，
-  那它就是实际能跑的条数；如果用的是分页管理（vLLM 默认如此），实际能跑的会<b>明显多于</b>这个数——
-  这也解释了第 10 章开头那个「算出来 28 条、实际跑得更多」的落差。</p>
-
-  <ul>
-    <li><b>多模态模型。</b>图像和音频的编码器有自己的显存开销，而且视觉 token 的数量可能远超你以为的 <a class="mk mk-judge">[判断]</a></li>
-  </ul>
-  <p>还有一种失准是算式本身管不到的：<b>空闲会话也占着缓存</b>。用户打字打到一半走神、或者几小时后回来接着聊，他那份 KV 缓存一直躺在显存里，<b>明明没在用，却占着位置不让新请求进来</b>——于是实际能服务的并发比本章算出来的还少 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fkv-cache-offloading.md&amp;sec=Why%20does%20KV%20cache%20become">[源 Handbook · KV 卸载 §为什么成为瓶颈]</a>。第 10 章讲的卸载与驱逐就是针对这一类浪费。</p>
-  <p>用法还是那句：<b>算出来的数用来判断「大概能不能行」，上限以引擎日志为准。</b></p>
 </section>
 
+<!-- ══ ⑥ 双轨动手实验 ══ -->
 <section class="s-lab" id="s-lab">
-  <h2>动手：算出你的并发上限，再撞一次</h2>
+  <h2>动手：跑通显存账本，再去真卡撞一次上线</h2>
   <div class="lab-meta">
-    <span class="plat">本地（12 GB 正合适）</span><span>约 45 分钟</span>
-  </div>
-  <p>动手前先过一遍 <a href="E-cloud-setup.html">附录 E · 云环境搭建</a>——选卡、建 pod、参数默认值的核对状态都在那里。</p>
-
-  <div class="track">
-    <h3>纯算轨 <em>先做这个</em></h3>
-    <p>打开模型的 <code>config.json</code>，取四个字段：</p>
-    <pre><code>num_hidden_layers        层数
-num_key_value_heads      KV 头数   ← 没有这项才用 num_attention_heads
-hidden_size / num_attention_heads = head_dim
-torch_dtype              精度</code></pre>
-    <p>算出三个数：单 token 缓存字节、总可容纳 token 数、2048 长度下的并发上限。<b>写下预测：第几条请求开始排队？</b></p>
+    <span class="plat">双轨：本地 CPU（2 分钟）+ 云 GPU（30 分钟）</span><span>零卡即可起步</span>
   </div>
 
   <div class="track">
-    <h3>有卡轨 <em>验证</em></h3>
-    <pre><code>vllm serve &lt;模型&gt; --max-model-len 2048 --max-num-seqs 128
-# 启动日志里找 KV cache 的块数 / token 容量，和你算的对比
+    <h3>轨道一：本地 CPU 跑 PyTorch 张量盘点与账本 <em>先做这个</em></h3>
+    <pre><code class="lang-bash"># 一键验证：MHA vs GQA 真张量 4.00× 差距 + 12 GiB 演进账本 + B×S 双曲线 + 70B H100 测算
+python tutorial/labs/ch03_memory_ledger.py</code></pre>
+    <p><b>2 个动手改代码挑战</b>（直接改 <code>tutorial/labs/ch03_memory_ledger.py</code>）：</p>
+    <ol>
+      <li><b>接入你自己的模型：</b>去 Hugging Face 找你最想部署的模型 <code>config.json</code>（看 <code>num_hidden_layers</code>、<code>num_key_value_heads</code>、<code>hidden_size / num_attention_heads</code>），加进 <code>ModelConfig</code> 算出它在 24 GiB 卡上的并发上限。</li>
+      <li><b>测 FP8 KV cache：</b>把 <code>kv_dtype_bytes=2</code> 改成 <code>1</code>（FP8 KV cache），看 <code>B × S</code> 双曲线面积精确翻倍。</li>
+    </ol>
+  </div>
 
-# 然后真的打满并发，看第几条开始等
+  <div class="track">
+    <h3>轨道二：云 GPU 实测撞线 <em>验证</em></h3>
+    <p>环境见 <a href="E-cloud-setup.html">附录 E · 云环境搭建</a>。把预测写下来，再启动 vLLM 对照启动日志与压测排队点：</p>
+    <pre><code class="lang-bash">vllm serve &lt;模型&gt; --max-model-len 2048 --max-num-seqs 128
+# 1) 在启动日志里找 KV cache 块数 / token 容量，和你算的对比
+# 2) 打满并发看第几条开始排队，再把 --max-model-len 砍半成 1024 重测
 vllm bench serve --model &lt;模型&gt; --max-concurrency 32</code></pre>
   </div>
 
-  <p class="verify"><b>验证点：</b>你算的并发上限和实际开始排队的位置应在同一量级。<b>顺带做个对照</b>：把 <code>--max-model-len</code> 砍半，并发上限应该翻倍——这验证了缓存和上下文长度是线性关系。如果没翻倍，说明瓶颈已经不在缓存上了。</p>
+  <p class="verify"><b>验证点：</b>把 <code>--max-model-len</code> 从 2048 砍半到 1024，日志里可服务的满长并发上限应精确翻倍（验证 <code>B × S = 常数</code>）。若没翻倍，说明瓶颈已不在 KV 缓存上。</p>
 </section>
 
+<!-- ══ ⑦ 延伸阅读 ══ -->
 <section class="s-source" id="s-source">
   <h2>想深入的话</h2>
   <ul>
     <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fgetting-started%2Fcalculating-gpu-memory-for-llms.md">Handbook · 显存计算</a>
-      <span class="why">权重那条估算式（<code>参数量 × 位宽/8 × (1+开销)</code>）与它自己写明的「这不是精确容量模型」。<b>注意它没有逐 token 的 KV 公式，也没讲 GQA</b></span></li>
+      <span class="why">权重速算式与它的适用边界说明</span></li>
     <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=What%20about%20memory%3F">Scaling Book · 显存</a>
-      <span class="why">带推导，并讨论了长上下文下各项占比的变化</span></li>
+      <span class="why">逐 token KV 精确推导与长上下文占比演化</span></li>
     <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fgetting-started%2Fchoosing-the-right-gpu.md">Handbook · 怎么选 GPU</a>
-      <span class="why">反过来用这套算法：先定负载，再倒推该买多大显存</span></li>
+      <span class="why">把本章算法倒过来用：先定并发与上下文，再倒推买哪张卡</span></li>
   </ul>
 </section>
 
+<!-- ══ ⑧ 费曼练习 ══ -->
 <section class="s-feynman" id="s-feynman">
   <h2>讲给别人听</h2>
 
@@ -450,9 +431,27 @@ vllm bench serve --model &lt;模型&gt; --max-concurrency 32</code></pre>
   </div>
 </section>
 
+<!-- ══ 折叠考据区（Diátaxis） ══ -->
+<details class="ref-drawer">
+  <summary>本章文献依据与判断声明（展开核验）</summary>
+  <div class="ref-inner">
+    <section class="s-basis" id="s-basis">
+      <h2>本章依据</h2>
+      <ul>
+        <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fgetting-started%2Fcalculating-gpu-memory-for-llms.md">Handbook · 显存计算</a> —— 权重估算式与适用限定</li>
+        <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=What%20about%20memory">Scaling Book · inference §What about memory?</a> —— 逐 token KV 公式</li>
+        <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=Improving%20generation">Scaling Book · inference §GQA</a> —— 分组查询压缩缓存比例</li>
+        <li><a href="../../papers/03-serving-scheduling/vllm-pagedattention.pdf#page=2">vLLM / PagedAttention §1（p.2）</a> —— 20.4%–38.2% 有效利用率实测</li>
+        <li><a href="../../books/free/Machine-Learning-Systems-Vol1.pdf#page=762">MLSysBook Vol I · 模型服务（p.762 起）</a> —— 服务侧资源视角</li>
+      </ul>
+      <p class="basis-note">本章有 <b>2</b> 处 <code>[判断]</code>，均已在正文标出（12 GiB 卡扣除框架预留后剩余 7 GiB 估算、多模态视觉 token 膨胀提醒）；张量字节盘点与双曲线数据均来自 <code>labs/ch03_memory_ledger.py</code> 实测。</p>
+    </section>
+  </div>
+</details>
+
 <section class="ch-next">
   <h2>下一章</h2>
-  <p>到这里你能算出「能服务几个人」和「算力有没有被喂饱」。但还缺一样：<b>怎么衡量服务得好不好</b>。第 4 章拆开「快」这个字——它至少有四五种互相冲突的意思，选错一种，前面所有优化都会用错地方。</p>
+  <p>现在你已经算得清「算力拐点在哪」（第 2 章）和「显存最多装几条」（第 3 章）。但还差最后一把尺子：<b>怎么判断服务算不算「快」？</b>第 4 章把「快」拆成四个互相打架的指标，拆穿平均延迟和原始吞吐的谎言。</p>
 </section>
 
 </main>
@@ -461,6 +460,7 @@ vllm bench serve --model &lt;模型&gt; --max-concurrency 32</code></pre>
 <script src="../app/tutorial.js"></script>
 <script src="../app/md.js"></script>
 <script src="../app/excerpt.js"></script>
+<script src="../app/code-hl.js"></script>
 <script src="../app/widgets/w2.js"></script>
 </body>
 </html>
