@@ -3,7 +3,7 @@
 本文件是**交接文档**。任何 agent 接手前先读完这一份，再去 [TODO.md](TODO.md) 认领任务。
 不要凭印象动手——规格里写死的约定（文件结构、图表规范、事实规则）是为了让十几个独立会话产出的东西看起来像一个人写的。
 
-最后更新：2026-11-27。
+最后更新：2026-12-01（新增 §15 · v2 教学升级规格）。
 
 ---
 
@@ -78,13 +78,18 @@ tutorial/
     01-decode-loop.html
     …                  一章一文件，编号即顺序
   app/
-    tutorial.css       全部样式（含图表配色 token）
+    tutorial.css       全部样式（含图表配色 token 与 v2 教学组件）
     tutorial.js        导航渲染、进度、费曼笔记
+    code-hl.js         零依赖 VS Code Light+/Dark+ 语法着色与 Diff 高亮器
     toc.js             章节清单（唯一的目录真相源）
     widgets/
       roofline.js      交互组件，一个文件一个
       kvcalc.js
       …
+  labs/
+    ch01_decode_loop.py           每章可独立运行的 CPU/单卡配套实验脚本
+    ch10_nano_block_manager.py
+    …
   fig/
     README.md          图表规范速查（给画图的 agent）
 ```
@@ -729,6 +734,7 @@ IE.addChapterData({
 - **C 本地资料索引** — books / papers 到章节的映射
 - **D 费曼练习总表** — **45 道**题集中（15 章 × 3），可打印
 - **E 云环境搭建** — **读者动手前的第一站**，见下
+- **F 核心概念微教程** — 3Blue1Brown 写法（Concrete → Visual → Formal），每个核心术语配交互控件或 SVG 图解，正文用无边框虚线下划线（`a.concept`）一键直达，与词典型的附录 A 互补
 
 **附录 E 单独说明。** 它不是普通附录，是读者做任何 lab 之前都要先走一遍的页面，所以：
 
@@ -754,3 +760,39 @@ IE.addChapterData({
 | **M5 收口** | 附录、统一样式收编、全局校对 | `T-REV-*` |
 
 M1 做完就是**可用的教程**，后面每个里程碑都应保持可用状态。不要出现半章挂在那里的情况。
+
+---
+
+## 15. v2 教学升级规格（Zero-to-Hero + Nano-vLLM + 全可视化概念页）
+
+v1 已完成全部 15 章 + 5 附录的技术定稿与审计封版。v2 在**完全保留八段契约、失效边界、实测验证点、`audit.py` 红线与费曼题**的前提下，将阅读与学习体验升级为**四合一教学架构**：
+
+### 15.1 四合一心智模型
+
+1. **Karpathy Zero to Hero（主骨架）**：每章用 `.scoreboard` 记分牌锚定起点（v0）与终点（v1/v2），先跑最朴素的直觉实现看它撞墙，再用最小化高亮 Diff 升级，并给 `allclose` / 实测数值校验与 2–3 道「动手改代码」挑战。
+2. **OSTEP Crux（问题钩子）**：撞墙后放 1 个 `.crux` 核心难题框，把本章要攻克的系统矛盾浓缩成一句话。
+3. **3Blue1Brown（全可视化概念解惑 · 附录 F）**：正文专业术语用无边框点状下划线 `a.concept` 链接到 `F-concepts.html#c-*`。**铁律：附录 F 里每一个概念都必须尽量可视化（交互控件或内联主题 token SVG），绝不只堆文字**；样式保持紧凑、无冗余嵌套外框，用细底线分隔。
+4. **Diátaxis 信息分离**：正文出处改用安静上标角标 `a.fn`，`<section class="s-basis">` 本章依据与 `[判断]` 声明收进页尾 `<details class="ref-drawer">` 折叠抽屉——可随时展开核查，但不打断学习心流。
+
+### 15.2 全书三层代码实践体系
+
+| 层级 | 章节范围 | 载体与目标 |
+|---|---|---|
+| **第 1 层 · 单文件手写微实验** | Ch01–Ch08 | 每章 1 个 100–250 行独立脚本放 `tutorial/labs/`，零推理框架依赖，普通 CPU 几秒跑通核心机制（样板：`ch01_decode_loop.py`） |
+| **第 2 层 · 拆解 & 魔改 `Nano-vLLM`** | Ch09–Ch12 | 将约 1,200 行的 `GeeeekExplorer/nano-vllm` 按文件拆进 4 章（Ch09 `scheduler.py` · Ch10 `block_manager.py` · Ch11 `llm_engine.py` 外挂投机解码 · Ch12 `layers/linear.py` 张量并行），采用 **CPU 逻辑实验 + 网页交互模拟器** + **云 GPU 真机轨**双轨设计（样板：`ch10_nano_block_manager.py`） |
+| **第 3 层 · 生产黑盒压测与运维** | Ch13 + 附录 E | 直接使用真实 **vLLM / SGLang** 练压测（`vllm bench serve`）、`/metrics`、路由、冷启动与 SLO 成本规划（另配 Ch00 导论、Ch14 多模态） |
+
+### 15.3 统一代码着色与样式约定
+
+- 所有已升级章节引入 `<script src="../app/code-hl.js"></script>`，为 `<pre><code class="lang-python|lang-bash">` 自动提供零依赖 VS Code Light+/Dark+ 语法着色、行号列与无缝绿色 Diff 高亮（`<span class="code-add">...</span>`）。
+- 已升级为 v2 互动/实验版的章节在 `app/toc.js` 标注 `lab: "..."` 轻量标签，并在改写正文的同时同步往 `ch/F-concepts.html` 补充该章新增的可视化概念卡片、同步更新 `ch/NN.data.js` 的图号映射，且每次合并必须保证 `python tutorial/audit.py` 维持 **FAIL 0**。
+
+### 15.4 v2 改造进度表
+
+| 批次 | 范围 | 状态 |
+|---|---|---|
+| **v2-M1 地基与样板合入** | 收编 `app/tutorial.css` / `app/code-hl.js` / `toc.js` / `index.html` + 合入 **Ch01**、**Ch10**、**附录 F** | 已完成 |
+| **v2-M2 Phase 1 定量地基** | Ch02 屋顶线、Ch03 显存、Ch04 延迟指标学（+ Ch00） | 待推进 |
+| **v2-M3 Phase 3 Nano-vLLM 闭环** | Ch09 调度（`scheduler.py`）、Ch11 投机解码、Ch12 并行与 PD 分离 | 待推进 |
+| **v2-M4 Phase 2 & 4 全书收口** | Ch05–Ch08 硬件/Kernel/量化 + Ch13 服务工程 + Ch14 多模态 | 待推进 |
+

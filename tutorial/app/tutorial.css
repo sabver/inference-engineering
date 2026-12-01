@@ -416,3 +416,53 @@ pre code{background:none;padding:0;font-size:1em}
   padding:.12em .35em;border-radius:4px;text-decoration:none;white-space:nowrap}
 a.md-cite:hover{text-decoration:underline}
 
+/* ── v2 教学组件（Zero-to-Hero 记分牌 · OSTEP Crux · 3Blue1Brown 术语链 · Diátaxis 折叠考据） ── */
+.scoreboard{background:var(--surface);border:1px solid var(--line);border-left:3px solid var(--done);
+  border-radius:0 11px 11px 0;padding:.95rem 1.15rem;margin:1.3rem 0 1.8rem}
+.scoreboard h3{font:600 .76rem/1 var(--font-m);letter-spacing:.08em;text-transform:uppercase;
+  color:var(--done);margin:0 0 .65rem}
+.sb-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(12rem,1fr));gap:.55rem}
+.sb-cell{background:var(--surface-2);border-radius:8px;padding:.55rem .75rem;font-family:var(--font-m);font-size:.8rem}
+.sb-cell .lbl{display:block;color:var(--muted);font-size:.7rem;margin-bottom:.2rem}
+.sb-cell b{color:var(--fg);font-size:.88rem}
+.sb-cell .delta{color:var(--done);font-weight:600}
+.sb-cell .bad{color:var(--gate);font-weight:600}
+
+/* 安静的上标文献角标（点击直达原书，不打断心流） */
+a.fn{display:inline-block;font:500 .68rem/1 var(--font-m);color:var(--accent);
+  background:var(--accent-soft);padding:.12em .34em;border-radius:4px;
+  vertical-align:super;text-decoration:none;margin:0 .12em}
+a.fn:hover{text-decoration:underline}
+
+/* 行内概念微教程链接（仅点状下划线，无外框无多余间距，直达附录 F） */
+a.concept{color:inherit;text-decoration:underline dotted var(--accent);text-underline-offset:3px;
+  text-decoration-thickness:1.5px;padding:0;margin:0;border:0;background:none}
+a.concept:hover{color:var(--accent);background:var(--accent-soft);border-radius:3px}
+
+/* 终端实测输出框（限定 div.term，不与行内元素冲突） */
+div.term{background:var(--surface-2);border:1px solid var(--line);border-left:3px solid var(--accent);
+  border-radius:0 9px 9px 0;padding:.85rem 1.05rem;margin:1rem 0;overflow-x:auto;
+  font-family:var(--font-m);font-size:.79rem;line-height:1.65;white-space:pre}
+.term-cap{font:500 .72rem/1 var(--font-m);color:var(--muted);margin:-.4rem 0 1rem}
+
+/* 核心难题框（OSTEP Crux） */
+.crux{background:var(--surface);border:1px solid var(--line);border-left:3px solid var(--accent);
+  border-radius:0 11px 11px 0;padding:.95rem 1.15rem;margin:1.3rem 0}
+.crux .k{font:600 .72rem/1 var(--font-m);letter-spacing:.08em;text-transform:uppercase;
+  color:var(--accent);display:block;margin-bottom:.4rem}
+.crux p:last-child{margin-bottom:0}
+
+/* 折叠考据区（Diátaxis：将文献与判断声明收出主学习流） */
+details.ref-drawer{background:var(--surface);border:1px solid var(--line);border-radius:11px;
+  margin:2rem 0;overflow:hidden}
+details.ref-drawer>summary{cursor:pointer;padding:.85rem 1.1rem;font:500 .9rem/1.4 var(--font-m);
+  color:var(--muted);list-style:none;display:flex;align-items:center;gap:.5rem}
+details.ref-drawer>summary::-webkit-details-marker{display:none}
+details.ref-drawer>summary::before{content:"▸";transition:transform .15s}
+details.ref-drawer[open]>summary::before{transform:rotate(90deg)}
+details.ref-drawer[open]>summary{border-bottom:1px solid var(--line)}
+details.ref-drawer .ref-inner{padding:.2rem 1.1rem 1rem}
+details.ref-drawer .s-basis{border:0;padding:0;margin:0;background:transparent}
+details.ref-drawer .s-basis h2{font-size:.95rem;margin-top:.8rem}
+
+

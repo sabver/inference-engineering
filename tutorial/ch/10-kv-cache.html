@@ -6,6 +6,30 @@
 <title>第 10 章 · KV cache 管理</title>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
 <link rel="stylesheet" href="../app/tutorial.css">
+<style>
+/* Nano-vLLM 交互式 BlockManager 模拟器（去冗余外框，用底部细线与清爽色块分层） */
+.bm-sim{margin:1.5rem 0;padding:1rem 0 1.1rem;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
+.bm-sim-head{display:flex;align-items:baseline;justify-content:space-between;gap:.6rem;flex-wrap:wrap;margin-bottom:.65rem}
+.bm-sim-head h3{font:600 .98rem/1.3 var(--font-h);margin:0;color:var(--fg)}
+.bm-sim-head .sub{font:500 .74rem/1.2 var(--font-m);color:var(--muted)}
+.bm-steps{display:flex;gap:.35rem;flex-wrap:wrap;margin-bottom:.65rem}
+.bm-btn{font:500 .75rem/1.1 var(--font-m);padding:.4rem .62rem;border:1px solid var(--line);
+  border-radius:6px;background:var(--surface);color:var(--fg);cursor:pointer;transition:all .12s}
+.bm-btn:hover{border-color:var(--accent)}
+.bm-btn.on{background:var(--accent);border-color:var(--accent);color:#fff}
+.bm-btn.bad-step.on{background:var(--gate);border-color:var(--gate);color:#fff}
+.bm-nav{display:flex;align-items:center;justify-content:space-between;gap:.6rem;margin-bottom:.55rem;flex-wrap:wrap}
+.bm-nav-btns{display:flex;gap:.35rem}
+.bm-svg-wrap{background:var(--surface);border-radius:9px;padding:.55rem;overflow-x:auto}
+.bm-svg-wrap svg{display:block;width:100%;max-width:720px;height:auto;margin:0 auto}
+.bm-meta{display:grid;grid-template-columns:repeat(auto-fit,minmax(14rem,1fr));gap:.55rem;
+  margin-top:.65rem;font:400 .78rem/1.55 var(--font-m)}
+.bm-meta-box{background:var(--surface-2);border-radius:7px;padding:.55rem .75rem}
+.bm-meta-box .k{display:block;color:var(--muted);font-size:.69rem;margin-bottom:.15rem}
+.bm-explain{margin:.65rem 0 0;font-size:.88rem;line-height:1.65;color:var(--fg);
+  padding:.55rem .8rem;border-left:3px solid var(--done);background:var(--done-soft);border-radius:0 7px 7px 0}
+.bm-explain.warn{border-left-color:var(--gate);background:var(--gate-soft)}
+</style>
 </head>
 <body>
 <nav id="site-nav"></nav>
@@ -13,43 +37,38 @@
 <main class="chapter wrap" data-ch="10">
 
 <header class="ch-head">
-  <p class="ch-kicker">第 10 章</p>
+  <p class="ch-kicker">第 10 章 · Nano-vLLM 拆解 · BlockManager v0 → v2</p>
   <h1>KV cache 管理</h1>
-  <p class="ch-question">本章回答：显存里最大的那块东西，怎么管才不浪费？</p>
+  <p class="ch-question">从「2048 预留撞墙」出发：拆透 Nano-vLLM 的 150 行 <code>block_manager.py</code>，亲手把并发拉升 4.25×、再把共享前缀显存砍掉 75%。</p>
 </header>
 
-<section class="s-basis" id="s-basis">
-  <h2>本章依据</h2>
-  <ul>
-    <li><a href="../../papers/03-serving-scheduling/vllm-pagedattention.pdf#page=4">vLLM §3 显存挑战（p.4）</a> 与 <a href="../../papers/03-serving-scheduling/vllm-pagedattention.pdf#page=5">§4 方法（p.5）</a> —— 分页管理的原始出处</li>
-    <li><a href="../../papers/03-serving-scheduling/sglang-radixattention.pdf">SGLang</a> —— 前缀共享的树结构做法</li>
-    <li><a href="../../papers/06-long-context-kv/kivi.pdf">KIVI</a> 与 <a href="../../papers/06-long-context-kv/streamingllm.pdf">StreamingLLM</a> —— 压缩与淘汰两条路线</li>
-    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fkv-cache-offloading.md">Handbook · KV cache offload</a> 与 <a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Finference-routing.md">· 推理路由</a></li>
-    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fprefix-caching.md&amp;sec=Adoption%20and%20performance">Handbook · 前缀缓存</a> —— 各引擎的默认值与参数名、收益量级、以及它的局限</li>
-    <li>第 3 章的显存算式 —— 本章要把那个上限再往上抬</li>
-  </ul>
-  <p class="basis-note">本章有 <b>4</b> 处 <code>[判断]</code>，均已标出。
-  <b>这一轮新增了一处</b>：图 10-5 那条「命中率随显存预算饱和」的曲线是示意图，
-  手册明确说前缀缓存的命中率应当<b>按负载分别看，不存在一个全局数字</b>
-  <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fprefix-caching.md&amp;sec=Limitations">[源 Handbook · 前缀缓存 §局限]</a>，
-  所以那条曲线的形状只能标成判断。</p>
-</section>
+<div class="scoreboard">
+  <h3>本章升级目标 · Nano-vLLM <code>BlockManager</code> 记分牌</h3>
+  <div class="sb-grid">
+    <div class="sb-cell"><span class="lbl">v0 静态连续预留</span><b>4 条并发</b> <span class="bad">浪费 70.8%</span>（20 共享组 5120 MB）</div>
+    <div class="sb-cell"><span class="lbl">v1 PagedAttention 分块</span><b>17 条并发</b> <span class="delta">↑ 4.25×</span>（碎片仅 1.5%）</div>
+    <div class="sb-cell"><span class="lbl">v2 + Prefix Caching</span><b>620 MB</b> <span class="delta">↓ 75.4%</span>（Prefill 跳过 76.0%）</div>
+    <div class="sb-cell"><span class="lbl">数值红线 &amp; 配套脚本</span><b>max|Δout| = 0.00e+00</b> · <code>labs/ch10_nano_block_manager.py</code></div>
+  </div>
+</div>
 
+<!-- ══ ① 撞墙（Run & Break / OSTEP Crux） ══ -->
 <section class="s-scene" id="s-scene">
-  <h2>算出来 28 条，实际能跑的远不止</h2>
-  <p>第 3 章用公式算出：12 GB 卡、4-bit 的 7B 模型、2048 上下文，大约能装 28 条并发。</p>
-  <p>可那个算法有个隐含假设——<b>每条请求都真的用满 2048 个 token</b>。</p>
-  <p>真实负载不是这样。大多数对话只有几百 token，偶尔有一条很长。如果按"每条都可能用满"去预留，<b>绝大部分预留的空间从头到尾空着</b>，而新请求却被挡在门外。</p>
-  <p>这一章讲怎么把这部分浪费挤出来。做到位的话，同样的显存能多服务一倍以上的请求——<b>这是本教程里投入产出比最高的一章</b> <a class="mk mk-judge">[判断]</a>。</p>
-</section>
+  <h2>先看它怎么撞墙：按最大长度预留，70.8% 显存在发呆</h2>
 
-<section class="s-mech" id="s-mech">
-  <h2>浪费从哪来</h2>
+  <p>第 3 章用显存公式算过：12 GB 显卡跑 4-bit 7B 模型、2048 上下文，大概能装 28 条并发。可那个算式藏着一个致命假设——<b>每条请求都要从一开始就按 <code>max_model_len = 2048</code> 预留一整段连续的 <a class="concept" href="F-concepts.html#c-kv-cache" title="不懂 KV cache 为什么占显存？点此看交互演示">KV cache</a></b>。</p>
+
+  <p>真实流量根本不是这样：大多数用户对话只有 200～500 token，偶尔夹杂一条 1560 token 的长文档。在项目根目录直接运行 <code>python tutorial/labs/ch10_nano_block_manager.py</code>（纯 CPU，不到 1 秒跑完），把 20 条长短不一的请求灌进一个 <b>8,192 token</b> 的显存池里，最朴素的 <b>v0 连续预留</b>第 5 条请求就直接 OOM：</p>
+
+  <div class="term">=== [实验 1] 同一块 KV 显存池（8,192 token 容量）：v0 连续预留 ===
+  显存池容量: 8192 tokens (max_model_len=2048)
+  v0 静态连续预留: 最多接纳  4 条并发 | 实际有效 2390/8192 tokens | 空间浪费  70.8%</div>
+
+  <p>70.8% 的宝贵 <a class="concept" href="F-concepts.html#c-hbm-sram" title="点此看 HBM 显存 vs 片上 SRAM 图解">HBM 显存</a>从头到尾空着，第 5 条请求却被拒之门外<sup><a class="fn" href="../../papers/03-serving-scheduling/vllm-pagedattention.pdf#page=4" title="vLLM §3 显存挑战（p.4）">[1]</a></sup>。做到位的话，把这部分浪费挤出来能让同样的显存多服务几倍请求——<b>这是整本教程里投入产出比最高的一章</b> <a class="mk mk-judge">[判断]</a>。</p>
 
   <figure class="fig" id="fig-10-1">
   <svg viewBox="0 0 720 260" role="img" aria-label="按最大长度预留时，三类浪费同时发生">
     <text x="30" y="24" font-size="12.5" fill="var(--fig-muted)">给每条请求预留一整段连续空间（按 max-model-len）：</text>
-
     <g>
       <rect x="30" y="38" width="420" height="26" rx="4" fill="none" stroke="var(--fig-line)" stroke-width="1.3"/>
       <rect x="30" y="38" width="76" height="26" fill="var(--fig-good)" opacity="0.5"/>
@@ -63,9 +82,7 @@
       <rect x="30" y="106" width="42" height="26" fill="var(--fig-good)" opacity="0.5"/>
       <text x="470" y="124" font-size="11" fill="var(--fig-muted)">C：用了 190 / 2048</text>
     </g>
-
     <text x="240" y="156" text-anchor="middle" font-size="11.5" fill="var(--fig-bad)">空白处 = 预留了但没用，别人也拿不走</text>
-
     <line x1="30" y1="174" x2="690" y2="174" stroke="var(--fig-line)" stroke-width="1"/>
     <g font-size="11.5">
       <text x="30" y="198" fill="var(--fig-bad)">① 预留浪费</text>
@@ -76,20 +93,105 @@
       <text x="130" y="242" fill="var(--fig-muted)">剩余空间零散，凑不出一整段连续的</text>
     </g>
     <text x="430" y="220" font-size="12" fill="var(--fig-c)">三类浪费叠加，</text>
-    <text x="430" y="242" font-size="12" fill="var(--fig-c)">实际可用率可能只有标称的一小半。</text>
+    <text x="430" y="242" font-size="12" fill="var(--fig-c)">实际可用率常常不足一半。</text>
   </svg>
   <figcaption>
     <b>图 10-1</b> 连续预留的三类浪费
-    <span class="fig-read">这张图在说：第 3 章算出的上限之所以保守，是因为它默认了这种最笨的分配方式。</span>
+    <span class="fig-read">这张图在说：第 3 章的并发上限之所以保守，是因为它默认了最笨的整段连续预留。</span>
   </figcaption>
   </figure>
 
-  <p>解法是操作系统用了几十年的老办法：<b>别要连续的整段，改成按固定大小的小块按需分配</b> <a class="mk mk-src" href="../../papers/03-serving-scheduling/vllm-pagedattention.pdf#page=5">[源 vLLM §4]</a>。</p>
+  <div class="crux">
+    <span class="k">核心难题（The Crux）</span>
+    <p>注意力计算要求读到一条请求之前<b>全部历史 token</b> 的 K/V，而且输出必须与连续存放<b>数值一分不差</b>；同时我们既不想给短请求空占 2048 槽位，还想让几十条请求共用同一段系统提示词。真实推理引擎是怎么用不到 150 行 CPU 代码同时管住这两件事的？</p>
+  </div>
+</section>
+
+<!-- ══ ② 拆解 Nano-vLLM + 交互式模拟器（Zero-to-Hero + 3Blue1Brown） ══ -->
+<section class="s-mech" id="s-mech">
+  <h2>打开 Nano-vLLM：它在整台推理引擎里的位置</h2>
+
+  <p>直接翻十万行生产级 vLLM 源码很容易迷路，所以我们这一章直接拆解它的「微缩骨架」——<b>Nano-vLLM</b>（<code>GeeeekExplorer/nano-vllm</code>，全库约 1,200 行纯 Python）。先看清整台引擎的 6 个核心文件，你会立刻发现一个惊喜：<b>最精妙的 <a class="concept" href="F-concepts.html#c-batching-paged" title="不懂 PagedAttention / Continuous Batching？点此 60 秒看懂">PagedAttention</a> 与前缀缓存，全都在 CPU 侧的一个 150 行文件 <code>block_manager.py</code> 里，连一个 GPU Tensor 都不碰！</b></p>
 
   <figure class="fig" id="fig-10-2">
   <div class="fig-scroll">
+  <svg viewBox="0 0 720 265" role="img" aria-label="Nano-vLLM 六文件全景图：CPU 侧只管元数据，通过 slot_mapping 和 block_tables 驱动 GPU 物理 KV 池">
+    <defs><marker id="ah-10-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="var(--fig-muted)"/></marker></defs>
+
+    <!-- CPU 区域 -->
+    <rect x="14" y="18" width="318" height="228" rx="10" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1.3"/>
+    <text x="28" y="39" font-size="11" font-weight="600" fill="var(--fig-muted)">CPU 侧 · 纯 Python（零卡可单步跑通）</text>
+
+    <rect x="28" y="54" width="132" height="44" rx="7" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1.2"/>
+    <text x="94" y="73" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)">llm_engine.py</text>
+    <text x="94" y="89" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">总控 step() 主循环</text>
+
+    <rect x="184" y="54" width="136" height="44" rx="7" fill="var(--fig-surface)" stroke="var(--fig-a)" stroke-width="1.4"/>
+    <text x="252" y="73" text-anchor="middle" font-size="11.5" fill="var(--fig-a)">scheduler.py (Ch09)</text>
+    <text x="252" y="89" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">waiting / running 队列</text>
+
+    <line x1="160" y1="76" x2="179" y2="76" stroke="var(--fig-muted)" stroke-width="1.4" marker-end="url(#ah-10-2)"/>
+
+    <rect x="28" y="120" width="132" height="52" rx="7" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1.2"/>
+    <text x="94" y="141" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)">sequence.py</text>
+    <text x="94" y="157" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">token_ids / block_table</text>
+
+    <!-- 主角高亮 -->
+    <rect x="184" y="114" width="136" height="114" rx="8" fill="var(--fig-good)" opacity="0.14" stroke="var(--fig-good)" stroke-width="2"/>
+    <text x="252" y="135" text-anchor="middle" font-size="12" font-weight="600" fill="var(--fig-good)">★ 本章主角</text>
+    <text x="252" y="154" text-anchor="middle" font-size="11.5" font-weight="600" fill="var(--fig-ink)">block_manager.py</text>
+    <text x="252" y="174" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">free / used 物理块池</text>
+    <text x="252" y="191" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">ref_count 引用计数</text>
+    <text x="252" y="208" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">hash_to_block_id 缓存</text>
+
+    <line x1="252" y1="98" x2="252" y2="110" stroke="var(--fig-muted)" stroke-width="1.4" marker-end="url(#ah-10-2)"/>
+    <line x1="184" y1="146" x2="165" y2="146" stroke="var(--fig-muted)" stroke-width="1.4" marker-end="url(#ah-10-2)"/>
+
+    <!-- PCIe 边界（拆成上下两段，避免虚线穿过文字框） -->
+    <line x1="410" y1="18" x2="410" y2="92" stroke="var(--fig-c)" stroke-width="1.5" stroke-dasharray="5 4"/>
+    <line x1="410" y1="158" x2="410" y2="246" stroke="var(--fig-c)" stroke-width="1.5" stroke-dasharray="5 4"/>
+    <rect x="346" y="96" width="128" height="58" rx="6" fill="var(--fig-surface)" stroke="var(--fig-c)" stroke-width="1.4"/>
+    <text x="410" y="115" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--fig-c)">跨 PCIe 仅传两张整数表</text>
+    <text x="410" y="132" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">slot_mapping[]</text>
+    <text x="410" y="146" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">block_tables[][]</text>
+
+    <!-- GPU 区域 -->
+    <rect x="488" y="18" width="218" height="228" rx="10" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1.3"/>
+    <text x="502" y="39" font-size="11" font-weight="600" fill="var(--fig-muted)">GPU 侧 · 真正吃显存与算力</text>
+
+    <rect x="502" y="54" width="190" height="50" rx="7" fill="var(--fig-surface)" stroke="var(--fig-b)" stroke-width="1.4"/>
+    <text x="597" y="74" text-anchor="middle" font-size="11.5" fill="var(--fig-b)">model_runner.py</text>
+    <text x="597" y="91" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">算 slot_mapping · CUDA Graph</text>
+
+    <rect x="502" y="118" width="190" height="50" rx="7" fill="var(--fig-surface)" stroke="var(--fig-a)" stroke-width="1.4"/>
+    <text x="597" y="138" text-anchor="middle" font-size="11.5" fill="var(--fig-a)">layers/attention.py</text>
+    <text x="597" y="155" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">Triton store_kvcache + FlashAttn</text>
+
+    <rect x="502" y="182" width="190" height="50" rx="7" fill="var(--fig-c)" opacity="0.16" stroke="var(--fig-c)" stroke-width="1.5"/>
+    <text x="597" y="201" text-anchor="middle" font-size="11.5" font-weight="600" fill="var(--fig-ink)">GPU 物理 KV 大池子</text>
+    <text x="597" y="218" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">[num_blocks, block_size, H, D]</text>
+
+    <line x1="320" y1="125" x2="343" y2="125" stroke="var(--fig-c)" stroke-width="1.5"/>
+    <line x1="474" y1="125" x2="498" y2="84" stroke="var(--fig-c)" stroke-width="1.5" marker-end="url(#ah-10-2)"/>
+    <line x1="597" y1="104" x2="597" y2="114" stroke="var(--fig-muted)" stroke-width="1.4" marker-end="url(#ah-10-2)"/>
+    <line x1="597" y1="168" x2="597" y2="178" stroke="var(--fig-muted)" stroke-width="1.4" marker-end="url(#ah-10-2)"/>
+  </svg>
+  </div>
+  <figcaption>
+    <b>图 10-2</b> Nano-vLLM 架构里的 CPU/GPU 分工
+    <span class="fig-read">这张图在说：PagedAttention 和前缀缓存的大脑全在 CPU 侧 150 行元数据管理里；GPU 只是按它发来的 <code>slot_mapping</code> 和 <code>block_tables</code> 老实读写。</span>
+  </figcaption>
+  </figure>
+
+  <h3>第一步升级（v0 → v1）：把整段显存切成固定小块，用页表拼起来</h3>
+
+  <p>解法是操作系统虚拟内存用了几十年的老招<sup><a class="fn" href="../../papers/03-serving-scheduling/vllm-pagedattention.pdf#page=5" title="vLLM §4 PagedAttention 方法（p.5）">[2]</a></sup>：<b>启动时一口气把剩余显存切成固定大小的物理块（例如每块装 16 或 256 个 token），每条请求用多少领多少，跨块时再领一块，物理上完全不必相邻</b>。</p>
+
+  <figure class="fig" id="fig-10-3">
+  <div class="fig-scroll">
   <svg viewBox="0 0 720 240" role="img" aria-label="同一批请求在连续分配与分块分配下的显存占用对比">
-    <text x="30" y="24" font-size="12.5" fill="var(--fig-bad)">连续分配：三条请求就占满了</text>
+    <text x="30" y="24" font-size="12.5" fill="var(--fig-bad)">v0 连续分配：三条请求就占满了</text>
     <g>
       <rect x="30" y="34" width="640" height="24" rx="4" fill="none" stroke="var(--fig-line)" stroke-width="1.3"/>
       <rect x="30" y="34" width="213" height="24" fill="var(--fig-a)" opacity="0.2"/>
@@ -100,7 +202,7 @@
       <rect x="456" y="34" width="21" height="24" fill="var(--fig-good)" opacity="0.5"/>
     </g>
     <text x="350" y="76" text-anchor="middle" font-size="11.5" fill="var(--fig-bad)">实际只用了约三分之一，但第四条请求进不来</text>
-    <text x="30" y="116" font-size="12.5" fill="var(--fig-good)">分块分配：用多少占多少</text>
+    <text x="30" y="116" font-size="12.5" fill="var(--fig-good)">v1 分块分配（PagedAttention）：用多少占多少</text>
     <g>
       <rect x="30" y="126" width="640" height="24" rx="4" fill="none" stroke="var(--fig-line)" stroke-width="1.3"/>
       <g opacity="0.55">
@@ -116,99 +218,256 @@
       <text x="420" y="143" font-size="11" fill="var(--fig-muted)">← 剩下的全部可用，随时能接新请求</text>
     </g>
     <text x="30" y="178" font-size="11.5" fill="var(--fig-muted)">不同颜色 = 不同请求的块。它们在物理上<tspan font-weight="600">不必相邻</tspan>，这是整个办法成立的关键。</text>
-
     <rect x="30" y="196" width="640" height="36" rx="8" fill="var(--fig-c)" opacity="0.12" stroke="var(--fig-c)" stroke-width="1.5"/>
-    <text x="46" y="219" font-size="12" fill="var(--fig-c)">浪费从「整段预留」降到「最后一块没填满」——每条请求最多浪费不到一个块。</text>
+    <text x="46" y="219" font-size="12" fill="var(--fig-c)">浪费从「整段预留」降到「最后一块没填满」——每条请求最多浪费不到 1 个块。</text>
   </svg>
   </div>
   <figcaption>
-    <b>图 10-2</b> 连续分配与分块分配
-    <span class="fig-read">这张图在说：同样的显存，换个分配方式就能多装好几倍的请求——这是本章收益的主要来源。</span>
+    <b>图 10-3</b> 连续分配与分块分配
+    <span class="fig-read">这张图在说：同样的显存，换个分配方式就能多装 3–4 倍的请求。</span>
   </figcaption>
   </figure>
 
-  <p>块在物理上不相邻，计算时怎么找得到？靠一张<b>映射表</b>：</p>
+  <p>落到代码里，Nano-vLLM 给每个物理块只存 4 个字段（<code>block_id</code>、<code>ref_count</code>、<code>hash</code>、<code>token_ids</code>），再给每条请求挂一个整数列表 <code>seq.block_table</code>。Decode 每吐出 1 个新 token 时，<code>may_append()</code> 只需要看一个取模条件：</p>
 
-  <figure class="fig" id="fig-10-3">
-  <svg viewBox="0 0 720 250" role="img" aria-label="每条请求用一张表记录它的逻辑块对应哪些物理块">
-    <rect x="24" y="40" width="250" height="170" rx="9" fill="var(--fig-surface)" stroke="var(--fig-a)" stroke-width="1.8"/>
-    <text x="149" y="64" text-anchor="middle" font-size="12.5" fill="var(--fig-a)">请求 B 看到的（逻辑）</text>
+  <div class="code-file"><span>nanovllm/engine/block_manager.py · 核心片段（精简标注）</span><span>Python</span></div>
+  <pre><code class="lang-python">class Block:
+    def __init__(self, block_id: int):
+        self.block_id = block_id
+        self.ref_count = 0           # 有多少条活跃请求正在用它
+        self.hash = -1               # -1 表示未填满，不可作为前缀缓存复用
+        self.token_ids = []
+
+def may_append(self, seq: Sequence):
+    block_table = seq.block_table
+    last_block = self.blocks[block_table[-1]]
+<span class="code-add">    if len(seq) % self.block_size == 1:       # ① 刚好跨进新块 -> O(1) 从 free 池领 1 块
+        block_id = self.free_block_ids[0]
+        self._allocate_block(block_id)
+        block_table.append(block_id)
+    elif len(seq) % self.block_size == 0:     # ② 当前块刚填满 -> 封存链式哈希，供后续共享
+        prefix = self.blocks[block_table[-2]].hash if len(block_table) &gt; 1 else -1
+        h = self.compute_hash(seq.block(seq.num_blocks - 1), prefix)
+        last_block.update(h, seq.block(seq.num_blocks - 1))
+        self.hash_to_block_id[h] = last_block.block_id</span></code></pre>
+
+  <p>立刻跑一下实验 1 的 <b>v1 分页版</b>（<code>block_size = 16</code>），看看同样的 8,192-token 显存池能装几条请求：</p>
+
+  <div class="term">  v0 静态连续预留: 最多接纳  4 条并发 | 实际有效 2390/8192 tokens | 空间浪费  70.8%
+  v1 Paged 分块  : 最多接纳 17 条并发 | 实际有效 7955/8080 tokens | 块内碎片   1.5%
+  并发提升倍数   : 4.25×（每条请求最多只浪费 &lt; 1 个块 = &lt;16 tokens）</div>
+
+  <h3>零散的物理块，GPU 算注意力时怎么找得到？</h3>
+
+  <p>请求眼里看到的是连续的逻辑块 <code>0, 1, 2</code>，显存里实际散落在物理块 <code>#2, #3, #5</code>（中间 <code>#4</code> 被别人占走了）。Nano-vLLM 的 <code>model_runner.py</code> 用一个极简公式把逻辑位置翻译成一维扁平槽位号 <b><code>slot = block_id × block_size + offset</code></b>，交给 Triton 算子 <code>store_kvcache</code> 散列写入；算注意力时，FlashAttention 只需查 <code>block_table = [2, 3, 5]</code> 就能按顺序拼出完整的 K/V。</p>
+
+  <figure class="fig" id="fig-10-4">
+  <svg viewBox="0 0 720 250" role="img" aria-label="每条请求用一张块表记录它的逻辑块对应哪些物理块，并通过 slot_mapping 写入 GPU KV 池">
+    <rect x="24" y="34" width="236" height="176" rx="9" fill="var(--fig-surface)" stroke="var(--fig-a)" stroke-width="1.8"/>
+    <text x="142" y="58" text-anchor="middle" font-size="12" font-weight="600" fill="var(--fig-a)">目标请求看到的（逻辑 T=11）</text>
     <g font-size="11">
-      <rect x="44" y="78" width="210" height="22" rx="3" fill="var(--fig-b)" opacity="0.35"/>
-      <text x="54" y="94" fill="var(--fig-ink)">第 0 块：token 1–16</text>
-      <rect x="44" y="106" width="210" height="22" rx="3" fill="var(--fig-b)" opacity="0.35"/>
-      <text x="54" y="122" fill="var(--fig-ink)">第 1 块：token 17–32</text>
-      <rect x="44" y="134" width="210" height="22" rx="3" fill="var(--fig-b)" opacity="0.35"/>
-      <text x="54" y="150" fill="var(--fig-ink)">第 2 块：token 33–48</text>
-      <text x="54" y="180" fill="var(--fig-muted)">连续的、按顺序的</text>
+      <rect x="42" y="72" width="200" height="24" rx="4" fill="var(--fig-b)" opacity="0.32"/>
+      <text x="52" y="88" fill="var(--fig-ink)">逻辑块 0：token 0–3</text>
+      <rect x="42" y="104" width="200" height="24" rx="4" fill="var(--fig-b)" opacity="0.32"/>
+      <text x="52" y="120" fill="var(--fig-ink)">逻辑块 1：token 4–7</text>
+      <rect x="42" y="136" width="200" height="24" rx="4" fill="var(--fig-b)" opacity="0.32"/>
+      <text x="52" y="152" fill="var(--fig-ink)">逻辑块 2：token 8–10 (3/4)</text>
+      <text x="42" y="188" font-size="10.5" fill="var(--fig-muted)">block_table = [2, 3, 5]</text>
     </g>
 
-    <text x="292" y="130" font-size="16" fill="var(--fig-muted)">映射</text>
-    <g stroke="var(--fig-muted)" stroke-width="1.3" stroke-dasharray="4 3">
-      <line x1="276" y1="89" x2="440" y2="152"/>
-      <line x1="276" y1="117" x2="440" y2="76"/>
-      <line x1="276" y1="145" x2="440" y2="190"/>
+    <text x="348" y="64" text-anchor="middle" font-size="11" font-weight="600" fill="var(--fig-c)">slot = block_id × 4 + offset</text>
+    <g stroke="var(--fig-muted)" stroke-width="1.4" stroke-dasharray="4 3">
+      <line x1="262" y1="84" x2="442" y2="86"/>
+      <line x1="262" y1="116" x2="442" y2="114"/>
+      <line x1="262" y1="148" x2="442" y2="170"/>
     </g>
 
-    <rect x="446" y="40" width="250" height="170" rx="9" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1.8"/>
-    <text x="571" y="64" text-anchor="middle" font-size="12.5" fill="var(--fig-muted)">显存里实际的位置（物理）</text>
-    <g font-size="11">
-      <rect x="466" y="68" width="210" height="18" rx="3" fill="var(--fig-b)" opacity="0.35"/>
-      <text x="476" y="81" fill="var(--fig-ink)">物理块 #91</text>
-      <rect x="466" y="90" width="210" height="18" rx="3" fill="var(--fig-muted)" opacity="0.2"/>
-      <text x="476" y="103" fill="var(--fig-muted)">别人的</text>
-      <rect x="466" y="112" width="210" height="18" rx="3" fill="var(--fig-muted)" opacity="0.2"/>
-      <text x="476" y="125" fill="var(--fig-muted)">空闲</text>
-      <rect x="466" y="144" width="210" height="18" rx="3" fill="var(--fig-b)" opacity="0.35"/>
-      <text x="476" y="157" fill="var(--fig-ink)">物理块 #7</text>
-      <rect x="466" y="182" width="210" height="18" rx="3" fill="var(--fig-b)" opacity="0.35"/>
-      <text x="476" y="195" fill="var(--fig-ink)">物理块 #52</text>
+    <rect x="446" y="34" width="250" height="176" rx="9" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1.8"/>
+    <text x="571" y="58" text-anchor="middle" font-size="11.5" font-weight="600" fill="var(--fig-muted)">GPU KV 池 k_cache[B, 4, H, D]</text>
+    <g font-size="10.5">
+      <rect x="464" y="72" width="214" height="22" rx="3" fill="var(--fig-b)" opacity="0.32"/>
+      <text x="474" y="87" fill="var(--fig-ink)">物理块 #2 → slot [8, 9, 10, 11]</text>
+      <rect x="464" y="100" width="214" height="22" rx="3" fill="var(--fig-b)" opacity="0.32"/>
+      <text x="474" y="115" fill="var(--fig-ink)">物理块 #3 → slot [12, 13, 14, 15]</text>
+      <rect x="464" y="128" width="214" height="22" rx="3" fill="var(--fig-muted)" opacity="0.18"/>
+      <text x="474" y="143" fill="var(--fig-muted)">物理块 #4 → 别人的请求（自动跳过）</text>
+      <rect x="464" y="156" width="214" height="22" rx="3" fill="var(--fig-b)" opacity="0.32"/>
+      <text x="474" y="171" fill="var(--fig-ink)">物理块 #5 → slot [20, 21, 22, 空]</text>
+      <text x="464" y="198" fill="var(--fig-good)">实验 3 验证：max|Δout| = 0.00e+00</text>
     </g>
 
-    <text x="360" y="236" text-anchor="middle" font-size="12.5" fill="var(--fig-c)">多了一次查表，换来了「随用随取、用完归还」——这笔交易非常划算</text>
+    <text x="360" y="234" text-anchor="middle" font-size="12" fill="var(--fig-c)">多了一次轻量查表，换来「随用随取、用完归还」，且注意力结果与连续存放逐位等价</text>
   </svg>
   <figcaption>
-    <b>图 10-3</b> 逻辑块到物理块的映射
-    <span class="fig-read">这张图在说：请求以为自己拿到的是连续空间，实际是一张表把零散的块拼了起来。</span>
+    <b>图 10-4</b> 逻辑块 → 物理块映射与 <code>slot_mapping</code> 交接
+    <span class="fig-read">这张图在说：物理上被 <code>#4</code> 隔断完全不影响计算，<code>slot_mapping</code> 负责写入，<code>block_table</code> 负责按序读取。</span>
   </figcaption>
   </figure>
+
+  <div class="term">=== [实验 3] 数值红线验证：非连续物理块 KV 池 Attention vs 连续 KV Attention ===
+  目标请求长度 T=11, 物理块表 block_table=[2, 3, 5]（刻意被 #4 打断，物理不连续）
+  slot_mapping = [8, 9, 10, 11, 12, 13, 14, 15, 20, 21, 22]
+  PagedAttention vs Contiguous Attention: max|Δout| = 0.00e+00 | allclose = True</div>
+
+  <!-- ══ 交互式 Nano-vLLM BlockManager 单步模拟器 ══ -->
+  <div class="bm-sim" id="bm-sim">
+    <div class="bm-sim-head">
+      <h3>动手单步看懂：Nano-vLLM <code>BlockManager</code> 实时模拟器（8 块显存池，<code>block_size = 4</code>）</h3>
+      <span class="sub">同步对应 labs/ch10_nano_block_manager.py 实验 2 · 点击步骤观察物理块、ref_count 与哈希表变化</span>
+    </div>
+    <div class="bm-steps" id="bm-step-btns">
+      <button type="button" class="bm-btn on" data-step="0">0 初始空池</button>
+      <button type="button" class="bm-btn" data-step="1">A Req A 到达</button>
+      <button type="button" class="bm-btn" data-step="2">B Req B 共享命中</button>
+      <button type="button" class="bm-btn" data-step="3">C Decode 跨块</button>
+      <button type="button" class="bm-btn" data-step="4">D A&amp;B 释放(保留热块)</button>
+      <button type="button" class="bm-btn" data-step="5">E Req C 热复活</button>
+      <button type="button" class="bm-btn bad-step" data-step="6">F 插入时间戳 ☠️</button>
+    </div>
+    <div class="bm-nav">
+      <span id="bm-title" style="font:600 .86rem/1.3 var(--font-h);color:var(--fg)"></span>
+      <div class="bm-nav-btns">
+        <button type="button" class="bm-btn" id="bm-prev">← 上一步</button>
+        <button type="button" class="bm-btn" id="bm-next">下一步 →</button>
+      </div>
+    </div>
+    <div class="bm-svg-wrap">
+      <svg id="bm-svg" viewBox="0 0 720 244" role="img" aria-label="Nano-vLLM BlockManager 物理块池与页表交互模拟图"></svg>
+    </div>
+    <div class="bm-meta">
+      <div class="bm-meta-box"><span class="k">free_block_ids（空闲/可惰性驱逐队列）</span><span id="bm-free"></span></div>
+      <div class="bm-meta-box"><span class="k">hash_to_block_id（前缀哈希表）</span><span id="bm-hash"></span></div>
+      <div class="bm-meta-box"><span class="k">当前请求 Prefill 跳过情况 / slot_mapping</span><span id="bm-slot"></span></div>
+    </div>
+    <div class="bm-explain" id="bm-explain"></div>
+  </div>
 
   <aside class="misconception">
     <h3>常见误解</h3>
-    <p><b>很多人以为</b>分块会让注意力计算变慢，因为数据不连续了。<b>其实</b>开销很小。<b>因为</b>块内仍然是连续的（第 6 章说的访存合并在块内成立），而块的数量相对 token 数少得多，查表开销摊薄后可以忽略——但<b>这要求注意力算子支持按块读取</b>，这正是第 7 章那个「可定制」方向要解决的事。</p>
-    <p><b>很多人以为</b>有了分页管理，第 3 章的算法就没用了。<b>其实</b>它仍然是正确的<b>下界</b>。<b>因为</b>按满算得出的是"最坏情况下能装几条"，而分块让你在平均情况下装得更多。规划容量时用下界，报告实际能力时用实测——两个数都有用。</p>
+    <p><b>很多人以为</b>分块会让注意力变慢，因为数据不连续了。<b>其实</b>开销很小。<b>因为</b>单个块内部依然完全连续（第 6 章的访存合并在块内成立），而块数量远少于 token 数，查表开销摊薄后几乎可忽略——前提是注意力算子本身支持按块表读取（第 7 章说的 Paged FlashAttention）。</p>
+    <p><b>很多人以为</b>有了分页管理，第 3 章的显存公式就没用了。<b>其实</b>它仍是严谨的<b>安全下界</b>：按 <code>max_model_len</code> 算出的是「全员拉满时的最坏并发」，而分页让你在平均长度下跑出 3–4 倍。容量规划看下界，压测报告看实测，两个数都要留着。</p>
   </aside>
 </section>
 
+<!-- ══ ③ 前缀共享 + 链式哈希 + 惰性驱逐（v1 → v2） ══ -->
 <section class="s-quant" id="s-quant">
-  <h2>第二件事：很多内容是重复的</h2>
+  <h2>第二步升级（v1 → v2）：链式哈希 + 热复活，把重复前缀压成一份</h2>
 
-  <p>分块解决了"占着不用"。还有一类浪费更隐蔽：<b>不同请求之间存了一模一样的东西</b>。</p>
+  <p>分页消灭了「占着不用」，还有一种浪费更隐蔽：<b>20 条并发请求都带着同一段 800-token 的系统提示词</b>。因为<a class="concept" href="F-concepts.html#c-causal-mask" title="点此看 4×4 互动矩阵，60 秒看懂因果掩码">因果掩码</a>让前 800 个 token 看不到后面的问题，它们算出来的 KV 向量<b>逐比特完全相同</b>，却被重复算了 20 次、存了 20 份。</p>
 
-  <p>想想典型场景——同一个系统提示词、同一份文档、同一段对话历史，被几十上百条请求共用。它们的前缀完全相同，<b>算出来的缓存也完全相同</b>，却各存了一份。</p>
+  <p>Nano-vLLM 用<b>链式前缀哈希（Chain Hashing）</b>把这件事变成了 <code>allocate()</code> 里不到 20 行代码：每填满一个块，就把<b>上一块的哈希 <code>prefix</code></b> 和<b>当前块的 <code>token_ids</code></b> 拼在一起喂给 <code>xxhash64</code>。为什么要把上一块哈希串进来？看下面这张图就瞬间明白：</p>
 
-  <figure class="fig" id="fig-10-4">
+  <figure class="fig" id="fig-10-5">
   <div class="fig-scroll">
-  <svg viewBox="0 0 720 270" role="img" aria-label="多条请求共享相同前缀，缓存组织成一棵树">
+  <svg viewBox="0 0 720 250" role="img" aria-label="链式哈希原理：每一块哈希依赖上一块哈希，因此第 0 个 token 变成时间戳会导致后面所有块全部未命中">
+    <defs><marker id="ah-10-5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="var(--fig-muted)"/></marker></defs>
+
+    <!-- 正常命中行 -->
+    <text x="20" y="24" font-size="12" font-weight="600" fill="var(--fig-good)">✓ 前缀逐字节一致：链式哈希一路命中，直接复用物理块 #0、#1</text>
+    <rect x="20" y="36" width="186" height="58" rx="7" fill="var(--fig-good)" opacity="0.16" stroke="var(--fig-good)" stroke-width="1.6"/>
+    <text x="113" y="56" text-anchor="middle" font-size="11" font-weight="600" fill="var(--fig-ink)">块 0: [10, 20, 30, 40]</text>
+    <text x="113" y="74" text-anchor="middle" font-size="10.5" fill="var(--fig-good)">h0 = H(-1, B0) → 命中 #0</text>
+    <text x="113" y="89" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">ref_count: 1 → 2</text>
+
+    <line x1="206" y1="65" x2="246" y2="65" stroke="var(--fig-good)" stroke-width="1.6" marker-end="url(#ah-10-5)"/>
+    <text x="226" y="56" text-anchor="middle" font-size="10.5" fill="var(--fig-good)">h0</text>
+
+    <rect x="250" y="36" width="196" height="58" rx="7" fill="var(--fig-good)" opacity="0.16" stroke="var(--fig-good)" stroke-width="1.6"/>
+    <text x="348" y="56" text-anchor="middle" font-size="11" font-weight="600" fill="var(--fig-ink)">块 1: [50, 60, 70, 80]</text>
+    <text x="348" y="74" text-anchor="middle" font-size="10.5" fill="var(--fig-good)">h1 = H(h0, B1) → 命中 #1</text>
+    <text x="348" y="89" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">ref_count: 1 → 2</text>
+
+    <line x1="446" y1="65" x2="486" y2="65" stroke="var(--fig-muted)" stroke-width="1.4" marker-end="url(#ah-10-5)"/>
+
+    <rect x="490" y="36" width="210" height="58" rx="7" fill="var(--fig-a)" opacity="0.14" stroke="var(--fig-a)" stroke-width="1.4"/>
+    <text x="595" y="56" text-anchor="middle" font-size="11" font-weight="600" fill="var(--fig-ink)">块 2 (未满): [99, 88]</text>
+    <text x="595" y="74" text-anchor="middle" font-size="10.5" fill="var(--fig-a)">新领 #3 · 只算这 2 个 token!</text>
+    <text x="595" y="89" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">num_cached_tokens = 8/10</text>
+
+    <!-- 时间戳雪崩行 -->
+    <line x1="20" y1="114" x2="700" y2="114" stroke="var(--fig-line)" stroke-width="1"/>
+    <text x="20" y="138" font-size="12" font-weight="600" fill="var(--fig-bad)">✗ 开头多插 1 个时间戳 [999]：后面块 1 明明一字未改，依然全线未命中！</text>
+
+    <rect x="20" y="150" width="186" height="58" rx="7" fill="var(--fig-bad)" opacity="0.14" stroke="var(--fig-bad)" stroke-width="1.6"/>
+    <text x="113" y="170" text-anchor="middle" font-size="11" font-weight="600" fill="var(--fig-ink)">块 0: [<tspan fill="var(--fig-bad)">999</tspan>, 20, 30, 40]</text>
+    <text x="113" y="188" text-anchor="middle" font-size="10.5" fill="var(--fig-bad)">h0' ≠ h0 → cache_miss!</text>
+    <text x="113" y="203" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">必须重算块 0 的 KV</text>
+
+    <line x1="206" y1="179" x2="246" y2="179" stroke="var(--fig-bad)" stroke-width="1.6" marker-end="url(#ah-10-5)"/>
+    <text x="226" y="170" text-anchor="middle" font-size="10.5" fill="var(--fig-bad)">h0'</text>
+
+    <rect x="250" y="150" width="196" height="58" rx="7" fill="var(--fig-bad)" opacity="0.14" stroke="var(--fig-bad)" stroke-width="1.6"/>
+    <text x="348" y="170" text-anchor="middle" font-size="11" font-weight="600" fill="var(--fig-ink)">块 1: [50, 60, 70, 80]</text>
+    <text x="348" y="188" text-anchor="middle" font-size="10.5" fill="var(--fig-bad)">h1' = H(h0', B1) ≠ h1 → MISS!</text>
+    <text x="348" y="203" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">因为块 1 的注意力看过块 0，KV 已变</text>
+
+    <line x1="446" y1="179" x2="486" y2="179" stroke="var(--fig-bad)" stroke-width="1.4" marker-end="url(#ah-10-5)"/>
+
+    <rect x="490" y="150" width="210" height="58" rx="7" fill="var(--fig-bad)" opacity="0.14" stroke="var(--fig-bad)" stroke-width="1.4"/>
+    <text x="595" y="170" text-anchor="middle" font-size="11" font-weight="600" fill="var(--fig-ink)">块 2 (未满): [77, 66]</text>
+    <text x="595" y="188" text-anchor="middle" font-size="10.5" fill="var(--fig-bad)">num_cached_tokens = 0/10</text>
+    <text x="595" y="203" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">命中率直接归零（最常见线上事故）</text>
+
+    <text x="360" y="236" text-anchor="middle" font-size="11.5" fill="var(--fig-c)">链式哈希不是「过度设计」，而是因果注意力数学依赖的精确翻译</text>
+  </svg>
+  </div>
+  <figcaption>
+    <b>图 10-5</b> 链式前缀哈希与「时间戳雪崩」
+    <span class="fig-read">这张图在说：块 1 的 K/V 向量经过第 1 层之后就已经混入了块 0 的信息，所以前面差 1 个 token，后面全部块都必须重算。</span>
+  </figcaption>
+  </figure>
+
+  <p>还有一处极容易被忽略、却是 <code>Nano-vLLM</code> 里最精巧的 10 行设计：<b>请求结束调用 <code>deallocate()</code> 时，<code>ref_count</code> 归零的物理块会立刻放回 <code>free_block_ids</code>，但它的 <code>hash</code> 和显存里的 KV 数据故意不清掉</b>！看下面高亮的 <code>else</code> 分支：</p>
+
+  <div class="code-file"><span>nanovllm/engine/block_manager.py · allocate() 共享 + 热复活核心</span><span>Python</span></div>
+  <pre><code class="lang-python">if cache_miss:
+    block_id = self.free_block_ids[0]              # 从空闲队列头征用 1 块（惰性驱逐旧缓存）
+    block = self._allocate_block(block_id)
+else:
+    seq.num_cached_tokens += self.block_size       # 这一整块完全跳过 Prefill!
+<span class="code-add">    if block_id in self.used_block_ids:            # ① 别的活跃请求正在用 -> 共享物理块
+        block = self.blocks[block_id]
+        block.ref_count += 1
+    else:                                          # ② 已归还但尚未被覆盖 -> 从 free 池热复活!
+        block = self._allocate_block(block_id)
+        block.update(h, token_ids)
+        self.hash_to_block_id[h] = block_id</span></code></pre>
+
+  <p>这 7 行代码顺手回答了一个生产中常被讲混的问题：<b>在 vLLM / Nano-vLLM 这类分页引擎里，前缀缓存并不是先从显存里静态划走一块「固定配额」去砍并发上限</b>——它留下的只是 <code>free_block_ids</code> 里随时可被新请求覆写的惰性缓存块（FIFO/LRU）。显存紧张时，压力表现为<b>旧缓存被覆盖、命中率下降</b>，而不是并发被硬砍<sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fprefix-caching.md&amp;sec=Limitations" title="Handbook · 前缀缓存 §局限">[3]</a></sup>。</p>
+
+  <h3>跑一笔真账：20 并发共享 800-token 系统提示词</h3>
+
+  <p>把 20 条并发请求（每条 = 相同 800-token 系统提示词 + 200-token 各自提问，沿用第 3 章 GQA 单价 <code>0.125 MB/token</code>）喂进实验 4，对比 4 种形态的真实输出：</p>
+
+  <div class="term">=== [实验 4] 20 条并发请求（800-token 共享系统提示词 + 200-token 提问，block_size=16）===
+  v0 连续预留 (max_len=2048)   : 占显存  5120.0 MB | Prefill 需算 20000 tok | 前缀命中   0.0%
+  v1 仅 PagedAttention         : 占显存  2520.0 MB | Prefill 需算 20000 tok | 前缀命中   0.0%
+  v2 Paged + Prefix Caching    : 占显存   620.0 MB | Prefill 需算  4800 tok | 前缀命中  76.0%  (省显存 1900 MB!)
+  v2 破坏组 (开头混入 1 个时间戳): 占显存  2520.0 MB | Prefill 需算 20000 tok | 前缀命中   0.0%  (收益归零!)</div>
+
+  <p>数字跟手算严丝合缝：系统提示词从 <code>800 × 20 × 0.125 = 2000 MB</code> 压成 <code>800 × 1 × 0.125 = 100 MB</code>，<b>单这一项就省出 1.9 GB 显存</b> <a class="mk mk-calc">[算]</a>，而且后 19 条请求在 <a class="concept" href="F-concepts.html#c-prefill-decode" title="点此看 Prefill vs Decode 图解">Prefill</a> 阶段直接跳过 76% 的 token，<a class="concept" href="F-concepts.html#c-latency-metrics" title="点此看 TTFT / ITL / TPOT 时间尺">TTFT（首字延迟）</a>直降一大截（Anthropic 实测长提示词缓存最多可省 90% 成本、降 85% 延迟<sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fprefix-caching.md&amp;sec=Adoption%20and%20performance" title="Handbook · 前缀缓存 §采用与收益">[4]</a></sup>）。</p>
+
+  <p>再加一个命令行参数 <code>--block-size 256</code>（上游 Nano-vLLM 为配合 FlashAttention 内存对齐把默认块大小定成了 256），你会立刻看到<b>块大小粒度</b>带来的真实代价：实验 1 的块内碎片从 <b>1.5% 飙到 23.0%</b>（并发从 17 掉到 14），而实验 4 里 800 个系统提示词只能按 <code>3 × 256 = 768</code> 对齐，多出来的 32 个 token 落进第 4 块没法共享，命中率从 <b>76.0% 降到 73.0%</b>。这也是为什么 SGLang 的 RadixAttention 选择把缓存组织成前缀树、把匹配粒度做到 token 级（<code>--page-size 1</code>）<sup><a class="fn" href="../../papers/03-serving-scheduling/sglang-radixattention.pdf" title="SGLang RadixAttention 论文">[5]</a></sup>。</p>
+
+  <figure class="fig" id="fig-10-6">
+  <div class="fig-scroll">
+  <svg viewBox="0 0 720 270" role="img" aria-label="多条请求共享相同前缀，缓存组织成一棵前缀树">
     <rect x="250" y="30" width="220" height="34" rx="6" fill="var(--fig-good)" opacity="0.4" stroke="var(--fig-good)" stroke-width="1.8"/>
     <text x="360" y="52" text-anchor="middle" font-size="12" fill="var(--fig-ink)">系统提示词（800 token）</text>
     <text x="490" y="52" font-size="11" fill="var(--fig-good)">只存一份</text>
-
     <g stroke="var(--fig-muted)" stroke-width="1.5" fill="none">
       <path d="M330,64 L240,96"/><path d="M360,64 L360,96"/><path d="M390,64 L480,96"/>
     </g>
-
     <rect x="150" y="96" width="180" height="32" rx="6" fill="var(--fig-a)" opacity="0.35" stroke="var(--fig-a)" stroke-width="1.5"/>
     <text x="240" y="117" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)">文档 X（3000 token）</text>
     <rect x="390" y="96" width="180" height="32" rx="6" fill="var(--fig-a)" opacity="0.35" stroke="var(--fig-a)" stroke-width="1.5"/>
     <text x="480" y="117" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)">文档 Y（2000 token）</text>
     <text x="344" y="117" font-size="11" fill="var(--fig-muted)">…</text>
-
     <g stroke="var(--fig-muted)" stroke-width="1.3" fill="none">
       <path d="M200,128 L160,160"/><path d="M240,128 L240,160"/><path d="M280,128 L320,160"/>
       <path d="M440,128 L430,160"/><path d="M510,128 L540,160"/>
     </g>
-
     <g font-size="10.5">
       <rect x="110" y="160" width="100" height="26" rx="4" fill="var(--fig-c)" opacity="0.3"/>
       <text x="160" y="177" text-anchor="middle" fill="var(--fig-ink)">提问 1</text>
@@ -221,122 +480,86 @@
       <rect x="534" y="160" width="100" height="26" rx="4" fill="var(--fig-c)" opacity="0.3"/>
       <text x="584" y="177" text-anchor="middle" fill="var(--fig-ink)">提问 5</text>
     </g>
-
     <text x="360" y="214" text-anchor="middle" font-size="12.5" fill="var(--fig-c)">五条请求，系统提示词只算一次、只存一份</text>
-    <text x="360" y="236" text-anchor="middle" font-size="11.5" fill="var(--fig-muted)">省的不只是显存——命中的那部分前缀<tspan font-weight="600">连预填充都不用做</tspan>，首字延迟直接下降</text>
-    <text x="360" y="258" text-anchor="middle" font-size="11.5" fill="var(--fig-muted)">这是第 9 章那个「预填充打断生成」问题的釜底抽薪之策</text>
+    <text x="360" y="236" text-anchor="middle" font-size="11.5" fill="var(--fig-muted)">省的不只是显存——命中的前缀<tspan font-weight="600">连预填充都不用做</tspan>，首字延迟直接下降</text>
+    <text x="360" y="258" text-anchor="middle" font-size="11.5" fill="var(--fig-muted)">这也是第 9 章「长 Prefill 打断 Decode」问题的釜底抽薪之策</text>
   </svg>
   </div>
   <figcaption>
-    <b>图 10-4</b> 前缀共享的树结构
-    <span class="fig-read">这张图在说：共享前缀同时省下显存和预填充时间，所以它对首字延迟的改善往往比对容量的改善更明显。</span>
+    <b>图 10-6</b> 前缀共享的树结构（vLLM 块哈希 vs SGLang Radix 树）
+    <span class="fig-read">这张图在说：共享前缀同时省显存与 Prefill 算力，对 TTFT 的改善往往比对容量更直接。</span>
   </figcaption>
   </figure>
 
-  <p>算一笔账。系统提示词 800 token，并发 20 条，用第 3 章的单价（分组查询注意力，0.125 MB/token）：</p>
-
-  <div class="calc">
-    各存一份：800 × 20 × 0.125 MB = <b>2000 MB</b> <a class="mk mk-calc">[算]</a><br>
-    共享一份：800 × 1 × 0.125 MB = <b>100 MB</b> <a class="mk mk-calc">[算]</a><br>
-    省下 <b>1.9 GB</b>——在 12 GB 的卡上，这是留给缓存那部分的四分之一还多
-  </div>
-
-  <figure class="fig" id="fig-10-5">
-  <svg viewBox="0 0 720 312" role="img" aria-label="缓存命中率随可用显存预算增长，但存在饱和点">
-    <line x1="80" y1="240" x2="660" y2="240" stroke="var(--fig-line)" stroke-width="1.5"/>
-    <line x1="80" y1="40" x2="80" y2="240" stroke="var(--fig-line)" stroke-width="1.5"/>
-    <text x="370" y="282" text-anchor="middle" font-size="13" fill="var(--fig-muted)">留给前缀缓存的显存</text>
-    <text x="24" y="140" font-size="12.5" fill="var(--fig-muted)" transform="rotate(-90 24 140)" text-anchor="middle">命中率</text>
-
-    <path d="M80,236 C160,170 240,110 360,80 C470,58 560,52 660,50"
+  <figure class="fig" id="fig-10-7">
+  <svg viewBox="0 0 720 306" role="img" aria-label="缓存命中率随可用显存预算增长的示意图，存在按负载而定的饱和拐点">
+    <line x1="80" y1="234" x2="660" y2="234" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <line x1="80" y1="36" x2="80" y2="234" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <text x="370" y="274" text-anchor="middle" font-size="13" fill="var(--fig-muted)">可用于保留热块的显存余量</text>
+    <text x="24" y="135" font-size="12.5" fill="var(--fig-muted)" transform="rotate(-90 24 135)" text-anchor="middle">命中率</text>
+    <path d="M80,230 C160,164 240,104 360,74 C470,52 560,46 660,44"
           fill="none" stroke="var(--fig-good)" stroke-width="3"/>
-    <text x="150" y="150" font-size="11.5" fill="var(--fig-good)">一开始涨得很快</text>
-    <text x="420" y="100" font-size="11.5" fill="var(--fig-muted)">很快就饱和了</text>
-
-    <circle cx="300" cy="92" r="6" fill="var(--fig-c)"/>
-    <line x1="300" y1="92" x2="300" y2="240" stroke="var(--fig-c)" stroke-width="1.5" stroke-dasharray="4 4"/>
-    <text x="300" y="76" text-anchor="middle" font-size="11.5" fill="var(--fig-c)">拐点：再加显存收益很小</text>
-
-    <text x="430" y="150" font-size="11.5" fill="var(--fig-bad)">而这部分显存是从并发那里抢来的</text>
-    <text x="430" y="170" font-size="11.5" fill="var(--fig-muted)">超过拐点继续加，等于白白减少并发</text>
-
-    <text x="80" y="300" font-size="11.5" fill="var(--fig-muted)">示意图：两根轴都故意不给刻度——命中率按负载而定，没有通用曲线。</text>
+    <text x="148" y="144" font-size="11.5" fill="var(--fig-good)">热点前缀装下前涨得很快</text>
+    <text x="424" y="94" font-size="11.5" fill="var(--fig-muted)">装完热点后迅速饱和</text>
+    <circle cx="300" cy="86" r="6" fill="var(--fig-c)"/>
+    <line x1="300" y1="86" x2="300" y2="234" stroke="var(--fig-c)" stroke-width="1.5" stroke-dasharray="4 4"/>
+    <text x="300" y="70" text-anchor="middle" font-size="11.5" fill="var(--fig-c)">拐点：再加独立缓存预算收益很小</text>
+    <text x="424" y="146" font-size="11.5" fill="var(--fig-bad)">若为缓存单独划固定配额，</text>
+    <text x="424" y="166" font-size="11.5" fill="var(--fig-muted)">超过拐点就是在白白压缩活跃并发</text>
+    <text x="80" y="294" font-size="11.5" fill="var(--fig-muted)">示意图（无刻度）：命中率强依赖业务负载，不存在全局通用曲线。</text>
   </svg>
   <figcaption>
-    <b>图 10-5</b> 命中率与显存预算（示意）
-    <span class="fig-read">这张图在说：缓存预算有个拐点，过了之后多给的显存不如还给并发——<b>但拐点在哪要你自己测</b>，这张图只给形状。</span>
+    <b>图 10-7</b> 命中率与显存预算（示意，<a class="mk mk-judge">[判断]</a>）
+    <span class="fig-read">这张图在说：在分页引擎里默认靠空闲池惰性缓存不占死并发；但若配置了独立缓存配额或分层卸载，拐点位置必须按你的真实负载实测。</span>
   </figcaption>
   </figure>
 
-  <p class="basis-note"><b>这张图是本章唯一一张没有刻度的图，原因写在这里。</b>
-  「命中率随显存预算先快涨、后饱和」这个形状是我的判断 <a class="mk mk-judge">[判断]</a>，
-  手册在这件事上给的是一条相反方向的告诫：<b>在生产里要把前缀缓存命中率当成按负载计的指标，
-  而不是一个全局数字</b> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fprefix-caching.md&amp;sec=Limitations">[源 Handbook · 前缀缓存 §局限]</a>。
-  所以原先那句「共性越强涨得越陡、饱和得越早」也不该写成规律——<b>它只是同一个判断的推论</b>。
-  <b>能确定的只有两件事</b>：命中率的收益确实很可观（Anthropic 的提示词缓存对长提示词报到
-  <b>最多省 90% 成本、降 85% 延迟</b>，手册把这类收益归纳为「某些场景下算力和延迟能降一个数量级」
-  <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fprefix-caching.md&amp;sec=Adoption%20and%20performance">[源 Handbook · 前缀缓存 §采用与收益]</a>），
-  以及这部分显存确实要和并发争（手册的原话是：长前缀跨很多用户存下来<b>会很快吃掉空间，所以你需要淘汰策略或分级存放</b>
-  <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fprefix-caching.md&amp;sec=Limitations">[源 Handbook · 前缀缓存 §局限]</a>）。
-  <b>但「争」不等于「静态预留」，这点值得说清</b>：vLLM 这类分页引擎里，前缀缓存留下的是
-  <b>已经被释放、随时可驱逐的块</b>（LRU），新请求要空间时直接把它们收回去——
-  所以它不会先划走一块显存让并发上限立刻变低。压力是以<b>命中率下降、前缀被重算</b>的形式出现的，
-  而不是「并发被砍掉几条」。只有当你<b>另外给缓存配了独立预算</b>（或者把它钉住、下放到主存）时，
-  才真的变成一笔和并发二选一的预留。<b>拐点的位置必须自己测。</b></p>
-
-  <p class="verify"><b>验证点：</b>构造两组请求——一组共享同一段长系统提示词，另一组前缀互不相同。<b>对比两组的首字延迟和并发上限。</b>共享组的首字应该明显更低（省掉了那段预填充），并发上限也更高。<b>如果没差别，检查前缀缓存是否真的开着，以及你的前缀是不是逐字节一致</b>——差一个空格就不算命中。</p>
+  <p class="verify"><b>验证点：</b>构造两组请求——一组共享固定系统提示词，另一组在提示词最开头插 1 个时间戳。如果两组 TTFT 和显存几乎没差别，立刻查两件事：(1) 前缀缓存是否开启；(2) 前缀是否逐字节一致且长度覆盖至少 1 个完整 <code>block_size</code>。</p>
 </section>
 
+<!-- ══ ④ 超出 Nano-vLLM 的三条进阶路线（Trade-offs） ══ -->
 <section class="s-tradeoff" id="s-tradeoff">
-  <h2>装不下时往哪儿挪</h2>
+  <h2>走出 Nano-vLLM 之后：显存真装不下时往哪儿挪？</h2>
 
-  <p>先说清为什么会有「挪」这个动作：<b>并不是所有 KV 缓存都必须一直待在显存里</b>。
-  用户打字打到一半停下、或者几小时后回来接着聊，他那份缓存就一直闲占着显存；
-  多个用户或 agent 在不同时间访问同一份会话或文档时也是同样的情况——
-  <b>宝贵的显存被不活跃的会话占住，而不是用来服务新请求</b>，于是能支持的并发和总吞吐都被拖低
-  <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fkv-cache-offloading.md&amp;sec=Why%20does%20KV%20cache%20become">[源 Handbook · KV 卸载 §为什么成为瓶颈]</a>。</p>
+  <p><code>Nano-vLLM</code> 用 150 行做完了「分页 + 前缀缓存」，已经把<b>无损红利</b>吃掉了一大半；它刻意省掉了下面三条更重的路线。当多轮对话暂停几小时、或超长上下文把整张 GPU 的 HBM 彻底打满时<sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fkv-cache-offloading.md&amp;sec=Why%20does%20KV%20cache%20become" title="Handbook · KV 卸载 §为什么成为瓶颈">[6]</a></sup>，生产系统靠三招兜底：<b>往外挪（Offload）、存小点（压缩）、直接扔（淘汰）</b>。</p>
 
-  <figure class="fig" id="fig-10-6">
+  <figure class="fig" id="fig-10-8">
   <svg viewBox="0 0 720 270" role="img" aria-label="显存、主存、远端三级存放 KV 缓存的延迟与容量阶梯">
     <g>
       <rect x="40" y="40" width="200" height="40" rx="6" fill="var(--fig-good)" opacity="0.4" stroke="var(--fig-good)" stroke-width="1.5"/>
-      <text x="140" y="58" text-anchor="middle" font-size="12.5" fill="var(--fig-ink)">显存</text>
+      <text x="140" y="58" text-anchor="middle" font-size="12.5" fill="var(--fig-ink)">显存（HBM）</text>
       <text x="140" y="74" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">容量最小，取用最快</text>
 
       <rect x="40" y="96" width="340" height="40" rx="6" fill="var(--fig-c)" opacity="0.35" stroke="var(--fig-c)" stroke-width="1.5"/>
-      <text x="210" y="114" text-anchor="middle" font-size="12.5" fill="var(--fig-ink)">主机内存</text>
+      <text x="210" y="114" text-anchor="middle" font-size="12.5" fill="var(--fig-ink)">主机内存（Host DRAM）</text>
       <text x="210" y="130" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">大得多，但取回要过 PCIe</text>
 
       <rect x="40" y="152" width="560" height="40" rx="6" fill="var(--fig-b)" opacity="0.3" stroke="var(--fig-b)" stroke-width="1.5"/>
-      <text x="320" y="170" text-anchor="middle" font-size="12.5" fill="var(--fig-ink)">远端存储</text>
-      <text x="320" y="186" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">近乎无限，但要过网络</text>
+      <text x="320" y="170" text-anchor="middle" font-size="12.5" fill="var(--fig-ink)">远端存储 / 分布式 KV 池</text>
+      <text x="320" y="186" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">近乎无限，但要过网络（如 Mooncake）</text>
     </g>
-
-    <text x="628" y="64" font-size="11" fill="var(--fig-good)">取回几乎免费</text>
-    <text x="628" y="120" font-size="11" fill="var(--fig-c)">取回要花时间</text>
-    <text x="628" y="176" font-size="11" fill="var(--fig-b)">取回很贵</text>
-
+    <text x="620" y="64" font-size="11" fill="var(--fig-good)">取回几乎免费</text>
+    <text x="620" y="120" font-size="11" fill="var(--fig-c)">取回要花时间</text>
+    <text x="620" y="176" font-size="11" fill="var(--fig-b)">取回很贵</text>
     <rect x="40" y="210" width="560" height="48" rx="8" fill="var(--fig-warn)" opacity="0.12" stroke="var(--fig-warn)" stroke-width="1.5"/>
     <text x="56" y="232" font-size="12" fill="var(--fig-warn)">判断标准只有一条：<tspan font-weight="600">取回这段缓存，比重新算一遍更快吗？</tspan></text>
-    <text x="56" y="252" font-size="11.5" fill="var(--fig-muted)">前缀越长越值得搬（重算贵），越短越不如直接重算。这条线要自己测出来。</text>
+    <text x="56" y="252" font-size="11.5" fill="var(--fig-muted)">前缀越长越值得搬（重算贵），越短越不如直接重算。这条分界线要按你的卡实测。</text>
   </svg>
   <figcaption>
-    <b>图 10-6</b> 三级存放与取舍标准
-    <span class="fig-read">这张图在说：往下挪不是越多越好——只有当取回比重算便宜时才划算。</span>
+    <b>图 10-8</b> 三级存放与取舍标准
+    <span class="fig-read">这张图在说：往下挪不是越多越好——只有当搬回来的延迟小于重新 Prefill 时才划算。</span>
   </figcaption>
   </figure>
 
-  <p>还有一类做法是<b>不搬走，而是变小</b>：</p>
-
-  <figure class="fig" id="fig-10-7">
+  <figure class="fig" id="fig-10-9">
   <div class="fig-scroll">
   <svg viewBox="0 0 720 240" role="img" aria-label="压缩与淘汰两类减小缓存的办法及其代价">
     <rect x="24" y="36" width="320" height="160" rx="9" fill="var(--fig-surface)" stroke="var(--fig-a)" stroke-width="2"/>
     <text x="184" y="60" text-anchor="middle" font-size="13" fill="var(--fig-a)">压缩：都留着，但存得更小</text>
     <g font-size="11.5" fill="var(--fig-ink)">
-      <text x="44" y="86">把缓存也量化到更低位宽</text>
-      <text x="44" y="112" fill="var(--fig-good)">好处：容量直接翻倍</text>
-      <text x="44" y="138" fill="var(--fig-bad)">代价：取用时要解压</text>
+      <text x="44" y="86">把 KV 缓存也量化到 FP8 / INT4 / 2-bit</text>
+      <text x="44" y="112" fill="var(--fig-good)">好处：容量直接翻倍甚至更多</text>
+      <text x="44" y="138" fill="var(--fig-bad)">代价：每次读取要反量化解压</text>
       <text x="44" y="164" fill="var(--fig-bad)">短上下文时反而更慢</text>
     </g>
     <text x="44" y="186" font-size="10.5" fill="var(--fig-muted)">对应论文：KIVI</text>
@@ -344,122 +567,113 @@
     <rect x="376" y="36" width="320" height="160" rx="9" fill="var(--fig-surface)" stroke="var(--fig-b)" stroke-width="2"/>
     <text x="536" y="60" text-anchor="middle" font-size="13" fill="var(--fig-b)">淘汰：干脆扔掉一部分</text>
     <g font-size="11.5" fill="var(--fig-ink)">
-      <text x="396" y="86">只保留开头和最近的若干 token</text>
-      <text x="396" y="112" fill="var(--fig-good)">好处：占用不再随长度增长</text>
-      <text x="396" y="138" fill="var(--fig-bad)">代价：扔掉的内容真的不见了</text>
-      <text x="396" y="164" fill="var(--fig-bad)">依赖远处细节的任务会出错</text>
+      <text x="396" y="86">只保留开头 Attention Sink 和近期窗口</text>
+      <text x="396" y="112" fill="var(--fig-good)">好处：显存不再随长度增长</text>
+      <text x="396" y="138" fill="var(--fig-bad)">代价：扔掉的内容真的找不回来了</text>
+      <text x="396" y="164" fill="var(--fig-bad)">依赖远处细节的任务直接出错</text>
     </g>
     <text x="396" y="186" font-size="10.5" fill="var(--fig-muted)">对应论文：StreamingLLM</text>
 
-    <text x="360" y="222" text-anchor="middle" font-size="12.5" fill="var(--fig-c)">两条路都是有损的：压缩损在<tspan fill="var(--fig-ink)">精度</tspan>，淘汰损在<tspan fill="var(--fig-ink)">记得住多久</tspan>——选哪个看你的任务更怕哪一种</text>
+    <text x="360" y="222" text-anchor="middle" font-size="12.5" fill="var(--fig-c)">两条路都是有损的：压缩损在<tspan fill="var(--fig-ink)">数值精度</tspan>，淘汰损在<tspan fill="var(--fig-ink)">记忆长度</tspan>——先确认无损手段都用完了再碰</text>
   </svg>
   </div>
   <figcaption>
-    <b>图 10-7</b> 压缩与淘汰
-    <span class="fig-read">这张图在说：两条路线的性质完全不同，淘汰会真的丢信息，上线前必须按任务验证。</span>
+    <b>图 10-9</b> KV 压缩（KIVI）与 KV 淘汰（StreamingLLM）
+    <span class="fig-read">这张图在说：压缩与淘汰的性质截然不同，淘汰会实质改变模型记忆，上线前必须按业务任务验证。</span>
   </figcaption>
   </figure>
 
   <aside class="decision">
-    <h3>按这个顺序试</h3>
+    <h3>工程落地按这个顺序试</h3>
     <ol>
-      <li><b>确认分页管理开着。</b>这是收益最大、代价最小的一项，新版本引擎默认就开</li>
-      <li><b>看看有没有共享前缀。</b>如果你的业务有固定系统提示词或重复文档，开前缀缓存的收益可能超过前面所有章节的总和 <a class="mk mk-judge">[判断]</a></li>
-      <li><b>再考虑压缩。</b>缓存量化有自己的性能拐点，短上下文时可能倒亏——务必实测</li>
-      <li><b>最后才考虑淘汰。</b>它会真的丢信息，要按任务逐一验证</li>
-      <li><b>往主存挪是兜底手段。</b>只在"取回比重算便宜"时才用</li>
+      <li><b>先确认分页管理开着。</b>收益最大、完全无损、几乎零代价，现代引擎默认开启。</li>
+      <li><b>检查有没有共享前缀。</b>有固定系统提示词、多轮历史或共用文档时，开前缀缓存的收益往往超过前面所有优化总和 <a class="mk mk-judge">[判断]</a>。</li>
+      <li><b>再考虑 <a class="concept" href="F-concepts.html#c-precision" title="点此看 FP16/BF16/INT4 位宽图解">KV 量化压缩</a>。</b>存在性能拐点，短上下文可能倒亏——必须用你的长度分布实测。</li>
+      <li><b>最后才考虑淘汰（Eviction）。</b>它会真的丢信息，属于功能取舍而非纯性能优化。</li>
+      <li><b>往主存/远端卸载是兜底手段。</b>只在「取回延迟 &lt; 重新 Prefill」的长前缀场景下划算。</li>
     </ol>
   </aside>
 </section>
 
+<!-- ══ ⑤ 失效边界 ══ -->
 <section class="s-limits" id="s-limits">
   <h2>这些手段各自的失效条件</h2>
   <ul>
-    <li><b>分页管理：块大小本身是个取舍。</b>块太大，最后一块的浪费回来了；块太小，表变长、管理开销上升 <a class="mk mk-judge">[判断]</a></li>
-    <li><b>前缀共享：要求逐字节一致。</b>系统提示词里带了时间戳、用户名、随机 ID，命中率就会崩。<b>这是实践中最常见的失效原因</b></li>
-    <li><b>前缀共享有隔离问题。</b>多租户场景下，共享缓存意味着不同用户的请求会碰到同一块物理内存——需要确认引擎的隔离策略符合你的合规要求</li>
-    <li><b>缓存量化在短上下文下可能更慢。</b>解压开销是固定的，而省下的搬运正比于长度——短的时候得不偿失（官方文档对此有明确提示）</li>
-    <li><b>淘汰策略改变了模型行为。</b>它不是性能优化，是功能取舍。通用评测未必能发现问题</li>
-    <li><b>和别的优化叠起来会打架。</b>手册把这一条叫「功能组合」：前缀缓存只在
-      「模型只有一份标准全注意力 KV 缓存」时才好推理，而新一些的服务栈同时要管好几种缓存状态——
-      <b>投机解码的草稿模型和目标模型各有一份、视觉模型的图像编码器状态、量化缓存的缩放元数据、
-      混合注意力各层的独立缓存</b>。于是<b>共享同一段文本前缀，并不意味着每一种状态都能照样复用</b>；
-      滑动窗口注意力只保留一段有界的近期窗口，缓存管理器必须知道哪些 token 还有效
-      <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fprefix-caching.md&amp;sec=Limitations">[源 Handbook · 前缀缓存 §局限]</a>。
-      <b>第 11 章开投机解码、第 14 章接多模态时，都要回来重读这一条。</b></li>
-    <li><b>缓存涨起来之后必须有人管。</b>长而重复的提示词让前缀缓存收益很大，但跨大量用户存长前缀
-      会很快吃光显存——<b>所以淘汰策略或分级存放不是可选项</b>
-      <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fprefix-caching.md&amp;sec=Limitations">[源 Handbook · 前缀缓存 §局限]</a>。
-      这正好回到<a href="#s-tradeoff">上一节</a>那张三级存放的图（图 10-6）——淘汰与分级是同一个问题的两面</li>
+    <li><b>分页管理：块大小本身就是取舍。</b>我们在实验 1 亲手测过：<code>block_size = 16</code> 碎片仅 1.5%，拉到 Nano-vLLM 默认的 <code>256</code> 后碎片飙到 23.0%、且 800-token 前缀尾部 32 token 对齐不上——但块太小又会让块表变长、FlashAttention kernel 效率下降 <a class="mk mk-judge">[判断]</a>。</li>
+    <li><b>前缀共享：要求逐字节一致。</b>在系统提示词开头塞入当前时间戳、随机 Request ID 或用户名，链式哈希就会像实验 2 Step F 那样全线雪崩。<b>这是线上最常见的隐蔽失效原因</b>（记住口诀：<b>把不变的放最前面，动态变量放最后面</b>）。</li>
+    <li><b>前缀共享有租户隔离边界。</b>多租户共享同一物理 KV 块意味着不同用户触及同一段显存（并可能通过 TTFT 差异暴露侧信道）——高合规场景需开启租户级 salt 隔离哈希。</li>
+    <li><b>缓存量化在短上下文下可能更慢。</b>反量化解压是近似固定开销，省下的显存搬运正比于序列长度，短请求时得不偿失。</li>
+    <li><b>淘汰策略改变了模型行为。</b>通用困惑度（PPL）看不出大海捞针退化，必须按目标任务做回归评测。</li>
+    <li><b>和别的优化叠加会打架（功能组合冲突）。</b>前缀缓存只有在「只有一份标准全注意力 KV」时最简单；一旦叠上第 11 章的投机解码（草稿模型 + 目标模型两套 KV）、第 14 章的多模态视觉缓存、KV 量化缩放元数据或混合滑动窗口注意力，共享同一段文本不再等于所有状态都能直接复用<sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fprefix-caching.md&amp;sec=Limitations" title="Handbook · 前缀缓存 §局限">[3]</a></sup>。</li>
+    <li><b>缓存越积越大必须有驱逐或分层。</b>跨大量用户保留长前缀会很快吃满空闲池，没有良好的淘汰策略（LRU vs FIFO）或分级卸载，命中率会在流量高峰期剧烈抖动<sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fprefix-caching.md&amp;sec=Limitations" title="Handbook · 前缀缓存 §局限">[3]</a></sup>。</li>
   </ul>
 </section>
 
+<!-- ══ ⑥ 双轨动手实验（Zero-to-Hero CPU 魔改 + GPU 接轨） ══ -->
 <section class="s-lab" id="s-lab">
-  <h2>动手：把第 3 章的上限抬上去</h2>
+  <h2>动手：先在笔记本魔改 Nano-vLLM，再去 GPU 压真引擎</h2>
   <div class="lab-meta">
-    <span class="plat">本地或 Colab</span><span>约 1 小时</span>
-  </div>
-  <p>动手前先过一遍 <a href="E-cloud-setup.html">附录 E · 云环境搭建</a>——选卡、建 pod、参数默认值的核对状态都在那里。</p>
-
-  <div class="track">
-    <h3>纯算轨 <em>先做这个</em></h3>
-    <p>用你真实负载的长度分布（不是 max-model-len），算两个数：(a) 按最大长度预留时能装几条；(b) 按<b>平均实际长度</b>能装几条。两者的比值就是分页管理的理论收益上限。<br>再算第三个数：如果你有固定系统提示词，共享它能省多少显存？</p>
+    <span class="plat">双轨：本地 CPU（5 分钟）+ 云 GPU（45 分钟）</span><span>零卡即可起步</span>
   </div>
 
   <div class="track">
-    <h3>有卡轨 <em>验证</em></h3>
-    <pre><code># 0. 先确认参数名还在（版本之间会变）
+    <h3>轨道一：CPU 零卡轨 · 拆解并魔改 <code>BlockManager</code> <em>先做这个</em></h3>
+    <pre><code># 1. 一键复现本章全部 4 个实验（分页 4.25×、微观追踪、allclose=True、省 1.9 GB）
+python tutorial/labs/ch10_nano_block_manager.py
+
+# 2. 切到 Nano-vLLM 默认块大小 256，亲眼对比内部碎片（1.5% -> 23.0%）与前缀未对齐损失
+python tutorial/labs/ch10_nano_block_manager.py --block-size 256</code></pre>
+    <p><b>3 个 Karpathy 式「改代码」挑战</b>（直接改 <code>tutorial/labs/ch10_nano_block_manager.py</code>）：</p>
+    <ol>
+      <li><b>把驱逐策略从 FIFO 改成真 LRU：</b>目前 <code>free_block_ids</code> 按归还顺序从左端弹出，如果一个冷块比高频系统提示词晚归还，高频块可能先被覆盖。给 <code>BlockManager</code> 加上热复活触碰移尾逻辑，构造「1 个高频前缀 + 10 个一次性请求」对比命中率。</li>
+      <li><b>模拟「多租户哈希盐」：</b>给 <code>compute_hash(token_ids, prefix, tenant_id)</code> 增加租户 ID，验证同一段系统提示词在同租户内 100% 命中、跨租户 0 共享。</li>
+      <li><b>算清你自己的业务：</b>把实验 1 的 <code>req_lengths</code> 换成你真实业务的 token 长度分布，算出连续预留 vs 分页的真实并发倍数。</li>
+    </ol>
+  </div>
+
+  <div class="track">
+    <h3>轨道二：GPU 真机轨 · 跑真实 Nano-vLLM 与生产 vLLM <em>有卡验证</em></h3>
+    <p>租卡步骤见 <a href="E-cloud-setup.html">附录 E · 云环境搭建</a>。拿到单张 Linux CUDA 卡后，分两步打通：</p>
+    <pre><code># A. 跑通真实 Nano-vLLM（亲手对照它源码里的 nanovllm/engine/block_manager.py）
+git clone https://github.com/GeeeekExplorer/nano-vllm.git
+cd nano-vllm &amp;&amp; pip install -e .
+python example.py   # 观察它把 block_table 与 slot_mapping 喂给真实 FlashAttention 的吞吐
+
+# B. 切到生产 vLLM，做「共享前缀 vs 关缓存」对照压测（先核对当前版本参数名）
 vllm serve --help | grep -i -E "prefix-caching|block-size|swap-space"
 
-# 1. 基线组：开着前缀缓存（新版通常默认就开），块大小 16
-vllm serve &lt;你的模型&gt; --enable-prefix-caching --block-size 16   --max-model-len 4096 --port 8000
+# 1) 开启前缀缓存（默认开），块大小 16
+vllm serve &lt;你的模型&gt; --enable-prefix-caching --block-size 16 --max-model-len 4096 --port 8000
 
-# 2. 共享前缀的负载：同一段长系统提示词 + 不同的尾部问题
-python -m vllm.entrypoints.openai.api_server --help >/dev/null  # 仅确认装好
-vllm bench serve --model &lt;你的模型&gt; --port 8000   --dataset-name random --random-input-len 1024 --random-output-len 128   --random-prefix-len 900 --num-prompts 300 --percentile-metrics ttft,tpot,e2el
+# 2) 共享 900-token 前缀负载（固定系统提示词 + 不同提问）
+vllm bench serve --model &lt;你的模型&gt; --port 8000 \
+  --dataset-name random --random-input-len 1024 --random-output-len 128 \
+  --random-prefix-len 900 --num-prompts 300 --percentile-metrics ttft,tpot,e2el
 
-# 3. 不共享前缀的对照组：把 --random-prefix-len 去掉，其余不变
-vllm bench serve --model &lt;你的模型&gt; --port 8000   --dataset-name random --random-input-len 1024 --random-output-len 128   --num-prompts 300 --percentile-metrics ttft,tpot,e2el
-
-# 4. 无缓存基线：重启服务并关掉前缀缓存，再跑第 2 步那条负载
-vllm serve &lt;你的模型&gt; --no-enable-prefix-caching --block-size 16   --max-model-len 4096 --port 8000
-
-# 5. 命中率直接从引擎指标里读，不要靠猜
+# 3) 对照组：去掉 --random-prefix-len（不共享前缀），或用 --no-enable-prefix-caching 重启建立无缓存基线
 curl -s localhost:8000/metrics | grep -i prefix</code></pre>
-    <p><b>第 2 步那个 <code>--random-prefix-len 900</code> 是这个实验的全部关键</b>：
-    它让每条请求都带同一段 900 token 的前缀，剩下的才是随机内容——
-    这正是「固定系统提示词 + 不同问题」的形状。</p>
-    <p>参数名的出处：开关是 <code>--enable-prefix-caching</code> / <code>--no-enable-prefix-caching</code>，
-    粒度是 <code>--block-size</code>，而<b>前缀缓存在 vLLM、SGLang、MAX 里通常都是默认开着的</b>
-    <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fprefix-caching.md&amp;sec=Adoption%20and%20performance">[源 Handbook · 前缀缓存 §采用与收益]</a>。
-    SGLang 那边叫 RadixAttention，按 <b>token</b> 粒度匹配而不是固定块
-    （<code>--page-size</code> 默认 1），关掉用 <code>--disable-radix-cache</code>
-    <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fprefix-caching.md&amp;sec=Adoption%20and%20performance">[源 同上]</a>。</p>
-    <p><b>第 4 步为什么要做：</b>手册专门提醒<b>关掉前缀缓存通常不是什么性能优化，
-    它的用处只有一个——建立一条没有缓存的基线</b>
-    <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fprefix-caching.md&amp;sec=Adoption%20and%20performance">[源 Handbook · 前缀缓存，Tabs 下方的 note]</a>。
-    本章和第 9 章的实验方向之所以是「关掉看退化」，理由就在这句话里。</p>
+    <p>注：SGLang 用 RadixAttention（<code>--page-size 1</code> 按 token 粒度匹配，关闭用 <code>--disable-radix-cache</code>）<sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fprefix-caching.md&amp;sec=Adoption%20and%20performance" title="Handbook · 前缀缓存 §采用与收益">[4]</a></sup>。关掉前缀缓存不是性能优化，它唯一的用处是建立无缓存基线，让你看清退化幅度。</p>
   </div>
-
-  <p class="verify"><b>验证点：</b>共享前缀组的首字延迟应明显低于不共享组，差值大致对应那段前缀的预填充时间（第 1 章可以估算）。<b>如果命中率接近零，九成是前缀没有逐字节一致</b>——检查有没有混入时间戳、随机 ID 或用户名。这个坑在真实系统里极常见。</p>
 </section>
 
+<!-- ══ ⑦ 延伸阅读 ══ -->
 <section class="s-source" id="s-source">
   <h2>想深入的话</h2>
   <ul>
-    <li><a href="../../papers/03-serving-scheduling/vllm-pagedattention.pdf#page=4">vLLM §3 显存挑战（p.4）</a>
-      <span class="why">先看清浪费从哪来，再看方法才有体感</span></li>
-    <li><a href="../../papers/03-serving-scheduling/vllm-pagedattention.pdf#page=5">vLLM §4 方法（p.5）</a>
-      <span class="why">块表设计的完整描述</span></li>
-    <li><a href="../../papers/03-serving-scheduling/sglang-radixattention.pdf">SGLang</a>
-      <span class="why">前缀共享的树结构做法，和 vLLM 的思路可以对读</span></li>
+    <li><a href="https://github.com/GeeeekExplorer/nano-vllm/blob/main/nanovllm/engine/block_manager.py" target="_blank" rel="noopener">Nano-vLLM · <code>nanovllm/engine/block_manager.py</code></a>
+      <span class="why">约 150 行纯 Python，学完本章后 15 分钟就能逐行读完真引擎源码</span></li>
+    <li><a href="../../papers/03-serving-scheduling/vllm-pagedattention.pdf#page=4">vLLM §3 显存挑战（p.4）</a> &amp; <a href="../../papers/03-serving-scheduling/vllm-pagedattention.pdf#page=5">§4 PagedAttention（p.5）</a>
+      <span class="why">分页管理与块表设计的原始论文</span></li>
+    <li><a href="../../papers/03-serving-scheduling/sglang-radixattention.pdf">SGLang · RadixAttention</a>
+      <span class="why">用前缀树做 token 级复用，与 Nano-vLLM 块哈希对读收获极大</span></li>
     <li><a href="../../papers/06-long-context-kv/kivi.pdf">KIVI</a> / <a href="../../papers/06-long-context-kv/streamingllm.pdf">StreamingLLM</a>
-      <span class="why">压缩与淘汰两条路线的代表</span></li>
+      <span class="why">KV 压缩与 KV 淘汰两条有损路线的代表论文</span></li>
     <li><a href="../../papers/03-serving-scheduling/mooncake.pdf">Mooncake</a>
-      <span class="why">把缓存当成一等公民来设计整个系统，真实生产规模</span></li>
+      <span class="why">把 KV 缓存池当成分布式一等公民来设计整套推理集群</span></li>
   </ul>
 </section>
 
+<!-- ══ ⑧ 费曼检验（原汁原味保留全部 3 题） ══ -->
 <section class="s-feynman" id="s-feynman">
   <h2>讲给别人听</h2>
 
@@ -481,7 +695,7 @@ curl -s localhost:8000/metrics | grep -i prefix</code></pre>
     <div class="fey-ref" hidden>
       <p>(a) 800 × 20 × 0.125 MB = <b>2000 MB</b>。(b) <b>100 MB</b>，省 1.9 GB。</p>
       <p>(c) <b>影响可能比省显存更大。</b>命中的前缀<b>连预填充都不用做</b>——第 1 章算过，800 token 的预填充相当于几百步生成的工作量。省掉它，首字延迟直接下降一大截。</p>
-      <p>(d) <b>不成立，而且是灾难性的。</b>时间戳让每条请求的前缀都不同，命中率归零，上面所有收益消失。<b>这是实践中最常见的失效原因</b>——而且它悄无声息，监控上只表现为"命中率怎么一直是 0"。</p>
+      <p>(d) <b>不成立，而且是灾难性的。</b>时间戳让第 0 块哈希改变，链式哈希使后面所有块全线未命中，上面所有收益归零。<b>这是实践中最常见的失效原因</b>——而且它悄无声息，监控上只表现为"命中率一直是 0"。</p>
     </div>
   </div>
 
@@ -490,18 +704,36 @@ curl -s localhost:8000/metrics | grep -i prefix</code></pre>
     <textarea placeholder="从性能、质量、适用场景三个角度想。"></textarea>
     <div class="fey-bar"><span class="fey-count">0 / 80 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
     <div class="fey-ref" hidden>
-      <p>一，<b>短上下文下可能更慢</b>。解压开销是固定的，省下的搬运正比于长度。上下文短时得不偿失——官方文档对此有明确提示。要先测出那条分界线。</p>
+      <p>一，<b>短上下文下可能更慢</b>。解压开销是固定的，省下的搬运正比于长度。上下文短时得不偿失——要先测出那条分界线。</p>
       <p>二，<b>质量影响要按任务验证</b>。缓存量化和权重量化是两回事，影响方式也不同，不能用权重量化的评测结果推断。</p>
-      <p>三，<b>容量到不了八倍</b>。缩放因子要占空间，粒度越细占得越多（第 8 章图 8-3）——第 8 章算过 group 128 的开销约 0.15 位/权重，放到 2-bit 上这个比例就不是小数目了。</p>
+      <p>三，<b>容量到不了八倍</b>。缩放因子要占空间，粒度越细占得越多——group 128 的开销约 0.15 位/元素，放到 2-bit 上这个比例就不是小数目了。</p>
       <p>四，<b>先问有没有更便宜的办法</b>。如果业务有共享前缀却还没开前缀缓存，那边的收益可能更大且无损。<b>顺序错了，等于用有损手段去换一个本可以无损拿到的收益。</b></p>
     </div>
   </div>
 </section>
 
+<!-- ══ 折叠考据区（Diátaxis：将文献与判断声明折叠出主线） ══ -->
+<details class="ref-drawer">
+  <summary>本章文献依据与判断声明（供核验与深挖，展开查看）</summary>
+  <div class="ref-inner">
+    <section class="s-basis" id="s-basis">
+      <h2>本章依据</h2>
+      <ul>
+        <li><a href="https://github.com/GeeeekExplorer/nano-vllm" target="_blank" rel="noopener">GeeeekExplorer/nano-vllm</a> —— <code>block_manager.py</code> / <code>sequence.py</code> / <code>model_runner.py</code> 教学拆解基准</li>
+        <li><a href="../../papers/03-serving-scheduling/vllm-pagedattention.pdf#page=4">vLLM §3 显存挑战（p.4）</a> 与 <a href="../../papers/03-serving-scheduling/vllm-pagedattention.pdf#page=5">§4 方法（p.5）</a> —— 分页管理的原始出处</li>
+        <li><a href="../../papers/03-serving-scheduling/sglang-radixattention.pdf">SGLang</a> —— 前缀共享的树结构做法</li>
+        <li><a href="../../papers/06-long-context-kv/kivi.pdf">KIVI</a> 与 <a href="../../papers/06-long-context-kv/streamingllm.pdf">StreamingLLM</a> —— 压缩与淘汰两条路线</li>
+        <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fkv-cache-offloading.md">Handbook · KV cache offload</a> 与 <a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fprefix-caching.md&amp;sec=Adoption%20and%20performance">· 前缀缓存</a></li>
+      </ul>
+      <p class="basis-note">本章有 <b>4</b> 处 <code>[判断]</code>，均已在正文标出（投入产出比判断、图 10-7 饱和曲线形状判断、共享前缀相对收益判断、块大小取舍判断）；其余实验数据均来自 <code>labs/ch10_nano_block_manager.py</code> 实测。</p>
+    </section>
+  </div>
+</details>
+
 <section class="ch-next">
   <h2>下一章</h2>
-  <p>到这里，显存这条线已经挖得差不多了：量化腾空间、调度填满批、分块和共享消灭浪费。</p>
-  <p>第 11 章换一个方向——既然 decode 每一步都在浪费算力（第 2 章），<b>能不能让一步多吐几个字？</b>投机解码就是干这个的，而且它能保证输出和原来一模一样。</p>
+  <p>显存池管顺了：分页消灭空占、链式哈希复用前缀、空闲池惰性缓存不占死并发。</p>
+  <p>第 11 章换一个战场——既然 Decode 每步只算 1 个 token、GPU 算力大把闲着（第 2 章），<b>能不能让小模型先草拟 5 个字、大模型一步并行验完？</b>投机解码不仅提速，还能在数学上保证输出分布和原模型一模一样。</p>
 </section>
 
 </main>
@@ -510,5 +742,216 @@ curl -s localhost:8000/metrics | grep -i prefix</code></pre>
 <script src="../app/tutorial.js"></script>
 <script src="../app/md.js"></script>
 <script src="../app/excerpt.js"></script>
+<script src="../app/code-hl.js"></script>
+<script>
+(function(){
+  const STEPS = [
+    {
+      title: "Step 0 · 启动初始化：8 个空闲物理块排进 free_block_ids",
+      blocks: [
+        {id:0,st:"empty",ref:0,h:"",tok:""},{id:1,st:"empty",ref:0,h:"",tok:""},
+        {id:2,st:"empty",ref:0,h:"",tok:""},{id:3,st:"empty",ref:0,h:"",tok:""},
+        {id:4,st:"empty",ref:0,h:"",tok:""},{id:5,st:"empty",ref:0,h:"",tok:""},
+        {id:6,st:"empty",ref:0,h:"",tok:""},{id:7,st:"empty",ref:0,h:"",tok:""}
+      ],
+      seqs: [],
+      free: "[0, 1, 2, 3, 4, 5, 6, 7]",
+      hashes: "{}（空）",
+      slot: "等待请求抵达…",
+      warn: false,
+      explain: "引擎启动时在 GPU 上一次性划出 8 块物理 KV 池，CPU 侧只维护 8 个轻量 Block 元数据对象和 O(1) 的 free_block_ids 队列。"
+    },
+    {
+      title: "Step A · Req A 到达（8 token 系统提示词 + 2 token 提问 = 10 token）",
+      blocks: [
+        {id:0,st:"active",ref:1,h:"h0",tok:"10,20,30,40"},
+        {id:1,st:"active",ref:1,h:"h1",tok:"50,60,70,80"},
+        {id:2,st:"active",ref:1,h:"—",tok:"90,91,·,·"},
+        {id:3,st:"empty",ref:0,h:"",tok:""},{id:4,st:"empty",ref:0,h:"",tok:""},
+        {id:5,st:"empty",ref:0,h:"",tok:""},{id:6,st:"empty",ref:0,h:"",tok:""},
+        {id:7,st:"empty",ref:0,h:"",tok:""}
+      ],
+      seqs: [{name:"Req A",table:[0,1,2],cached:"0/10 命中",color:"var(--fig-a)"}],
+      free: "[3, 4, 5, 6, 7]",
+      hashes: "{ h0→#0, h1→#1 }",
+      slot: "Prefill 算全部 10 tok · slot=[0..9]",
+      warn: false,
+      explain: "allocate(A) 弹出 #0,#1,#2。因为 #0 和 #1 填满 4 个 token，立刻算链式哈希 h0、h1 记入 hash_to_block_id；#2 只装了 2 个 token（未满），hash=-1 暂不入缓存表。"
+    },
+    {
+      title: "Step B · Req B 到达（同 8-token 系统提示词 + 不同提问 [99, 88]）",
+      blocks: [
+        {id:0,st:"shared",ref:2,h:"h0",tok:"10,20,30,40"},
+        {id:1,st:"shared",ref:2,h:"h1",tok:"50,60,70,80"},
+        {id:2,st:"active",ref:1,h:"—",tok:"90,91,·,·"},
+        {id:3,st:"active",ref:1,h:"—",tok:"99,88,·,·"},
+        {id:4,st:"empty",ref:0,h:"",tok:""},{id:5,st:"empty",ref:0,h:"",tok:""},
+        {id:6,st:"empty",ref:0,h:"",tok:""},{id:7,st:"empty",ref:0,h:"",tok:""}
+      ],
+      seqs: [
+        {name:"Req A",table:[0,1,2],cached:"0/10",color:"var(--fig-a)"},
+        {name:"Req B",table:[0,1,3],cached:"8/10 命中!",color:"var(--fig-good)"}
+      ],
+      free: "[4, 5, 6, 7]",
+      hashes: "{ h0→#0, h1→#1 }",
+      slot: "Req B 跳过 8 tok! 仅算后缀 slot=[12, 13]",
+      warn: false,
+      explain: "魔法时刻：#0 和 #1 哈希双双命中！它们都在 used_block_ids 里，所以只做 ref_count += 1（变为 2），不占新显存；Req B 只需新领 1 块 #3，Prefill 计算量直降 80%！"
+    },
+    {
+      title: "Step C · Req A Decode 生成 3 个新 token（92, 93, 94）触发 may_append()",
+      blocks: [
+        {id:0,st:"shared",ref:2,h:"h0",tok:"10,20,30,40"},
+        {id:1,st:"shared",ref:2,h:"h1",tok:"50,60,70,80"},
+        {id:2,st:"active",ref:1,h:"h2",tok:"90,91,92,93"},
+        {id:3,st:"active",ref:1,h:"—",tok:"99,88,·,·"},
+        {id:4,st:"active",ref:1,h:"—",tok:"94,·,·,·"},
+        {id:5,st:"empty",ref:0,h:"",tok:""},{id:6,st:"empty",ref:0,h:"",tok:""},
+        {id:7,st:"empty",ref:0,h:"",tok:""}
+      ],
+      seqs: [
+        {name:"Req A",table:[0,1,2,4],cached:"len=13",color:"var(--fig-a)"},
+        {name:"Req B",table:[0,1,3],cached:"8/10",color:"var(--fig-good)"}
+      ],
+      free: "[5, 6, 7]",
+      hashes: "{ h0→#0, h1→#1, h2→#2 }",
+      slot: "len=12 封存 #2(h2) → len=13 跨块领 #4",
+      warn: false,
+      explain: "Decode 到第 12 个 token（12 % 4 == 0）时，#2 刚刚填满变得不可变，立刻算 h2=H(h1,[90..93]) 入表；第 13 个 token（13 % 4 == 1）跨块，O(1) 领走 #4 接在页表末尾。"
+    },
+    {
+      title: "Step D · Req A 和 Req B 相继完成，调用 deallocate()",
+      blocks: [
+        {id:0,st:"warm",ref:0,h:"h0",tok:"10,20,30,40"},
+        {id:1,st:"warm",ref:0,h:"h1",tok:"50,60,70,80"},
+        {id:2,st:"warm",ref:0,h:"h2",tok:"90,91,92,93"},
+        {id:3,st:"empty",ref:0,h:"",tok:""},{id:4,st:"empty",ref:0,h:"",tok:""},
+        {id:5,st:"empty",ref:0,h:"",tok:""},{id:6,st:"empty",ref:0,h:"",tok:""},
+        {id:7,st:"empty",ref:0,h:"",tok:""}
+      ],
+      seqs: [],
+      free: "[5, 6, 7, 4, 2, 3, 1, 0]",
+      hashes: "{ h0→#0, h1→#1, h2→#2 }（热保留!）",
+      slot: "无活跃请求 · 所有 8 块均可供新请求随时征用",
+      warn: false,
+      explain: "A 释放时 #0,#1 的 ref_count 先从 2 降到 1（B 还在用，不释放）；B 也释放后才归零进入 free_block_ids 队尾。关键：#0,#1,#2 虽然回到了空闲池，但哈希与显存数据完好保留！"
+    },
+    {
+      title: "Step E · Req C 随后到达（同样系统提示词 + [77, 66]）→ 空闲池热复活！",
+      blocks: [
+        {id:0,st:"active",ref:1,h:"h0",tok:"10,20,30,40"},
+        {id:1,st:"active",ref:1,h:"h1",tok:"50,60,70,80"},
+        {id:2,st:"warm",ref:0,h:"h2",tok:"90,91,92,93"},
+        {id:3,st:"empty",ref:0,h:"",tok:""},{id:4,st:"empty",ref:0,h:"",tok:""},
+        {id:5,st:"active",ref:1,h:"—",tok:"77,66,·,·"},
+        {id:6,st:"empty",ref:0,h:"",tok:""},{id:7,st:"empty",ref:0,h:"",tok:""}
+      ],
+      seqs: [{name:"Req C",table:[0,1,5],cached:"8/10 热复活!",color:"var(--fig-good)"}],
+      free: "[6, 7, 4, 2, 3]",
+      hashes: "{ h0→#0, h1→#1, h2→#2 }",
+      slot: "Req C 从 free 池捞回 #0,#1 · 仅算 slot=[20, 21]",
+      warn: false,
+      explain: "虽然刚才已经没有活跃请求，但 #0,#1 还没被别人覆盖！allocate(C) 查表命中后直接把 #0,#1 从 free_block_ids 中移除并恢复 ref=1——零重算跳过 8 个前缀 token！"
+    },
+    {
+      title: "Step F · Req D 在开头塞了 1 个时间戳 [999, 20, 30, 40 | 50, 60, 70, 80 | 77, 66]",
+      blocks: [
+        {id:0,st:"active",ref:1,h:"h0",tok:"10,20,30,40"},
+        {id:1,st:"active",ref:1,h:"h1",tok:"50,60,70,80"},
+        {id:2,st:"warm",ref:0,h:"h2",tok:"90,91,92,93"},
+        {id:3,st:"empty",ref:0,h:"",tok:""},
+        {id:4,st:"miss",ref:1,h:"—",tok:"77,66,·,·"},
+        {id:5,st:"active",ref:1,h:"—",tok:"77,66,·,·"},
+        {id:6,st:"miss",ref:1,h:"h0'",tok:"999,20,30,40"},
+        {id:7,st:"miss",ref:1,h:"h1'",tok:"50,60,70,80"}
+      ],
+      seqs: [
+        {name:"Req C",table:[0,1,5],cached:"8/10",color:"var(--fig-good)"},
+        {name:"Req D",table:[6,7,4],cached:"0/10 雪崩!",color:"var(--fig-bad)"}
+      ],
+      free: "[2, 3]",
+      hashes: "{ h0→#0, h1→#1, h2→#2, h0'→#6, h1'→#7 }",
+      slot: "Req D 必须重算全部 10 tok · slot=[24..31, 16, 17]",
+      warn: true,
+      explain: "线上最惨痛的坑：仅仅第 0 个 token 变成时间戳 999，h0' 未命中导致 cache_miss=True；哪怕块 1 [50,60,70,80] 一字未改，也因为前文变了而 0 命中，一口气吃掉 3 块新显存 #6,#7,#4！"
+    }
+  ];
+
+  let cur = 0;
+  const svg = document.getElementById("bm-svg");
+  const titleEl = document.getElementById("bm-title");
+  const freeEl = document.getElementById("bm-free");
+  const hashEl = document.getElementById("bm-hash");
+  const slotEl = document.getElementById("bm-slot");
+  const expEl = document.getElementById("bm-explain");
+  const btns = Array.from(document.querySelectorAll("#bm-step-btns .bm-btn"));
+
+  function styleOf(st){
+    if(st==="shared") return {fill:"var(--fig-good)",op:"0.24",stroke:"var(--fig-good)",lbl:"共享 ref=2",txt:"var(--fig-good)"};
+    if(st==="active") return {fill:"var(--fig-a)",op:"0.16",stroke:"var(--fig-a)",lbl:"活跃 ref=1",txt:"var(--fig-a)"};
+    if(st==="warm")   return {fill:"var(--fig-c)",op:"0.15",stroke:"var(--fig-c)",lbl:"空闲·热缓存",txt:"var(--fig-c)"};
+    if(st==="miss")   return {fill:"var(--fig-bad)",op:"0.16",stroke:"var(--fig-bad)",lbl:"未命中新分",txt:"var(--fig-bad)"};
+    return {fill:"var(--fig-surface)",op:"1",stroke:"var(--fig-line)",lbl:"空闲 empty",txt:"var(--fig-muted)"};
+  }
+
+  function render(){
+    const s = STEPS[cur];
+    titleEl.textContent = s.title;
+    freeEl.textContent = s.free;
+    hashEl.textContent = s.hashes;
+    slotEl.textContent = s.slot;
+    expEl.textContent = s.explain;
+    expEl.className = s.warn ? "bm-explain warn" : "bm-explain";
+    btns.forEach((b,i)=>b.classList.toggle("on", i===cur));
+
+    let out = '<text x="14" y="18" font-size="11.5" font-weight="600" fill="var(--fig-muted)">GPU 物理块池 blocks[0..7]（每块容量 4 token）</text>';
+    // 图例
+    out += '<g font-size="10">'
+      + '<rect x="330" y="7" width="10" height="10" rx="2" fill="var(--fig-a)" opacity="0.5"/><text x="344" y="16" fill="var(--fig-muted)">活跃</text>'
+      + '<rect x="380" y="7" width="10" height="10" rx="2" fill="var(--fig-good)" opacity="0.65"/><text x="394" y="16" fill="var(--fig-muted)">共享(ref≥2)</text>'
+      + '<rect x="466" y="7" width="10" height="10" rx="2" fill="var(--fig-c)" opacity="0.5"/><text x="480" y="16" fill="var(--fig-muted)">空闲热块(可复活)</text>'
+      + '<rect x="576" y="7" width="10" height="10" rx="2" fill="var(--fig-bad)" opacity="0.55"/><text x="590" y="16" fill="var(--fig-muted)">未命中新分</text>'
+      + '</g>';
+
+    // 8 个物理块（2 行 × 4 列）
+    s.blocks.forEach((b, idx)=>{
+      const col = idx % 4, row = Math.floor(idx / 4);
+      const x = 14 + col * 174, y = 28 + row * 68;
+      const st = styleOf(b.st);
+      const dash = b.st === "warm" ? ' stroke-dasharray="4 3"' : '';
+      out += '<g>'
+        + '<rect x="'+x+'" y="'+y+'" width="164" height="58" rx="7" fill="'+st.fill+'" opacity="'+st.op+'" stroke="'+st.stroke+'" stroke-width="1.5"'+dash+'/>'
+        + '<text x="'+(x+9)+'" y="'+(y+17)+'" font-size="11.5" font-weight="600" fill="var(--fig-ink)">#'+b.id+'</text>'
+        + '<text x="'+(x+34)+'" y="'+(y+17)+'" font-size="10" fill="'+st.txt+'">'+st.lbl+'</text>'
+        + (b.h ? '<text x="'+(x+155)+'" y="'+(y+17)+'" text-anchor="end" font-size="10" font-weight="600" fill="var(--fig-ink)">'+b.h+'</text>' : '')
+        + '<text x="'+(x+9)+'" y="'+(y+37)+'" font-size="10.5" fill="var(--fig-ink)">'+(b.tok ? '['+b.tok+']' : '— 空闲槽位 —')+'</text>'
+        + '<text x="'+(x+9)+'" y="'+(y+51)+'" font-size="10" fill="var(--fig-muted)">slots '+(b.id*4)+'–'+(b.id*4+3)+'</text>'
+        + '</g>';
+    });
+
+    // 底部活跃序列页表
+    out += '<line x1="14" y1="170" x2="706" y2="170" stroke="var(--fig-line)" stroke-width="1"/>';
+    out += '<text x="14" y="188" font-size="11" font-weight="600" fill="var(--fig-muted)">活跃 Sequence.block_table（逻辑块 → 物理块）</text>';
+    if(s.seqs.length === 0){
+      out += '<text x="14" y="214" font-size="11.5" fill="var(--fig-muted)">（当前无运行中的 Sequence）</text>';
+    } else {
+      s.seqs.forEach((sq, i)=>{
+        const y = 196 + i * 22;
+        const tbl = sq.table.map((bid, li)=> 'L'+li+'→#'+bid).join('   ');
+        out += '<rect x="14" y="'+y+'" width="66" height="18" rx="4" fill="'+sq.color+'" opacity="0.2"/>'
+          + '<text x="47" y="'+(y+13)+'" text-anchor="middle" font-size="10.5" font-weight="600" fill="'+sq.color+'">'+sq.name+'</text>'
+          + '<text x="92" y="'+(y+13)+'" font-size="11" fill="var(--fig-ink)">block_table = ['+sq.table.join(', ')+']   ('+tbl+')</text>'
+          + '<text x="704" y="'+(y+13)+'" text-anchor="end" font-size="10.5" font-weight="600" fill="'+sq.color+'">'+sq.cached+'</text>';
+      });
+    }
+    svg.innerHTML = out;
+  }
+
+  btns.forEach((b,i)=>b.addEventListener("click",()=>{ cur=i; render(); }));
+  document.getElementById("bm-prev").addEventListener("click",()=>{ cur=(cur-1+STEPS.length)%STEPS.length; render(); });
+  document.getElementById("bm-next").addEventListener("click",()=>{ cur=(cur+1)%STEPS.length; render(); });
+  render();
+})();
+</script>
 </body>
 </html>

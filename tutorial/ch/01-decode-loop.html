@@ -13,44 +13,42 @@
 <main class="chapter wrap" data-ch="01">
 
 <header class="ch-head">
-  <p class="ch-kicker">第 01 章</p>
+  <p class="ch-kicker">第 01 章 · nano_infer v0 → v1</p>
   <h1>一次生成里到底发生了什么</h1>
-  <p class="ch-question">本章回答：模型生成 100 个 token，这 100 步为什么不一样快？</p>
+  <p class="ch-question">从 12 行朴素生成循环出发：亲手加上 KV cache 让它快 3 倍，再看清为什么第 1 个字永远比后面贵得多。</p>
 </header>
 
-<section class="s-basis" id="s-basis">
-  <h2>本章依据</h2>
-  <ul>
-    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fllm-inference-basics%2Fhow-does-llm-inference-work.md">Handbook · 推理是怎么跑的</a> —— 两阶段的划分跟随它</li>
-    <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=The%20Basics%20of%20Transformer%20Inference">Scaling Book · Transformer 推理基础</a> —— 定量部分的推导方式</li>
-    <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Ftransformers.md&amp;sec=Transformer%20Accounting">Scaling Book · Transformer 算账</a> —— FLOPs 与参数量的关系</li>
-    <li><a href="../../papers/03-serving-scheduling/distserve-pd-disaggregation.pdf#page=3">DistServe §2.1（p.3）</a> —— 两阶段的瓶颈差异，以及<b>prefill 的工作量是超线性的</b>这条本章原先写错的论断</li>
-  </ul>
-  <p class="basis-note">本章有 <b>2</b> 处 <code>[判断]</code>，均已标出。</p>
-</section>
-
-<section class="s-scene" id="s-scene">
-  <h2>第一个 token 为什么那么贵</h2>
-  <p>给模型一段 500 字的提示词，让它写一段回答。你在每一步打个时间戳，会看到这样的分布：</p>
-  <div class="calc">
-    第 1 个 token： <b>180 ms</b><br>
-    第 2 个 token： 20 ms<br>
-    第 3 个 token： 20 ms<br>
-    …<br>
-    第 100 个 token： 21 ms
+<div class="scoreboard">
+  <h3>本章升级目标 · nano_infer 记分牌</h3>
+  <div class="sb-grid">
+    <div class="sb-cell"><span class="lbl">起点（v0 朴素循环）</span><b>417.8 ms</b>（每步越走越慢）</div>
+    <div class="sb-cell"><span class="lbl">终点（v1 + KV cache）</span><b>133.8 ms</b> <span class="delta">↓ 3.12×</span></div>
+    <div class="sb-cell"><span class="lbl">正确性红线</span><b>allclose &amp; token 完全一致</b></div>
+    <div class="sb-cell"><span class="lbl">配套单文件实验</span><b>labs/ch01_decode_loop.py</b></div>
   </div>
-  <p>第一个比后面的贵了<b>九倍</b>。而且这不是预热、不是抖动——重跑多少次都这样。<a class="mk mk-judge">[判断]</a> 具体倍数取决于提示词长度和你的卡（这组数字是示意，不是实测），但「第一个明显更贵、后面几乎一样」这个形状是普适的：
-  第一步<b>算力吃紧</b>、后面每一步<b>带宽吃紧</b>，是两种不同的瓶颈 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fllm-inference-basics%2Fhow-does-llm-inference-work.md&amp;sec=The%20two%20phases">[源 Handbook · 推理是怎么跑的 §两个阶段]</a>。
-  <b>500 这个长度也不是随手挑的</b>——DistServe 正好给了同一量级的参照：
-  13B 模型做一条 <b>512 token</b> 序列的 prefill，就足以让一张 A100 接近算力受限 <a class="mk mk-src" href="../../papers/03-serving-scheduling/distserve-pd-disaggregation.pdf#page=3">[源 DistServe §2.1 p.3]</a>。</p>
-  <p>更奇怪的是后半段：从第 2 个到第 100 个，耗时几乎不变。按直觉，模型要考虑的上下文越来越长，应该越来越慢才对。</p>
-  <p>这两件事——<b>第一步为什么贵</b>、<b>后面为什么不变慢</b>——解释清楚了，这一章就没白读。</p>
-</section>
+</div>
 
-<section class="s-mech" id="s-mech">
-  <h2>生成是一个循环</h2>
+<!-- ══ ① 撞墙（Run & Break / OSTEP Crux） ══ -->
+<section class="s-scene" id="s-scene">
+  <h2>先写一个最直觉的生成循环，然后看它撞墙</h2>
 
-  <p>模型一次只产出一个 token。产出之后，把它接到输入末尾，再跑一次，产出下一个——这个过程叫<b>自回归</b>：用 T₀…Tₙ₋₁ 生成 Tₙ，再用 T₀…Tₙ 生成 Tₙ₊₁，一直转到<b>撞上长度上限、生成了停止词、或者吐出结束符</b>为止 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fllm-inference-basics%2Fhow-does-llm-inference-work.md&amp;sec=Decode">[源 Handbook · 推理是怎么跑的 §Decode]</a>。</p>
+  <p>如果你刚学完 Transformer，要写一个让模型续写 160 个 <a class="concept" href="F-concepts.html#c-token-logits" title="不懂 token / logits？点此 60 秒看懂">token</a> 的循环，最自然的写法大概长这样——每次从 <a class="concept" href="F-concepts.html#c-token-logits" title="logits 是模型吐出的原始打分，不是概率"><code>logits</code></a> 里挑出 1 个新 token，把它拼回输入末尾，再喂给模型跑下一轮<sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fllm-inference-basics%2Fhow-does-llm-inference-work.md&amp;sec=Decode" title="Handbook · 推理是怎么跑的 §Decode">[1]</a></sup>：</p>
+
+  <pre><code>@torch.no_grad()
+def generate_naive(model, prompt, n_new):
+    idx = prompt.clone()                     # 初始形状: (1, 32)
+    for _ in range(n_new):
+        logits, _ = model(idx)               # 每次都把整个 idx 从头算一遍
+        next_tok = logits[:, -1, :].argmax(dim=-1, keepdim=True)
+        idx = torch.cat([idx, next_tok], dim=1)
+    return idx</code></pre>
+
+  <p>把它直接跑起来（在项目根目录运行 <code>python tutorial/labs/ch01_decode_loop.py</code>，普通 CPU 3 秒跑完，不需要下载任何大模型）。以下是 5.77M 小模型在 CPU 上的真实输出：</p>
+
+  <div class="term">v0 朴素循环（提示词 32 -> 生成 160 token）：
+  总耗时 417.8 ms | 前20步中位 1.55 ms -> 中段中位 2.99 ms -> 末20步中位 3.44 ms</div>
+
+  <p>盯住那三个数字：<b>1.55 ms → 2.99 ms → 3.44 ms</b>。每多生成一个字，单步耗时都在往上涨，生成 N 个字的总计算量按 <b>N²</b> 爆炸。</p>
 
   <figure class="fig" id="fig-01-1">
   <svg viewBox="0 0 720 230" role="img" aria-label="自回归生成循环：每一步把上一步的输出接回输入">
@@ -83,47 +81,26 @@
   </figcaption>
   </figure>
 
+  <div class="crux">
+    <span class="k">核心难题（The Crux）</span>
+    <p>第 100 步时，模型确实需要回头看前面 99 个 token 才能做决定——但我们真的必须把前面 99 个 token <b>重新算一遍</b>吗？把重复计算砍掉之后，每一步的时间又会变成什么形状？</p>
+  </div>
+</section>
+
+<!-- ══ ② 微观直觉 + ③ 动手造出来（3Blue1Brown + Karpathy） ══ -->
+<section class="s-mech" id="s-mech">
+  <h2>先拿 4 个 token 看穿真相，再用 6 行代码修掉它</h2>
+
+  <p>别急着背术语，先做个 3 行代码的小实验：把长度为 3 的序列 <code>[10, 42, 7]</code> 和追加了一个词的长度 4 序列 <code>[10, 42, 7, 99]</code> 分别送进模型，把注意力层里前 3 个位置的 K、V 向量相减：</p>
+
+  <div class="term">=== [实验 1] 微观验证：追加第 4 个 token 后，前 3 个 token 的 K/V 变了吗？ ===
+  seq3 = [10, 42, 7]      -> 第 0 层 K 形状: (1, 4, 3, 64)
+  seq4 = [10, 42, 7, 99]  -> 第 0 层 K 形状: (1, 4, 4, 64)
+  所有层前 3 个 token 的最大误差:  max|ΔK| = 1.91e-06,  max|ΔV| = 1.55e-06</div>
+
+  <p><b>误差是 <code>10⁻⁶</code>（纯浮点累加顺序差异），本质上是 0。</b>原因就藏在<a class="concept" href="F-concepts.html#c-causal-mask" title="点此看 4×4 互动矩阵，60 秒看懂因果掩码">因果掩码（causal mask）</a>里：第 1、2、3 个 token 永远不允许偷看第 4 个 token，所以无论后面新来了多少个词，它们在每一层算出来的 <b>K 和 V 永远纹丝不动</b>。</p>
+
   <figure class="fig" id="fig-01-2">
-  <svg viewBox="0 0 720 240" role="img" aria-label="一次 decode 步内部：读权重、读缓存、计算、追加缓存、吐出一个 token">
-    <defs><marker id="ah-01-2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
-      <path d="M0,0 L10,5 L0,10 z" fill="var(--fig-muted)"/></marker></defs>
-
-    <rect x="24" y="44" width="124" height="104" rx="9" fill="var(--fig-surface)" stroke="var(--fig-a)" stroke-width="2"/>
-    <text x="86" y="70" text-anchor="middle" font-size="13" fill="var(--fig-a)">显存</text>
-    <rect x="38" y="82" width="96" height="26" rx="5" fill="var(--fig-a)" opacity="0.35"/>
-    <text x="86" y="100" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)">权重 14 GB</text>
-    <rect x="38" y="114" width="96" height="22" rx="5" fill="var(--fig-b)" opacity="0.35"/>
-    <text x="86" y="130" text-anchor="middle" font-size="11" fill="var(--fig-ink)">已有缓存</text>
-
-    <rect x="266" y="54" width="150" height="84" rx="9" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1.5"/>
-    <text x="341" y="82" text-anchor="middle" font-size="13" fill="var(--fig-ink)">计算单元</text>
-    <text x="341" y="104" text-anchor="middle" font-size="11" fill="var(--fig-muted)">只算 1 个 token</text>
-    <text x="341" y="124" text-anchor="middle" font-size="11" fill="var(--fig-bad)">大部分时间在等</text>
-
-    <rect x="536" y="64" width="160" height="64" rx="9" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1.5"/>
-    <text x="616" y="90" text-anchor="middle" font-size="13" fill="var(--fig-ink)">输出 1 个 token</text>
-    <text x="616" y="112" text-anchor="middle" font-size="11" fill="var(--fig-muted)">并把它的 K/V 追加回缓存</text>
-
-    <line x1="150" y1="88" x2="260" y2="88" stroke="var(--fig-a)" stroke-width="3" marker-end="url(#ah-01-2)"/>
-    <text x="205" y="78" text-anchor="middle" font-size="11" fill="var(--fig-a)">整套权重</text>
-    <line x1="150" y1="122" x2="260" y2="110" stroke="var(--fig-b)" stroke-width="2" marker-end="url(#ah-01-2)"/>
-    <text x="205" y="140" text-anchor="middle" font-size="11" fill="var(--fig-b)">历史缓存</text>
-    <line x1="418" y1="96" x2="530" y2="96" stroke="var(--fig-muted)" stroke-width="2" marker-end="url(#ah-01-2)"/>
-
-    <path d="M616,128 L616,176 L86,176 L86,150" fill="none" stroke="var(--fig-b)" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#ah-01-2)"/>
-    <text x="350" y="194" text-anchor="middle" font-size="11.5" fill="var(--fig-b)">缓存每步长大一点</text>
-
-    <text x="360" y="224" text-anchor="middle" font-size="12.5" fill="var(--fig-c)">注意粗箭头：每吐一个字，整套权重都要完整走一趟</text>
-  </svg>
-  <figcaption>
-    <b>图 1-2</b> 一次 decode 步内部的数据流动
-    <span class="fig-read">这张图在说：这一步真正的开销是那根粗箭头——为了一个 token 搬运整套权重。</span>
-  </figcaption>
-  </figure>
-
-  <p>这里就有了第一个问题。第 50 步时，模型要「看」前面 549 个 token 才能决定第 550 个该是什么。如果每一步都从头算一遍这 549 个 token，计算量会随步数平方增长。</p>
-
-  <figure class="fig" id="fig-01-3">
   <svg viewBox="0 0 720 260" role="img" aria-label="不做缓存时每一步都要重算之前所有 token，形成三角形的重复计算">
     <text x="30" y="26" font-size="13" fill="var(--fig-muted)">如果每步都重算：</text>
     <g>
@@ -151,15 +128,60 @@
     <text x="30" y="236" font-size="12" fill="var(--fig-ink)">生成 n 个 token，红色总量正比于 n²，蓝色只正比于 n</text>
   </svg>
   <figcaption>
-    <b>图 1-3</b> 不做缓存时的重复计算
+    <b>图 1-2</b> 不做缓存时的重复计算
     <span class="fig-read">这张图在说：每一步重算全部历史是平方级的浪费，而真正新增的工作只有一个 token。</span>
   </figcaption>
   </figure>
 
-  <p>解决办法很直接：<b>把每个 token 算出来的中间结果存下来，下一步直接取用</b>。存的是注意力机制需要的两组向量，习惯上叫 K 和 V，存它们的那块显存就叫 KV cache。它不是 decode 阶段才出现的——<b>prefill 走每一层的时候就在为每个 token 建这份缓存</b>，decode 只是接着往后追加 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fllm-inference-basics%2Fhow-does-llm-inference-work.md&amp;sec=Prefill">[源 Handbook · 推理是怎么跑的 §Prefill]</a>。</p>
-  <p class="basis-note">这笔交易的代价要记在账上：缓存省掉了重复计算，但<b>它随生成长度一起长</b>，而且<b>即使权重已经装进卡里，KV cache 照样能成为服务的瓶颈</b> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fllm-inference-basics%2Fhow-does-llm-inference-work.md&amp;sec=Decode">[源 Handbook · 推理是怎么跑的 §Decode]</a>。第 3 章把这句话算成具体的条数，第 10 章讲怎么管。</p>
+  <h3>动手改造：在注意力层里加 6 行代码</h3>
 
-  <figure class="fig" id="fig-01-4">
+  <p>既然历史 K、V 永远不变，那我们把它们存下来（这就是 <b><a class="concept" href="F-concepts.html#c-kv-cache" title="K 和 V 到底是谁？点此看张量形状与体积计算">KV cache</a></b>），之后每一步只把<b>最新那 1 个 token</b> 喂进模型算它的 <code>q, k, v</code>，再拼到历史后面即可。核心改动就在 <code>CausalSelfAttention.forward</code> 里的绿底这几行：</p>
+
+  <pre><code>def forward(self, x, kv_cache=None):
+    B, T, C = x.shape
+    q, k, v = self.c_attn(x).split(C, dim=-1)
+    q = q.view(B, T, self.n_head, self.head_dim).transpose(1, 2)
+    k = k.view(B, T, self.n_head, self.head_dim).transpose(1, 2)
+    v = v.view(B, T, self.n_head, self.head_dim).transpose(1, 2)
+<span class="code-add">    if kv_cache is not None:                       # ★ 复用历史 K/V，只拼接新 token
+        k_prev, v_prev = kv_cache
+        k = torch.cat([k_prev, k], dim=2)
+        v = torch.cat([v_prev, v], dim=2)
+    new_cache = (k, v)</span>
+    att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(self.head_dim))
+    if T &gt; 1:                                      # 只有一次算多个 token 时才需要因果掩码
+        mask = torch.ones(T, k.size(2), device=x.device, dtype=torch.bool).tril(k.size(2) - T)
+        att = att.masked_fill(~mask, float("-inf"))
+    y = (F.softmax(att, dim=-1) @ v).transpose(1, 2).contiguous().view(B, T, C)
+    return self.c_proj(y), new_cache</code></pre>
+
+  <p>这样一来，外层的生成函数自然裂成了<b>两段完全不同的代码</b>——第一步一次性喂进整段提示词（<b><a class="concept" href="F-concepts.html#c-prefill-decode" title="Prefill 和 Decode 到底怎么分？点此 60 秒看懂">Prefill 预填充</a></b>）建好缓存，后面的循环每次只喂 1 个 token（<b><a class="concept" href="F-concepts.html#c-prefill-decode" title="Prefill 和 Decode 到底怎么分？点此 60 秒看懂">Decode 逐字生成</a></b>）<sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fllm-inference-basics%2Fhow-does-llm-inference-work.md&amp;sec=Prefill" title="Handbook · 推理是怎么跑的 §Prefill">[2]</a></sup>：</p>
+
+  <pre><code>@torch.no_grad()
+def generate_cached(model, prompt, n_new):
+    # ① Prefill（只发生一次）：一次性处理整段 prompt，建好全部层的 KV cache
+    logits, past_kv = model(prompt, past_kv=None)
+    next_tok = logits[:, -1, :].argmax(dim=-1, keepdim=True)
+    out = [prompt, next_tok]
+
+    # ② Decode（重复 n_new - 1 次）：每次只喂 1 个新 token！
+    for _ in range(n_new - 1):
+        logits, past_kv = model(next_tok, past_kv=past_kv)
+        next_tok = logits[:, -1, :].argmax(dim=-1, keepdim=True)
+        out.append(next_tok)
+    return torch.cat(out, dim=1)</code></pre>
+
+  <p>重跑同一组输入，先验正确性、再看记分牌：</p>
+
+  <div class="term">=== [实验 2] v0 朴素循环 vs v1 加 KV cache（提示词 32 -> 生成 160 token） ===
+  正确性校验: token 完全一致=True, logits 最大误差=7.15e-07（纯浮点累加顺序误差）
+  v0 朴素循环: 总耗时   417.8 ms | 前20步中位  1.55 ms -> 中段中位  2.99 ms -> 末20步中位  3.44 ms
+  v1 KV cache: 总耗时   133.8 ms | 第1步(Prefill)  1.28 ms | 前20步Decode中位  0.65 ms -> 末20步Decode中位  0.84 ms
+  提速: 3.12x | 代价: 额外占用 KV cache = 1.49 MB（缓存 191 token，最后一个输出不再回喂）</div>
+
+  <p><b>两个信号同时出现：</b>输出逐字完全一致、总耗时立砍 <b>3.12 倍</b>；但同时，我们多付出了 <b>1.49 MB 的显存/内存</b> 来存 <code>past_kv</code>，而且它每步线性长大——长对话最终会撞上显存上限（第 3 章算红线、第 10 章管碎片）<sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fllm-inference-basics%2Fhow-does-llm-inference-work.md&amp;sec=Decode" title="Handbook · 推理是怎么跑的 §Decode">[1]</a></sup>：</p>
+
+  <figure class="fig" id="fig-01-3">
   <svg viewBox="0 0 720 282" role="img" aria-label="缓存占用随生成步数线性增长，而每步新增量固定">
     <line x1="70" y1="215" x2="680" y2="215" stroke="var(--fig-line)" stroke-width="1.5"/>
     <line x1="70" y1="36" x2="70" y2="215" stroke="var(--fig-line)" stroke-width="1.5"/>
@@ -189,14 +211,28 @@
     <text x="375" y="270" text-anchor="middle" font-size="11.5" fill="var(--fig-c)">所以生成越长，离上限越近——第 3 章会算这条红线在哪</text>
   </svg>
   <figcaption>
-    <b>图 1-4</b> 缓存随生成步数增长
+    <b>图 1-3</b> 缓存随生成步数增长
     <span class="fig-read">这张图在说：省下重复计算的代价是占用持续变大，长对话最终会撞上显存的天花板。</span>
   </figcaption>
   </figure>
 
-  <p>于是生成被劈成了<b>两个阶段</b>，它们做的事完全不同 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fllm-inference-basics%2Fhow-does-llm-inference-work.md&amp;sec=The%20two%20phases">[源 Handbook · 推理是怎么跑的 §两个阶段]</a>：</p>
+  <h3>等等——一个反直觉的新现象冒出来了</h3>
 
-  <figure class="fig" id="fig-01-5">
+  <p>继续跑脚本里的实验 3：把提示词长度从 128 一路翻倍到 1024，分别记下<b>第 1 步（Prefill）</b>和<b>后续每步（Decode）</b>的耗时：</p>
+
+  <div class="term">=== [实验 3] 提示词长度翻倍：观察 Prefill（第1步）vs Decode（后续步） ===
+       提示词长度 P |   第1步 Prefill (ms) |       相对前档倍数 |     后续 Decode 中位 (ms)
+  ------------------------------------------------------------------------
+           128 |               2.35 |            — |                  0.77
+           256 |               5.98 |        2.55x |                  0.81
+           512 |              10.98 |        1.84x |                  0.88
+          1024 |              27.36 |        2.49x |                  1.81</div>
+
+  <p><b>看 <code>P = 512</code> 这一行</b>：第 1 步花了 <b>10.98 ms</b>，后面每一步只要 <b>0.88 ms</b>——第一步贵了整整 <b>12.5 倍</b>！把 <code>P</code> 从 128 加到 512（翻 4 倍），Decode 几乎不动（<code>0.77 → 0.88 ms</code>），Prefill 却一路狂飙，到 1024 时单次翻倍耗时涨了 <b>2.49×</b>（超过 2 倍，因为注意力的 <i>O</i>(<i>P</i>²) 项开始发力）<sup><a class="fn" href="../../papers/03-serving-scheduling/distserve-pd-disaggregation.pdf#page=3" title="DistServe §2.1 p.3">[3]</a></sup>。</p>
+
+  <p>为什么同一套模型、同一份权重，第 1 步和后面每一步会像两个完全不同的物种？画成数据流一目了然<sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fllm-inference-basics%2Fhow-does-llm-inference-work.md&amp;sec=The%20two%20phases" title="Handbook · 推理是怎么跑的 §两个阶段">[4]</a></sup>：</p>
+
+  <figure class="fig" id="fig-01-4">
   <div class="fig-scroll">
   <svg viewBox="0 0 720 300" role="img" aria-label="prefill 一次处理整段提示词，decode 每次只处理一个 token">
     <rect x="30" y="40" width="300" height="200" rx="10" fill="var(--fig-surface)" stroke="var(--fig-a)" stroke-width="2"/>
@@ -232,59 +268,86 @@
   </svg>
   </div>
   <figcaption>
-    <b>图 1-5</b> prefill 与 decode
+    <b>图 1-4</b> prefill 与 decode
     <span class="fig-read">这张图在说：两个阶段读的权重一样多，但干的活差 500 倍——这就是第一个 token 更贵、后面每个都便宜的原因。</span>
   </figcaption>
   </figure>
 
+  <figure class="fig" id="fig-01-5">
+  <svg viewBox="0 0 720 240" role="img" aria-label="一次 decode 步内部：读权重、读缓存、计算、追加缓存、吐出一个 token">
+    <defs><marker id="ah-01-5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="var(--fig-muted)"/></marker></defs>
+
+    <rect x="24" y="44" width="124" height="104" rx="9" fill="var(--fig-surface)" stroke="var(--fig-a)" stroke-width="2"/>
+    <text x="86" y="70" text-anchor="middle" font-size="13" fill="var(--fig-a)">显存</text>
+    <rect x="38" y="82" width="96" height="26" rx="5" fill="var(--fig-a)" opacity="0.35"/>
+    <text x="86" y="100" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)">权重 14 GB</text>
+    <rect x="38" y="114" width="96" height="22" rx="5" fill="var(--fig-b)" opacity="0.35"/>
+    <text x="86" y="130" text-anchor="middle" font-size="11" fill="var(--fig-ink)">已有缓存</text>
+
+    <rect x="266" y="54" width="150" height="84" rx="9" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <text x="341" y="82" text-anchor="middle" font-size="13" fill="var(--fig-ink)">计算单元</text>
+    <text x="341" y="104" text-anchor="middle" font-size="11" fill="var(--fig-muted)">只算 1 个 token</text>
+    <text x="341" y="124" text-anchor="middle" font-size="11" fill="var(--fig-bad)">大部分时间在等</text>
+
+    <rect x="536" y="64" width="160" height="64" rx="9" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1.5"/>
+    <text x="616" y="90" text-anchor="middle" font-size="13" fill="var(--fig-ink)">输出 1 个 token</text>
+    <text x="616" y="112" text-anchor="middle" font-size="11" fill="var(--fig-muted)">并把它的 K/V 追加回缓存</text>
+
+    <line x1="150" y1="88" x2="260" y2="88" stroke="var(--fig-a)" stroke-width="3" marker-end="url(#ah-01-5)"/>
+    <text x="205" y="78" text-anchor="middle" font-size="11" fill="var(--fig-a)">整套权重</text>
+    <line x1="150" y1="122" x2="260" y2="110" stroke="var(--fig-b)" stroke-width="2" marker-end="url(#ah-01-5)"/>
+    <text x="205" y="140" text-anchor="middle" font-size="11" fill="var(--fig-b)">历史缓存</text>
+    <line x1="418" y1="96" x2="530" y2="96" stroke="var(--fig-muted)" stroke-width="2" marker-end="url(#ah-01-5)"/>
+
+    <path d="M616,128 L616,176 L86,176 L86,150" fill="none" stroke="var(--fig-b)" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#ah-01-5)"/>
+    <text x="350" y="194" text-anchor="middle" font-size="11.5" fill="var(--fig-b)">缓存每步长大一点</text>
+
+    <text x="360" y="224" text-anchor="middle" font-size="12.5" fill="var(--fig-c)">注意粗箭头：每吐一个字，整套权重都要完整走一趟</text>
+  </svg>
+  <figcaption>
+    <b>图 1-5</b> 一次 decode 步内部的数据流动
+    <span class="fig-read">这张图在说：这一步真正的开销是那根粗箭头——为了一个 token 搬运整套权重。</span>
+  </figcaption>
+  </figure>
+
   <aside class="misconception">
-    <h3>常见误解</h3>
-    <p><b>很多人以为</b>第一个 token 慢是因为「模型在思考」或者有什么启动开销。<b>其实</b>它慢是因为<b>这一步的工作量本来就是后面每一步的几百倍</b>——它要为整段提示词建立缓存。<b>因为</b>提示词有多长，prefill 就要处理多少个 token，而 decode 每次只处理一个。提示词越长，第一个 token 越慢，<b>这是随长度增长的关系，不是常数开销</b>。</p>
-    <p><b>而且比线性更陡。</b>很容易顺手写成「线性关系」——本章原先就是这么写的，<b>那不准确</b>。论文的措辞是 prefill 的计算量<b>超线性地</b>随并行处理的 token 数增长 <a class="mk mk-src" href="../../papers/03-serving-scheduling/distserve-pd-disaggregation.pdf#page=3">[源 DistServe §2.1 p.3]</a>：各层的矩阵乘是线性的那一部分，而<b>注意力那部分是平方的</b>（就是上面图里「如果每步都重算」那个三角形）。在几百 token 的量级上线性项占绝对主导，所以提示词翻倍、首字耗时也<b>接近</b>翻倍；但<b>提示词越长，平方项的占比越大</b>，超出的那一截会越来越明显。</p>
-    <p><b>很多人以为</b>上下文变长，decode 会明显变慢。<b>其实</b>在几千 token 这个量级上，decode 几乎不变慢。<b>因为</b>每一步的主要开销是<b>把整套模型权重从显存搬一遍</b>，这个量和上下文长度无关——论文把这件事说得更绝：<b>不管输入有多少个 token，都要把权重和中间状态从 HBM 搬到 SRAM，这个过程在各种输入规模下是一样的</b> <a class="mk mk-src" href="../../papers/03-serving-scheduling/distserve-pd-disaggregation.pdf#page=3">[源 DistServe §2.1 p.3]</a>。读缓存的开销确实随长度增长，但在权重面前长期是小头——直到上下文长到一定程度才会翻盘，那是第 10 章的事。</p>
-    <p>反过来说也成立，而且这是全章最值得记住的一句：<b>decode 每步只处理一个新 token，却要承担和 prefill 差不多的 I/O 量，所以它受制于显存带宽</b> <a class="mk mk-src" href="../../papers/03-serving-scheduling/distserve-pd-disaggregation.pdf#page=3">[源 DistServe §2.1 p.3]</a>。手册的说法是同一件事的另一面：decode 比 prefill 更<b>受内存限制</b>，因为它要反复把权重和不断变大的 KV cache 读进来 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fllm-inference-basics%2Fhow-does-llm-inference-work.md&amp;sec=Decode">[源 Handbook · 推理是怎么跑的 §Decode]</a>。</p>
+    <h3>顺手戳破两个直觉陷阱</h3>
+    <p><b>一、为什么 <code>P = 1024</code> 时上面表格里的 Decode 也从 0.88 ms 涨到了 1.81 ms？</b>因为我们实验里的小模型权重只有 22 MB，1024 token 的 KV cache 已经长到 ~8 MB，开始和权重平起平坐了。换成真实 7B FP16 模型（权重 <b>14 GB</b>），几千 token 的 KV cache 在权重面前仍是小头，所以 Decode 耗时在很长一段区间内几乎平稳——直到上下文极长才会翻盘（第 10 章）。</p>
+    <p><b>二、首字耗时不是「随提示词线性」，而是超线性。</b>线性层矩阵乘正比于 <i>P</i>，而注意力分数矩阵正比于 <i>P</i>²<sup><a class="fn" href="../../papers/03-serving-scheduling/distserve-pd-disaggregation.pdf#page=3" title="DistServe §2.1 p.3">[3]</a></sup>。几百 token 时线性项主导，翻倍接近 2×；提示词越长，平方项占比越大，你在实验 3 里看到的 <code>2.49×</code> 正是它在露头。</p>
   </aside>
 </section>
 
+<!-- ══ ④ 定量：把终端直觉写成两行算术 ══ -->
 <section class="s-quant" id="s-quant">
-  <h2>算一遍：两个阶段差多少</h2>
+  <h2>把刚才的现象放大到真实 7B 模型：差整整 500 倍</h2>
 
-  <p>用「每读一字节权重，能干多少次运算」来比较这两个阶段。这个比值在第 2 章会正式命名，这里先用它的朴素形式。</p>
-
-  <p>一个 70 亿参数的模型，FP16 权重：</p>
+  <p>拿生产里最常见的 <b>70 亿参数 <a class="concept" href="F-concepts.html#c-precision" title="FP16/BF16/INT4 比特布局对照">FP16</a> 模型</b> 算一笔账，只问一个数：<b><a class="concept" href="F-concepts.html#c-flops-intensity" title="什么是 FLOP、FLOPS 与算术强度？点此看 2×3 矩阵手算">每从显存读 1 字节权重，能干多少次浮点运算？</a></b></p>
 
   <div class="calc">
-    每跑一遍要读的权重 = 7×10⁹ 参数 × 2 字节 = <b>14 GB</b> <a class="mk mk-calc">[算]</a><br>
-    每个 token 的计算量 ≈ 2 × 参数量 = 2 × 7×10⁹ = <b>14 GFLOP</b> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Ftransformers.md&amp;sec=Transformer%20Accounting">[源]</a>
+    每跑一遍要搬的权重 = 7×10⁹ 参数 × 2 字节 = <b>14 GB</b> <a class="mk mk-calc">[算]</a><br>
+    每个 token 的计算量 ≈ 2 × 参数量 = <b>14 GFLOP</b>（每参数一次乘加）<sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Ftransformers.md&amp;sec=Transformer%20Accounting" title="Scaling Book · Transformer Accounting">[5]</a></sup>
   </div>
 
-  <p>那个「2 ×」来自矩阵乘里每个参数要做一次乘法和一次加法。把它代进两个阶段：</p>
+  <p>把两个阶段分别代进去：</p>
 
   <div class="calc">
     <b>decode</b>（一次 1 个 token）<br>
-    　读 14 GB，算 14 GFLOP　→　<b>1 FLOP / 字节</b> <a class="mk mk-calc">[算]</a><br><br>
+    　搬 14 GB，算 14 GFLOP　→　<b>1 FLOP / 字节</b> <a class="mk mk-calc">[算]</a><br><br>
     <b>prefill</b>（一次 500 个 token）<br>
-    　读 14 GB，算 500 × 14 GFLOP = 7000 GFLOP　→　<b>500 FLOP / 字节</b> <a class="mk mk-calc">[算]</a>
+    　搬 14 GB，算 500 × 14 = 7000 GFLOP　→　<b>500 FLOP / 字节</b> <a class="mk mk-calc">[算]</a>
   </div>
 
-  <p>差了整整 <b>500 倍</b>，而这个倍数就等于提示词长度。</p>
+  <p><b>整整差了 500 倍</b>——倍数就等于提示词长度。这就是为什么一个 500 字请求的真实耗时常常长得像「第 1 个 token <b>180 ms</b>，后面每个 <b>20 ms</b>」<a class="mk mk-judge">[判断]</a>：工作量差 500 倍，耗时只差 9 倍（DistServe 测得 13B 模型在 A100 上做 512 token prefill 就已逼近算力上限<sup><a class="fn" href="../../papers/03-serving-scheduling/distserve-pd-disaggregation.pdf#page=3" title="DistServe §2.1 p.3">[3]</a></sup>），中间那个巨大的剪刀差，全都是 <b>Decode 阶段算力空转浪费掉的时间</b>。</p>
 
-  <p>这意味着两个阶段撞上的是<b>完全不同的墙</b>。decode 每读一个字节只干一次运算——卡的算力几乎全闲着，时间都花在搬数据上。prefill 每读一个字节干 500 次运算——这时候才轮到算力吃紧。</p>
-
-  <p>现在回头看开头那组数字：第一个 token 180 ms、后面每个 20 ms。<b>比值 9 倍，而提示词有 500 个 token。</b>为什么不是 500 倍？因为 prefill 虽然工作量是 500 倍，但它干得「划算」——算力被喂饱了，而 decode 的算力大多在空转。<b>工作量差 500 倍，耗时只差 9 倍，差额就是 decode 浪费掉的那部分。</b></p>
-
-  <p class="verify"><b>验证点：</b>自己测一遍每步耗时，然后<b>把提示词长度翻倍</b>再测。
-  第一个 token 的耗时应该<b>略多于翻倍</b>——线性项让它翻倍，注意力的平方项让它再多出一点
-  <a class="mk mk-src" href="../../papers/03-serving-scheduling/distserve-pd-disaggregation.pdf#page=3">[源 DistServe §2.1 p.3]</a>；
-  而后面每个 token 的耗时应该几乎不动。
-  <b>把提示词再翻一倍、翻两倍，那「多出来的一点」应该越来越明显</b>，这就是超线性的样子。
-  如果后者也明显变了，说明你的上下文已经长到缓存读取不再是小头——记下那个长度，第 10 章会用到。</p>
+  <p class="verify"><b>验证点：</b>在本地运行 <code>ch01_decode_loop.py</code>（或 GPU 上的 vLLM），把提示词长度从 256 → 512 → 1024 连续翻倍：第 1 个 token 耗时应呈现<b>超过 2× 的超线性增长</b>，而真实大模型下后续 Decode 间隔应基本平稳。如果对不上，检查是否误开了前缀缓存（第 10 章）或 KV cache 体积已逼近权重。</p>
 </section>
 
+<!-- ══ ⑤ 权衡与失效边界（保留本教程最强杀手锏） ══ -->
 <section class="s-tradeoff" id="s-tradeoff">
-  <h2>两个阶段想要的东西相反</h2>
+  <h2>为什么这个发现会主导后面整本书？</h2>
 
-  <p>这个差异会一路贯穿到后面所有章节，因为<b>优化手段对两个阶段往往是反向的</b>。拿最常用的那个手段——<b>加大批量</b>——来看：两个阶段的算术强度都会随批大小上升，但只有 decode 能从中换到速度，因为<b>只有它还在屋顶之下</b>。</p>
+  <p>因为两个阶段撞上的是<b>完全相反的墙</b>——最经典的例子是<b>加大批量（Batching）</b>：</p>
 
   <figure class="fig" id="fig-01-6">
   <svg viewBox="0 0 720 340" role="img" aria-label="双对数坐标下，decode 的算术强度等于批大小、沿直线上升并在批约 115 处追上屋顶拐点，而 prefill 从批 1 起就已在拐点之上">
@@ -344,97 +407,59 @@
   </figcaption>
   </figure>
 
-  <p class="basis-note"><b>这张图这一轮重画过，原因值得写出来。</b>原先它把 prefill 画成一条
-  <b>水平线</b>（「本来就高，加批几乎没变化」），而纵轴写的是算术强度——
-  <b>这两件事对不上</b>：一批 B 条 500-token 的提示词，权重还是只读一遍，算的 token 变成 500×B，
-  所以 prefill 的<b>强度也是随批线性上升的</b>，并不水平。
-  原图想表达的是「加批对 prefill 没好处」，那是对的，但<b>理由不是强度不变，而是它早就越过屋顶了</b>。
-  另外原图的两根轴都是<b>没有标注的非线性刻度</b>（纵轴上 1→32 占 84 px，而 128→500 只占 74 px），
-  decode 那条曲线的几个点也落不到自己的刻度上（批 32 处画在了强度 80 的位置）。
-  现在两根轴都是明确标注的对数刻度，decode 那条线由 <code>强度 = 批大小</code> 直接画出 <a class="mk mk-calc">[算]</a>，
-  和第 2、3 章的拐点 115 严丝合缝。</p>
-
-  <p>由此引出后面几章的主线：</p>
-  <ul>
-    <li><b>既然 decode 在浪费算力</b>，就想办法让它一次多干点活 —— 第 9 章的批处理</li>
-    <li><b>既然缓存决定了能同时服务几个人</b>，就想办法把它管好 —— 第 3 章和第 10 章</li>
-    <li><b>既然两个阶段要的东西相反</b>，干脆把它们拆到不同机器上 —— 第 12 章的分离部署</li>
-  </ul>
+  <p>接下来 <code>nano_infer</code> 的演进路线也就锁死了：decode 浪费算力 → <b>第 9 章加连续批处理</b>；KV cache 吃光显存 → <b>第 3 / 10 章算容量与分页管理</b>；两阶段共置互相打断<sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fllm-inference-basics%2Fhow-does-llm-inference-work.md&amp;sec=Collocating" title="Handbook · 推理是怎么跑的 §两阶段共置">[6]</a></sup> → <b>第 12 章拆开做 PD 分离</b>。</p>
 </section>
 
 <section class="s-limits" id="s-limits">
-  <h2>什么时候这个划分不重要</h2>
+  <h2>什么时候“两阶段划分”反而不重要？</h2>
   <ul>
-    <li><b>提示词很短、输出很长</b>（比如给一个词让它写长文）。prefill 占比小到可以忽略，整个服务就是个纯 decode 系统，针对 prefill 的优化全都白做</li>
-    <li><b>提示词很长、只要一个 token</b>（分类、打分、重排这类任务）。几乎全是 prefill，decode 只有一步——这时该优化的是吞吐而不是逐字延迟，第 9 章那些逐字调度手段意义不大</li>
-    <li><b>嵌入模型</b>。根本没有 decode 阶段，只有一遍前向。本章后半段对它不成立</li>
-    <li><b>批量离线任务</b>。没人盯着首字出现，prefill 慢一点无所谓，可以为吞吐牺牲它 <a class="mk mk-judge">[判断]</a></li>
+    <li><b>极短提示词 + 长输出</b>（给一句话写长文）：Prefill 占比微乎其微，整个服务几乎纯 Decode，花精力优化 Prefill 白做工。</li>
+    <li><b>长提示词 + 单 token 输出</b>（分类、打分、重排）：Decode 只有 1 步，本质是纯 Prefill，第 9 章的逐字调度与第 11 章的投机解码都用不上。</li>
+    <li><b>嵌入模型（Embedding）</b>：根本没有自回归 Decode，只有一遍前向。</li>
+    <li><b>离线批处理</b>：没人盯着首字出现，Prefill 慢一点无所谓，优先拉满吞吐即可 <a class="mk mk-judge">[判断]</a>。</li>
   </ul>
-  <p>换句话说：<b>prefill 和 decode 的比例由你的业务决定</b>，而这个比例决定了哪些优化对你有用。手册列「推理为什么慢」时把这两头分得很清楚：<b>逐个生成限制了并行度</b>（decode 这一侧），而<b>输入越长 prefill 耗时越久</b>（prefill 那一侧）<a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fllm-inference-basics%2Fhow-does-llm-inference-work.md&amp;sec=Why%20is%20LLM%20inference%20slow">[源 Handbook · 推理是怎么跑的 §为什么慢]</a>。开始调优之前，先量一量自己的真实负载里这两段各占多少。</p>
-  <p>还有一件事本章只点到为止：真实服务里<b>两个阶段通常挤在同一张卡上</b>，而它们<b>没法真正并行</b>——GPU 在做算力吃紧的 prefill 时，decode 只能等着，于是逐字延迟被拉长；反过来也一样 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fllm-inference-basics%2Fhow-does-llm-inference-work.md&amp;sec=Collocating">[源 Handbook · 推理是怎么跑的 §两阶段共置]</a>。这就是第 9 章要调度、第 12 章要干脆把它们拆开的理由。</p>
+  <p>调优前第一件事永远是先量清楚你业务里的 <b>Prefill / Decode 占比</b><sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fllm-inference-basics%2Fhow-does-llm-inference-work.md&amp;sec=Why%20is%20LLM%20inference%20slow" title="Handbook · 推理是怎么跑的 §为什么慢">[7]</a></sup>。</p>
 </section>
 
+<!-- ══ ⑥ 动手挑战（CPU 3秒轨 + GPU 工业轨） ══ -->
 <section class="s-lab" id="s-lab">
-  <h2>动手：把每一步的耗时打出来</h2>
+  <h2>动手：把 v0 → v1 亲自跑通，再做 3 个小实验</h2>
   <div class="lab-meta">
-    <span class="plat">本地或 Colab</span><span>16 GB 显存起</span><span>约 40 分钟</span>
+    <span class="plat">轨 A：任意电脑 CPU 3 秒跑通</span><span>轨 B：GPU + vLLM 验证</span><span>约 30 分钟</span>
   </div>
-  <p>动手前先过一遍 <a href="E-cloud-setup.html">附录 E · 云环境搭建</a>——选卡、建 pod、参数默认值的核对状态都在那里。</p>
 
   <div class="track">
-    <h3>纯算轨 <em>先做这个</em></h3>
-    <p>用你要跑的模型参数，算出三个数，写下来：</p>
+    <h3>轨 A · 白盒手搓（零门槛，现在就能跑） <em>推荐先做</em></h3>
+    <pre><code># 1. 在项目根目录直接运行完整对照实验
+python tutorial/labs/ch01_decode_loop.py
+
+# 2. 有 GPU 时切 medium 模型（~85M FP16），观察更明显的显存带宽墙
+python tutorial/labs/ch01_decode_loop.py --size medium --prompt 256 --gen 128</code></pre>
+    <p><b>3 个 Karpathy 式动手练习</b>（直接改 <code>tutorial/labs/ch01_decode_loop.py</code>）：</p>
     <ol>
-      <li>跑一遍要读多少字节权重（参数量 × 每参数字节数）</li>
-      <li>decode 一步的「每字节运算次数」</li>
-      <li>prefill 阶段的同一个比值（上一条乘以提示词长度）</li>
+      <li><b>动手写一遍</b>：把 <code>CausalSelfAttention.forward</code> 里那 6 行绿底代码删掉自己重写，直到输出 <code>token 完全一致=True</code> 且误差 &lt; <code>1e-5</code>。</li>
+      <li><b>把坑踩出来</b>：故意把 <code>TinyGPT.forward</code> 里的 <code>past_len</code> 改成写死 <code>0</code>（忘记加位置偏移），看 <code>max_logit_diff</code> 瞬间爆成多大——这是手写 KV cache 排名第一的真实 bug。</li>
+      <li><b>手算 KV 体积</b>：根据脚本参数（<code>n_layer=4, n_head=4, head_dim=64, float32</code>）手算 191 个已缓存 token（<code>32 + 159</code>，最后一个输出不再回喂）应占多少 MB，核对脚本打印出的 <code>1.49 MB</code>（<code>2 × 4 × 4 × 64 × 4 × 191 ÷ 1024²</code>）。</li>
     </ol>
-    <p><b>然后预测</b>：第一个 token 和后续 token 的耗时比会是多少？写下你的预测再往下做。</p>
   </div>
 
   <div class="track">
-    <h3>有卡轨 <em>验证</em></h3>
-    <p>环境见 <a href="../read.html?src=tutorial%2FCLOUD.md">CLOUD.md</a>。用流式接口逐 token 打时间戳：</p>
+    <h3>轨 B · 工业引擎对照（有 GPU 时验证 7B 真实尺度）</h3>
+    <p>环境见 <a href="E-cloud-setup.html">附录 E · 云环境搭建</a>。启动 vLLM，用流式时间戳验证真实大模型上的 9× 首字差距与平稳逐字间隔：</p>
     <pre><code>vllm serve &lt;模型&gt; --max-model-len 2048
 
-# 另一个终端，用流式请求并记录每个 chunk 的到达时间
-# 关键是那个时间戳：裸 curl -N 只会把字刷出来，你看不出「每个字隔了多久」，
-# 而这一节要观察的正是那个间隔。ts 来自 moreutils；没装的话用下面那段 while 循环。
+# 另一终端（moreutils 的 ts -s 打印距请求发起的秒数）
 curl -N -s http://localhost:8000/v1/completions \
   -H "Content-Type: application/json" \
-  -d '{"model":"&lt;模型&gt;","prompt":"&lt;约 500 token 的提示词&gt;",
-       "max_tokens":100,"stream":true}' \
-  | ts -s '%.s'       # -s 打印的是**距开始多久**，不加 -s 会打成 Unix 纪元秒
-
-# 没装 moreutils 就用这段。注意 prev 要在循环**之前**用请求发出的时刻初始化，
-# 否则第一行会被 [ -n "$prev" ] 判空跳过——而第一个 chunk 正是 TTFT，
-# 恰恰是下面那句要你记录的东西：
-#   prev=$(date +%s%3N); t0=$prev
-#   ...同样的 curl... | while IFS= read -r line; do \
-#       now=$(date +%s%3N); \
-#       echo "+$((now-prev)) ms   (累计 $((now-t0)) ms)"; \
-#       prev=$now; done
-# 第一行打出来的「累计」就是首字延迟。</code></pre>
-    <p>记录两件事：<b>首个 chunk 的到达时间</b>，以及<b>后续 chunk 之间的间隔</b>。然后把提示词长度翻倍，再测一次。</p>
+  -d '{"model":"&lt;模型&gt;","prompt":"&lt;约 500 token 提示词&gt;","max_tokens":100,"stream":true}' \
+  | ts -s '%.s'</code></pre>
+    <p>没有 <code>ts</code> 时用 <code>prev=$(date +%s%3N); t0=$prev</code> 配合 <code>while IFS= read -r line</code> 打印每行增量与累计毫秒，把提示词翻倍重测一次。</p>
   </div>
-
-  <p class="verify"><b>验证点：</b>提示词翻倍后，首 token 耗时应<b>略多于</b>翻倍（超线性，见上），后续 token 间隔应几乎不变。<b>这条对不上，本章的模型就是错的</b>——要么你的提示词命中了缓存（第 10 章的前缀缓存），要么批里混进了别人的请求，要么上下文已长到缓存读取成了主导。三种都值得查。</p>
 </section>
 
-<section class="s-source" id="s-source">
-  <h2>想深入的话</h2>
-  <ul>
-    <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=The%20Basics%20of%20Transformer%20Inference">Scaling Book · Transformer 推理基础</a>
-      <span class="why">同一套推导的完整版，含每一层的拆解</span></li>
-    <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Ftransformers.md&amp;sec=Global%20FLOPs%20and%20Params%20Calculation">Scaling Book · FLOPs 与参数量</a>
-      <span class="why">「2 × 参数量」这个估算是怎么来的，以及什么时候它不准</span></li>
-    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fllm-inference-basics%2Fhow-does-llm-inference-work.md">Handbook · 推理是怎么跑的</a>
-      <span class="why">工程视角的同一件事，不带推导</span></li>
-  </ul>
-</section>
-
+<!-- ══ ⑦ 费曼闭环 ══ -->
 <section class="s-feynman" id="s-feynman">
-  <h2>讲给别人听</h2>
+  <h2>关掉代码，讲给别人听</h2>
   <p style="color:var(--muted);font-size:.92rem">写够字数才会解锁参考解释。</p>
 
   <div class="fey" data-fey="01-1" data-min="120">
@@ -453,10 +478,9 @@ curl -N -s http://localhost:8000/v1/completions \
     <textarea placeholder="三问都要给出倍数和理由，然后用本章的算式核对。"></textarea>
     <div class="fey-bar"><span class="fey-count">0 / 80 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
     <div class="fey-ref" hidden>
-      <p>(a) <b>略多于 4 倍。</b>线性项（各个矩阵乘）正好 4 倍，但注意力那部分是<b>平方</b>的，所以总量超过 4 倍——提示词越长，超出的那一截越明显。<b>写「正好 4 倍」要扣分</b>，本章开头的「本章依据」和前面的验证点都强调了这是超线性。</p>
-      <p>(b) <b>几乎不变。</b>decode 每步的主要开销是读整套权重，和上下文长度无关。读缓存的量确实涨了 4 倍，但它在权重面前仍是小头。</p>
-      <p>(c) <b>远小于 4 倍。</b>按开头那组数字：原来是 180 + 99×20 ≈ 2160 ms，现在 prefill 略多于 720（取 780）＋ 99×20 ≈ 2760 ms，<b>只涨了约 1.28 倍</b>。(a) 那点超线性在这里几乎看不见——被 decode 的 1980 ms 淹掉了。</p>
-      <p>容易错的是 (c)：人会下意识把「输入变 4 倍」理解成「整体变慢 4 倍」。实际上输出越长，prefill 那部分越被摊薄——<b>这也是为什么长输出的场景几乎不用管 prefill 优化</b>。</p>
+      <p>(a) <b>略多于 4 倍。</b>线性项（各个矩阵乘）正好 4 倍，但注意力那部分是<b>平方</b>的，所以总量超过 4 倍——提示词越长，超出的那一截越明显。</p>
+      <p>(b) <b>几乎不变。</b>真实大模型下，decode 每步的主要开销是读整套权重，和上下文长度无关；读缓存的量虽然涨了 4 倍，但在权重面前仍是小头。</p>
+      <p>(c) <b>远小于 4 倍。</b>按 180 + 99×20 ≈ 2160 ms 算，现在 prefill 略多于 720（取 780）＋ 99×20 ≈ 2760 ms，<b>只涨了约 1.28 倍</b>。输出越长，prefill 占比越被摊薄。</p>
     </div>
   </div>
 
@@ -465,16 +489,45 @@ curl -N -s http://localhost:8000/v1/completions \
     <textarea placeholder="能说出一个技术什么时候不该用，才算真懂它。"></textarea>
     <div class="fey-bar"><span class="fey-count">0 / 80 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
     <div class="fey-ref" hidden>
-      <p>第一，他的负载几乎全是 prefill，decode 只有几步。聊天配置里那些针对逐字生成的优化——逐字调度、投机解码之类——在他这里几乎没有作用面，调了也看不到收益。</p>
-      <p>第二，聊天配置会为了压低逐字延迟而限制批大小。他的用户等的是一个分数，不是逐字蹦出来的流；他应该把批开大换吞吐，首字延迟对他没有意义。</p>
-      <p>还可以说：他该监控的指标也不一样——聊天看 TTFT 和逐字间隔，他只需要看端到端耗时和每条的成本。照搬配置的同时往往会照搬监控，然后盯着一组对自己毫无意义的数字。</p>
+      <p>第一，他的负载几乎全是 prefill，decode 只有几步。聊天配置里针对逐字生成的优化（逐字调度、投机解码等）在他这里几乎没有作用面。</p>
+      <p>第二，聊天配置会为了压低逐字延迟而限制批大小；他的用户等的是一个分数而不是流式输出，应该把批开大换吞吐。</p>
+      <p>第三，监控指标也不同：他该盯端到端耗时与每条成本，而不是 TTFT 与逐字间隔。</p>
     </div>
   </div>
 </section>
 
+<!-- ══ 延伸阅读 + 折叠考据区（Diátaxis 分层） ══ -->
+<section class="s-source" id="s-source">
+  <h2>想深入的话</h2>
+  <ul>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=The%20Basics%20of%20Transformer%20Inference">Scaling Book · Transformer 推理基础</a>
+      <span class="why">同一套推导的完整版，含每一层的拆解</span></li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Ftransformers.md&amp;sec=Global%20FLOPs%20and%20Params%20Calculation">Scaling Book · FLOPs 与参数量</a>
+      <span class="why">「2 × 参数量」这个估算是怎么来的，以及什么时候它不准</span></li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fllm-inference-basics%2Fhow-does-llm-inference-work.md">Handbook · 推理是怎么跑的</a>
+      <span class="why">工程视角的同一件事，不带推导</span></li>
+  </ul>
+</section>
+
+<details class="ref-drawer">
+  <summary>本章考据与出处索引（4 份原始资料 · 2 处 [判断]）</summary>
+  <div class="ref-inner">
+    <section class="s-basis" id="s-basis">
+      <h2>本章依据</h2>
+      <ul>
+        <li>[1][2][4][6][7] <a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fllm-inference-basics%2Fhow-does-llm-inference-work.md">Handbook · 推理是怎么跑的</a> —— Prefill/Decode 两阶段划分与共置干扰</li>
+        <li>[3] <a href="../../papers/03-serving-scheduling/distserve-pd-disaggregation.pdf#page=3">DistServe §2.1（p.3）</a> —— 两阶段瓶颈差异与 Prefill 超线性计算量</li>
+        <li>[5] <a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Ftransformers.md&amp;sec=Transformer%20Accounting">Scaling Book · Transformer 算账</a> —— 2 × 参数量 FLOPs 估算</li>
+        <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=The%20Basics%20of%20Transformer%20Inference">Scaling Book · Transformer 推理基础</a> —— 定量推导方式</li>
+      </ul>
+      <p class="basis-note">本章有 <b>2</b> 处 <code>[判断]</code>，正文已标出；实测数字均来自本地 <code>tutorial/labs/ch01_decode_loop.py</code> 实跑结果。</p>
+    </section>
+  </div>
+</details>
+
 <section class="ch-next">
-  <h2>下一章</h2>
-  <p>本章用「每读一字节权重干多少次运算」这个比值分开了两个阶段，但还没说清楚：这个比值到底多大才算够？第 2 章给它一个名字和一张图，<b>从此所有优化手段都可以放在同一张图上比较</b>。</p>
+  <h2>下一章 · nano_infer v1 → 屋顶线定位</h2>
+  <p>刚才我们用 6 行代码把 <code>v0</code> 提速了 3 倍，也算出了 1 FLOP/字节 vs 500 FLOP/字节。但「多少 FLOP/字节才算喂饱你的 GPU」？第 2 章直接把你的显卡搬上屋顶线，测出属于你自己机器的那道硬拐点。</p>
 </section>
 
 </main>
@@ -483,5 +536,6 @@ curl -N -s http://localhost:8000/v1/completions \
 <script src="../app/tutorial.js"></script>
 <script src="../app/md.js"></script>
 <script src="../app/excerpt.js"></script>
+<script src="../app/code-hl.js"></script>
 </body>
 </html>
