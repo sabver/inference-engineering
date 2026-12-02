@@ -86,7 +86,7 @@
 <header class="ch-head">
   <p class="ch-kicker">附录 F · 核心概念微教程</p>
   <h1>读教程卡住的专业概念，60 秒看穿</h1>
-  <p class="ch-question">附录 A 给你 1 句话查词典；这一页用「3–4 个具体数字 + 一张图 + 摸得着的小实验」，把推理工程里最容易劝退的 10 个硬核概念真正讲透。</p>
+  <p class="ch-question">附录 A 给你 1 句话查词典；这一页用「3–4 个具体数字 + 一张图 + 摸得着的小实验」，把推理工程里最容易劝退的 15 个硬核概念真正讲透。</p>
 </header>
 
 <div class="mm-banner">
@@ -101,9 +101,9 @@
 
 <div class="c-bar">
   <input type="search" id="cq" placeholder="搜概念名或关键词（如 mask、logits、FLOP、FP16、p99…）" autocomplete="off">
-  <button type="button" class="c-pill on" data-g="all">全部 12 个</button>
+  <button type="button" class="c-pill on" data-g="all">全部 15 个</button>
   <button type="button" class="c-pill" data-g="ch1">Ch01 入门必通 (5)</button>
-  <button type="button" class="c-pill" data-g="hw">硬件与结构 (3)</button>
+  <button type="button" class="c-pill" data-g="hw">硬件与 Kernel (6)</button>
   <button type="button" class="c-pill" data-g="sys">指标与系统 (4)</button>
   <a id="back-link" class="c-pill" style="display:none;text-decoration:none" href="01-decode-loop.html">← 返回刚才读的章</a>
 </div>
@@ -810,11 +810,166 @@
   </div>
 </article>
 
+<!-- ══════════ 13. SM、Warp 与访存合并 ══════════ -->
+<article class="c-card" id="c-sm-warp" data-g="hw" data-kw="SM warp block grid coalescing occupancy 占用率 扇区 Tensor Core CUDA Core">
+  <div class="c-top">
+    <h2>13. SM、Warp 与访存合并 <span class="en">SM / Warp / Coalescing</span></h2>
+    <span class="c-badge">Ch05 · Ch06</span>
+  </div>
+
+  <div class="c-step">
+    <span class="c-step-k">① 一句大白话</span>
+    <p class="c-intuition">GPU 是几十个独立车间（<b>SM</b>）拼起来的；每个车间按 <b>32 条线程一队（Warp）</b>齐步走，向显存要数据时按 <b>32 字节整箱（扇区）</b>搬货——32 人紧挨着拿只需要搬 4 箱，跳着拿就得搬 32 箱（浪费 87.5% 带宽）。</p>
+  </div>
+
+  <div class="c-step">
+    <span class="c-step-k">② 看懂 SM 结构与 Warp 访存合并（32 线程各读 4B = 共需 128B）</span>
+    <div class="c-svg">
+      <svg viewBox="0 0 640 206" role="img" aria-label="SM 内部子分区结构与 Warp 连续访存 4 扇区对比跨步访存 32 扇区">
+        <rect x="10" y="10" width="234" height="156" rx="8" fill="var(--fig-surface)" stroke="var(--fig-a)" stroke-width="1.5"/>
+        <text x="127" y="30" text-anchor="middle" font-size="11.5" font-weight="600" fill="var(--fig-a)">1 个 SM（H100 共 132 个）</text>
+        <rect x="22" y="42" width="210" height="28" rx="5" fill="var(--fig-c)" opacity="0.25"/>
+        <text x="127" y="60" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">Tensor Core ×4（矩阵乘主战力）</text>
+        <rect x="22" y="76" width="210" height="26" rx="5" fill="var(--fig-muted)" opacity="0.2"/>
+        <text x="127" y="93" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">CUDA Core ×128（标量 / exp）</text>
+        <rect x="22" y="108" width="102" height="26" rx="5" fill="var(--fig-good)" opacity="0.28"/>
+        <text x="73" y="125" text-anchor="middle" font-size="10" fill="var(--fig-ink)">寄存器 256KB</text>
+        <rect x="130" y="108" width="102" height="26" rx="5" fill="var(--fig-b)" opacity="0.25"/>
+        <text x="181" y="125" text-anchor="middle" font-size="10" fill="var(--fig-ink)">SRAM 256KB</text>
+        <text x="127" y="154" text-anchor="middle" font-size="10" fill="var(--fig-muted)">H100: Tensor Core 990 vs CUDA 66 TF</text>
+
+        <rect x="262" y="10" width="368" height="156" rx="8" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1.3"/>
+        <text x="276" y="30" font-size="11.5" font-weight="600" fill="var(--fig-good)">✓ 连续合并读（Coalesced）：4 个 32B 扇区 = 128B（100% 有效）</text>
+        <rect x="276" y="40" width="82" height="22" rx="3" fill="var(--fig-good)" opacity="0.5"/>
+        <rect x="362" y="40" width="82" height="22" rx="3" fill="var(--fig-good)" opacity="0.5"/>
+        <rect x="448" y="40" width="82" height="22" rx="3" fill="var(--fig-good)" opacity="0.5"/>
+        <rect x="534" y="40" width="82" height="22" rx="3" fill="var(--fig-good)" opacity="0.5"/>
+        <text x="446" y="55" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">32 条线程紧挨着排满这 4 箱，一字节都不浪费</text>
+
+        <text x="276" y="92" font-size="11.5" font-weight="600" fill="var(--fig-bad)">✗ 大跨步读（Strided）：32 个 32B 扇区 = 1024B（仅 12.5% 有效！）</text>
+        <rect x="276" y="102" width="340" height="22" rx="3" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1.2"/>
+        <rect x="278" y="104" width="10" height="18" rx="1" fill="var(--fig-bad)" opacity="0.7"/>
+        <rect x="320" y="104" width="10" height="18" rx="1" fill="var(--fig-bad)" opacity="0.7"/>
+        <rect x="362" y="104" width="10" height="18" rx="1" fill="var(--fig-bad)" opacity="0.7"/>
+        <rect x="404" y="104" width="10" height="18" rx="1" fill="var(--fig-bad)" opacity="0.7"/>
+        <rect x="446" y="104" width="10" height="18" rx="1" fill="var(--fig-bad)" opacity="0.7"/>
+        <rect x="488" y="104" width="10" height="18" rx="1" fill="var(--fig-bad)" opacity="0.7"/>
+        <rect x="530" y="104" width="10" height="18" rx="1" fill="var(--fig-bad)" opacity="0.7"/>
+        <rect x="572" y="104" width="10" height="18" rx="1" fill="var(--fig-bad)" opacity="0.7"/>
+        <text x="276" y="142" font-size="10.5" fill="var(--fig-muted)">每箱 32B 只拿走 4B，其余 28B 白搬一趟 → 有效带宽暴跌 8×</text>
+
+        <text x="320" y="192" text-anchor="middle" font-size="11.5" fill="var(--fig-c)">占用率（Occupancy）= SM 活跃 Warp ÷ 上限；寄存器用越多驻留越少，但不是越高越好</text>
+      </svg>
+    </div>
+  </div>
+
+  <div class="c-pitfall">
+    <b>新人最常搞混：</b>把规格表上 CUDA Core 的 FP32 算力当成 Tensor Core 算力（例如 RTX 4070 的 29.15 vs 58.2 TFLOPS），或者以为「占用率 100% 一定最快」——FlashAttention 就是故意降低占用率换把数据留在片上 SRAM。
+  </div>
+
+  <div class="c-foot">
+    <span>深入阅读：<a href="05-gpu-model.html">第 05 章 · GPU 心智模型</a> · <a href="06-kernels.html">第 06 章 · kernel 与融合</a></span>
+    <a href="06-kernels.html#s-quant">回到 Ch06 →</a>
+  </div>
+</article>
+
+<!-- ══════════ 14. Kernel 融合 ══════════ -->
+<article class="c-card" id="c-fusion" data-g="hw" data-kw="kernel fusion 融合 torch.compile Triton 寄存器 搬运 5S 3S">
+  <div class="c-top">
+    <h2>14. Kernel 融合 <span class="en">Kernel Fusion</span></h2>
+    <span class="c-badge">Ch06 · Ch07</span>
+  </div>
+
+  <div class="c-step">
+    <span class="c-step-k">① 一句大白话</span>
+    <p class="c-intuition">融合<b>没有少做哪怕一次算术</b>——它只是把两道紧挨着的工序焊成 1 个 kernel，让中间半成品留在 <b>1 周期的寄存器</b>里，不再来回跑 <b>400+ 周期的 HBM 显存</b>。</p>
+  </div>
+
+  <div class="c-step">
+    <span class="c-step-k">② 为什么 <code>silu(x) * gate</code> 提速天花板是 1.67× 而不是 2×？</span>
+    <div class="c-svg">
+      <svg viewBox="0 0 640 162" role="img" aria-label="Kernel 融合将 silu(x)*gate 的显存搬运从 5S 降为 3S，省掉中间半成品的 2S">
+        <text x="14" y="22" font-size="11.5" font-weight="600" fill="var(--fig-bad)">未融合（2 个 kernel · 搬 5S）：</text>
+        <rect x="14" y="32" width="110" height="28" rx="4" fill="var(--fig-a)" opacity="0.3"/>
+        <text x="69" y="50" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">读 x (1S)</text>
+        <rect x="128" y="32" width="110" height="28" rx="4" fill="var(--fig-bad)" opacity="0.35"/>
+        <text x="183" y="50" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">写 tmp (1S)</text>
+        <rect x="242" y="32" width="110" height="28" rx="4" fill="var(--fig-bad)" opacity="0.35"/>
+        <text x="297" y="50" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">读 tmp (1S)</text>
+        <rect x="356" y="32" width="110" height="28" rx="4" fill="var(--fig-a)" opacity="0.3"/>
+        <text x="411" y="50" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">读 gate (1S)</text>
+        <rect x="470" y="32" width="110" height="28" rx="4" fill="var(--fig-a)" opacity="0.3"/>
+        <text x="525" y="50" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">写 y (1S)</text>
+
+        <text x="14" y="88" font-size="11.5" font-weight="600" fill="var(--fig-good)">融合后（1 个 kernel · 搬 3S）：</text>
+        <rect x="14" y="98" width="110" height="28" rx="4" fill="var(--fig-a)" opacity="0.3"/>
+        <text x="69" y="116" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">读 x (1S)</text>
+        <rect x="128" y="98" width="224" height="28" rx="4" fill="var(--fig-good)" opacity="0.18" stroke="var(--fig-good)" stroke-width="1.3" stroke-dasharray="4 3"/>
+        <text x="240" y="116" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--fig-good)">tmp 留在寄存器 · 省掉 2S!</text>
+        <rect x="356" y="98" width="110" height="28" rx="4" fill="var(--fig-a)" opacity="0.3"/>
+        <text x="411" y="116" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">读 gate (1S)</text>
+        <rect x="470" y="98" width="110" height="28" rx="4" fill="var(--fig-a)" opacity="0.3"/>
+        <text x="525" y="116" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">写 y (1S)</text>
+
+        <text x="320" y="150" text-anchor="middle" font-size="11.5" fill="var(--fig-c)">输入 x、gate 和输出 y 共 3S 永远省不掉 → 5S ÷ 3S = 1.67×（链越长，融合越赚）</text>
+      </svg>
+    </div>
+  </div>
+
+  <div class="c-pitfall">
+    <b>新人最常搞混：</b>以为「2 个 kernel 合成 1 个就能快 2 倍」；或者给已经受算力限制的大矩阵乘做融合——融合只救带宽受限算子，且先试零成本的 <code>torch.compile</code>，别一上来手写 CUDA。
+  </div>
+
+  <div class="c-foot">
+    <span>深入阅读：<a href="06-kernels.html">第 06 章 · kernel 与融合</a></span>
+    <a href="06-kernels.html#s-scene">回到 Ch06 →</a>
+  </div>
+</article>
+
+<!-- ══════════ 15. Online Softmax 与 FlashAttention ══════════ -->
+<article class="c-card" id="c-flash-attn" data-g="hw" data-kw="FlashAttention online softmax tiling 分块 SRAM 重计算 N^2 精确注意力">
+  <div class="c-top">
+    <h2>15. Online Softmax 与分块注意力 <span class="en">Online Softmax / FlashAttention</span></h2>
+    <span class="c-badge">Ch07 核心</span>
+  </div>
+
+  <div class="c-step">
+    <span class="c-step-k">① 一句大白话</span>
+    <p class="c-intuition">普通 Softmax 必须先把整行 N 个分数全造出来找最大值，导致 N×N 矩阵塞爆显存；<b>Online Softmax 一块一块读，每次遇到更大的数，就乘一个比例因子 <code>exp(m<sub>旧</sub> − m<sub>新</sub>)</code> 把之前的累计和一键修正</b>——结果数学上零误差，N×N 方阵彻底消失。</p>
+  </div>
+
+  <div class="c-step">
+    <span class="c-step-k">② 亲手单步走一遍：6 个数 <code>[1.0, 2.0 | 4.0, 0.5 | 3.0, 1.0]</code> 分 3 块算 Softmax</span>
+    <div class="mini-play">
+      <div class="mp-h">同步 Ch07 实验 2（点击步骤观察旧累计量 d 如何被实时缩放修正）</div>
+      <div class="mask-btns" id="os-btns">
+        <button type="button" class="mask-btn on" data-s="0">第 1 块 [1.0, 2.0]</button>
+        <button type="button" class="mask-btn" data-s="1">第 2 块 [4.0, 0.5] ★遇到更大值</button>
+        <button type="button" class="mask-btn" data-s="2">第 3 块 [3.0, 1.0]</button>
+        <button type="button" class="mask-btn" data-s="3">对比常规整行 Softmax</button>
+      </div>
+      <div class="c-svg" style="margin:.35rem 0">
+        <svg id="os-svg" viewBox="0 0 640 156" role="img" aria-label="Online Softmax 分三块递推并实时缩放旧累计量的可视化图"></svg>
+      </div>
+      <p class="mask-note" id="os-note"></p>
+    </div>
+  </div>
+
+  <div class="c-pitfall">
+    <b>新人最常搞混：</b>以为 FlashAttention 是「近似算法」或者「把计算量从 O(N²) 降到了 O(N)」。<b>两个都错！</b>它是<b>数学精确</b>的（<code>max|Δout| ≈ 2e-7</code>），且<b>FLOPs 仍然是 O(N²d)</b>——它把<b>额外显存</b>从 O(N²) 压到 O(N)，把 HBM 搬运砍掉一个数量级。
+  </div>
+
+  <div class="c-foot">
+    <span>深入阅读：<a href="07-attention.html">第 07 章 · 注意力的演化</a> · <code>labs/ch07_mini_flashattention.py</code></span>
+    <a href="07-attention.html#s-mech">回到 Ch07 →</a>
+  </div>
+</article>
+
 </div><!-- /#cards -->
 
 <section class="ch-next">
   <h2>想要查全书 342 个完整词条？</h2>
-  <p>本页聚焦最容易卡住新人的 12 个核心概念可视化微教程；如果需要按字母检索全书与原书所有术语的一句话速查，请前往 <a href="A-glossary.html">附录 A · 双语术语表</a>。</p>
+  <p>本页聚焦最容易卡住新人的 15 个核心概念可视化微教程；如果需要按字母检索全书与原书所有术语的一句话速查，请前往 <a href="A-glossary.html">附录 A · 双语术语表</a>。</p>
 </section>
 
 </main>
@@ -1156,6 +1311,75 @@
     });
   });
   renderGp(3);
+
+  /* 2e. 迷你互动：Online Softmax 3 块递推 */
+  var OS_STEPS = [
+    {
+      hi: 0, mOld: "-∞", mNew: "2.0", scale: "0.0000", dOld: "0", dNew: "1.36788",
+      eq: "d = e^(1−2) + e^(2−2) = 0.36788 + 1.00000 = 1.36788",
+      msg: "第 1 块搬进 SRAM：目前见过最大值 m = 2.0，算出本块累计和 d = 1.36788。此时根本还没见过后面 4 个数！"
+    },
+    {
+      hi: 1, mOld: "2.0", mNew: "4.0", scale: "0.1353", dOld: "1.36788", dNew: "1.21532",
+      eq: "d = 1.36788 × e^(2−4) + [e^(4−4) + e^(0.5−4)] = 0.18512 + 1.03020 = 1.21532",
+      msg: "★ 关键缩放时刻！第 2 块冒出更大的 4.0：把刚才旧的 d 乘上 exp(2.0 − 4.0) = 0.1353 瞬间修正到以 4.0 为基准，绝不回头重读第 1 块！"
+    },
+    {
+      hi: 2, mOld: "4.0", mNew: "4.0", scale: "1.0000", dOld: "1.21532", dNew: "1.63299",
+      eq: "d = 1.21532 × e^(4−4) + [e^(3−4) + e^(1−4)] = 1.21532 + 0.41767 = 1.63299",
+      msg: "第 3 块最大值 3.0 没超过 4.0：缩放因子 = exp(0) = 1.0，直接把本块累加进去，得到最终分母 d = 1.63299。"
+    },
+    {
+      hi: 3, mOld: "4.0", mNew: "4.0", scale: "1.0000", dOld: "1.63299", dNew: "1.63299",
+      eq: "常规整行 Softmax: m = 4.0, d = 1.632986  |  两者误差 = 5.57 × 10⁻⁸（零近似！）",
+      msg: "完全等价！把这套缩放同时施到输出累加器 O_i 上，就是 35 行手写 FlashAttention 的全部核心，N×N 大方阵从头到尾不必存在。"
+    }
+  ];
+  var osSvg = document.getElementById("os-svg");
+  var osNote = document.getElementById("os-note");
+  var osBtns = document.querySelectorAll("#os-btns .mask-btn");
+
+  function renderOs(idx) {
+    var st = OS_STEPS[idx];
+    var chunks = [
+      { lbl: "块 1", vals: "[1.0, 2.0]" },
+      { lbl: "块 2", vals: "[4.0, 0.5]" },
+      { lbl: "块 3", vals: "[3.0, 1.0]" }
+    ];
+    var p = [];
+    chunks.forEach(function (c, i) {
+      var x = 14 + i * 130;
+      var done = i < st.hi || st.hi === 3;
+      var cur = i === st.hi;
+      var fill = cur ? (idx === 1 ? "var(--fig-warn)" : "var(--fig-a)") : (done ? "var(--fig-good)" : "var(--fig-surface)");
+      var op = (cur || done) ? "0.24" : "1";
+      var stroke = cur ? (idx === 1 ? "var(--fig-warn)" : "var(--fig-a)") : (done ? "var(--fig-good)" : "var(--fig-line)");
+      p.push('<rect x="' + x + '" y="14" width="118" height="58" rx="7" fill="' + fill + '" opacity="' + op + '" stroke="' + stroke + '" stroke-width="1.6"/>');
+      p.push('<text x="' + (x + 59) + '" y="36" text-anchor="middle" font-size="11.5" font-weight="600" fill="var(--fig-ink)">' + c.lbl + '</text>');
+      p.push('<text x="' + (x + 59) + '" y="56" text-anchor="middle" font-size="11" fill="var(--fig-ink)">' + c.vals + '</text>');
+    });
+
+    // 右侧片上寄存器状态框
+    p.push('<rect x="414" y="14" width="214" height="58" rx="7" fill="var(--fig-surface)" stroke="var(--fig-c)" stroke-width="1.5"/>');
+    p.push('<text x="426" y="34" font-size="10.5" fill="var(--fig-muted)">SRAM 仅存 2 个标量：</text>');
+    p.push('<text x="426" y="54" font-size="11.5" font-weight="600" fill="var(--fig-c)">m = ' + st.mNew + '   d = ' + st.dNew + '</text>');
+
+    // 底部公式条
+    var bg = idx === 1 ? "var(--fig-warn)" : (idx === 3 ? "var(--fig-good)" : "var(--fig-a)");
+    p.push('<rect x="14" y="88" width="614" height="54" rx="7" fill="' + bg + '" opacity="0.12" stroke="' + bg + '" stroke-width="1.4"/>');
+    p.push('<text x="28" y="110" font-size="11" fill="var(--fig-muted)">旧最大值 ' + st.mOld + ' → 新最大值 ' + st.mNew + '　|　旧累计量缩放系数 α = exp(m旧 − m新) = ' + st.scale + '</text>');
+    p.push('<text x="28" y="131" font-size="11.5" font-weight="600" fill="var(--fig-ink)">' + st.eq + '</text>');
+
+    osSvg.innerHTML = p.join("");
+    osNote.textContent = st.msg;
+  }
+  Array.prototype.forEach.call(osBtns, function (b) {
+    b.addEventListener("click", function () {
+      Array.prototype.forEach.call(osBtns, function (x) { x.classList.toggle("on", x === b); });
+      renderOs(+b.getAttribute("data-s"));
+    });
+  });
+  renderOs(0);
 
   /* 3. 搜索与分组筛选 */
   var cq = document.getElementById("cq");

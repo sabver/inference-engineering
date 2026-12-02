@@ -91,6 +91,9 @@ tutorial/
     ch02_roofline_bench.py
     ch03_memory_ledger.py
     ch04_latency_sim.py
+    ch05_gpu_microbench.py
+    ch06_fusion_coalescing.py
+    ch07_mini_flashattention.py
     ch10_nano_block_manager.py
     …
   fig/
@@ -796,6 +799,7 @@ v1 已完成全部 15 章 + 5 附录的技术定稿与审计封版。v2 在**完
 |---|---|---|
 | **v2-M1 地基与样板合入** | 收编 `app/tutorial.css` / `app/code-hl.js` / `toc.js` / `index.html` + 合入 **Ch01**、**Ch10**、**附录 F** | 已完成 |
 | **v2-M2 Phase 1 定量地基** | Ch02 屋顶线、Ch03 显存、Ch04 延迟指标学（+ 附录 F 补全 GQA / Goodput 可视化） | 已完成 |
-| **v2-M3 Phase 3 Nano-vLLM 闭环** | Ch09 调度（`scheduler.py`）、Ch11 投机解码、Ch12 并行与 PD 分离 | 待推进 |
-| **v2-M4 Phase 2 & 4 全书收口** | Ch05–Ch08 硬件/Kernel/量化 + Ch13 服务工程 + Ch14 多模态 | 待推进 |
+| **v2-M3 Phase 0 & 2 连贯闭环** | Ch00 导论 + Ch05 GPU 心智模型、Ch06 Kernel 与融合、Ch07 手写 FlashAttention（+ 附录 F 扩至 15 概念） | 已完成 |
+| **v2-M4 Phase 3 量化与 Nano-vLLM 闭环** | Ch08 量化 + Ch09 `scheduler.py` 调度 + Ch11 投机解码 + Ch12 并行与 PD 分离 | 待推进 |
+| **v2-M5 Phase 4 生产与多模态收口** | Ch13 服务工程 + Ch14 其他模态 | 待推进 |
 

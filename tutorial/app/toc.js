@@ -12,14 +12,14 @@ window.TOC = {
     { id: "px", name: "附录" }
   ],
   chapters: [
-    { n: "00", phase: "p0", title: "推理工程是什么", file: "00-what-is-inference-engineering.html", status: "built" },
+    { n: "00", phase: "p0", title: "推理工程是什么", file: "00-what-is-inference-engineering.html", status: "built", lab: "全书地图" },
     { n: "01", phase: "p1", title: "一次生成里到底发生了什么", file: "01-decode-loop.html", status: "built", lab: "含手写实验" },
     { n: "02", phase: "p1", title: "算术强度与屋顶线", file: "02-roofline.html", status: "built", lab: "含屋顶线实测" },
     { n: "03", phase: "p1", title: "显存去哪了", file: "03-memory.html", status: "built", lab: "含显存账本" },
     { n: "04", phase: "p1", title: "延迟指标学", file: "04-latency-metrics.html", status: "built", lab: "含排队仿真" },
-    { n: "05", phase: "p2", title: "GPU 心智模型", file: "05-gpu-model.html", status: "built" },
-    { n: "06", phase: "p2", title: "kernel 与融合", file: "06-kernels.html", status: "built" },
-    { n: "07", phase: "p2", title: "注意力的演化", file: "07-attention.html", status: "built" },
+    { n: "05", phase: "p2", title: "GPU 心智模型", file: "05-gpu-model.html", status: "built", lab: "含硬件微基准" },
+    { n: "06", phase: "p2", title: "kernel 与融合", file: "06-kernels.html", status: "built", lab: "含访存实测" },
+    { n: "07", phase: "p2", title: "注意力的演化", file: "07-attention.html", status: "built", lab: "手写 FlashAttn" },
     { n: "08", phase: "p3", title: "量化", file: "08-quantization.html", status: "built" },
     { n: "09", phase: "p3", title: "批处理与调度", file: "09-batching.html", status: "built" },
     { n: "10", phase: "p3", title: "KV cache 管理", file: "10-kv-cache.html", status: "built", lab: "Nano-vLLM · 模拟器" },

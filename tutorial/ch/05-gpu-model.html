@@ -13,57 +13,47 @@
 <main class="chapter wrap" data-ch="05">
 
 <header class="ch-head">
-  <p class="ch-kicker">第 05 章</p>
+  <p class="ch-kicker">第 05 章 · 硬件微基准实测 · 拆穿规格表上的数字迷雾</p>
   <h1>GPU 心智模型</h1>
-  <p class="ch-question">本章回答：规格表上那十几个数字，哪几个真正决定推理性能？</p>
+  <p class="ch-question">规格表密密麻麻十几行，哪四个数真正决定推理速度？亲手写 25 行微基准，测出缓存带宽悬崖与芯片真身。</p>
 </header>
 
-<section class="s-basis" id="s-basis">
-  <h2>本章依据</h2>
-  <ul>
-    <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=What%20Is%20a%20GPU%3F">Scaling Book · GPU 是什么</a> —— SM / Tensor Core / CUDA Core 的分工以它为准</li>
-    <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=Memory">Scaling Book · 显存层级</a> —— 图 5-2 每一层的<b>容量和带宽数字</b>都来自这一节</li>
-    <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=Summary%20of%20GPU%20specs">Scaling Book · 规格汇总表</a> —— V100 到 B200 的逐代对照</li>
-    <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=At%20the%20node%20level">Scaling Book · 节点内网络</a> —— 图 5-5 的三级带宽和「全双工」陷阱</li>
-    <li><a href="../../books/free/NVIDIA-CUDA-C-Programming-Guide.pdf">NVIDIA CUDA C++ Programming Guide</a> —— 执行模型的权威定义。<b>注意：这一版把各精度的每周期吞吐表移到了 Best Practices Guide，本地这份查不到</b></li>
-    <li><a href="../../books/free/Machine-Learning-Systems-Vol1.pdf#page=457">MLSysBook Vol I · 硬件加速（p.457 起）</a> —— 把 GPU 放回加速器谱系里</li>
-  </ul>
-  <p class="basis-note">本章有 <b>4</b> 处 <code>[判断]</code>，均已标出。<b>第 2 章挂着的那处「来源冲突」本章给出了结论</b>，见下一节。</p>
-</section>
+<div class="scoreboard">
+  <h3>本章微基准记分牌 · <code>labs/ch05_gpu_microbench.py</code></h3>
+  <div class="sb-grid">
+    <div class="sb-cell"><span class="lbl">拆穿 29.15 vs 58.2</span><b>46 SM × 128 × 2 × 2.475</b> <span class="delta">= 29.15 TF (CUDA Core)</span></div>
+    <div class="sb-cell"><span class="lbl">存储层级实测悬崖</span><b>4 MiB 557 GB/s → 64 MiB 58.5 GB/s</b> <span class="bad">↓ 9.5×</span></div>
+    <div class="sb-cell"><span class="lbl">矩阵尺寸吃满效应</span><b>n=256 (742 GF/s) → n=4096 (911 GF/s)</b></div>
+    <div class="sb-cell"><span class="lbl">H100 三级互联衰减</span><b>3350 → 450 → 50 GB/s</b> <span class="bad">逐级跌 67×</span></div>
+  </div>
+</div>
 
+<!-- ══ ① 撞墙（Run & Break / OSTEP Crux） ══ -->
 <section class="s-scene" id="s-scene">
-  <h2>第 2 章欠的那笔账</h2>
-  <p>第 2 章算这张 4070 的拐点时，卡在一个地方：FP16 的峰值算力，一处规格站说 58.2 TFLOPS，另一处说 29.15。差一倍，拐点也就差一倍——115 还是 58。当时两个值都算了，把这件事挂在那里。</p>
+  <h2>先结清第 2 章的账：29.15 和 58.2 TFLOPS 到底信谁？</h2>
 
-  <p><b>现在可以说了：那根本不是两家在争同一个数，是两个数在量不同的东西。</b>第 2 章其实已经擦到了答案——原文写的是「29.15，<b>等于 FP32，看着不像 Tensor Core 的数</b>」——但没有追下去。追下去只要两步。</p>
+  <p>查 RTX 4070 规格表时，同一个 FP16 算力常看到两个差整整一倍的数字：<b>29.15</b> 和 <b>58.2 TFLOPS</b>。很多人以为是网站写错了——其实它们根本在量<b>芯片里两种完全不同的计算单元</b>。</p>
 
-  <p>第一步，看结构。一个 SM 分成 <b>4 个子分区</b>，每个子分区里有 <b>32 个 FP32 CUDA Core</b> 和 <b>一个 Tensor Core</b> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=What%20Is%20a%20GPU%3F">[源 Scaling Book · GPU 是什么]</a>。4070 有 46 个 SM，于是：</p>
+  <p>每个 <a class="concept" href="F-concepts.html#c-sm-warp" title="点此看 SM 内部子分区与 Warp 图解">SM（流多处理器）</a> 拆成 4 个子分区，每个子分区有 32 个标量 <b>CUDA Core</b> 和 1 个矩阵专用 <b>Tensor Core</b><sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=What%20Is%20a%20GPU%3F" title="Scaling Book · GPU 是什么">[1]</a></sup>。4070 有 46 个 SM、加速频率 2.475 GHz，一条 FMA 乘加指令按行业惯例记 2 个 FLOP，直接算一遍：</p>
 
   <div class="calc">
-    FP32 CUDA Core 总数 = 46 × 4 × 32 = <b>5888</b> 个 <a class="mk mk-calc">[算]</a><br>
-    每个 ALU 每周期算一次，而 <b>FMA 指令一次记两个 FLOP</b> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=What%20Is%20a%20GPU%3F">[源 Scaling Book 同节，CUDA Core 脚注]</a><br>
-    <span>→ 要跑出 29.15 TFLOPS，需要时钟 = 29.15×10¹² ÷ (5888 × 2) ≈ <b>2.47 GHz</b></span> <a class="mk mk-calc">[算]</a>
+    CUDA Core 总数 = 46 SM × 4 子分区 × 32 核 = <b>5,888</b> 核 <a class="mk mk-calc">[算]</a><br>
+    5,888 × 2(FMA) × 2.475 GHz = <b>29.15 TFLOPS</b> <a class="mk mk-calc">[算]</a>　→ 这就是着色器标量 FP32 的速率！
   </div>
 
-  <p>2.47 GHz 正是这张卡的加速频率。<b>也就是说，29.15 这个数可以用「CUDA Core 数 × 2 × 加速频率」原封不动地复算出来——它就是着色器那一行的算力，不是 Tensor Core 那一行的。</b></p>
+  <p>而大模型的矩阵乘跑在 <b>Tensor Core</b> 上——在 H100 上 Tensor Core 是 <b>990 BF16 TFLOPS</b>，CUDA Core 只有 <b>66 FP32 TFLOPS</b>，相差整整 <b>15 倍</b><sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=What%20Is%20a%20GPU%3F" title="Scaling Book · GPU 是什么">[1]</a></sup>。所以算 <a class="concept" href="F-concepts.html#c-flops-intensity" title="点此回顾屋顶线拐点">屋顶线拐点</a> 时必须取 Tensor Core 那一行（58.2 ÷ 0.504 ≈ 115）。</p>
 
-  <p>第二步，看量级。两者差多少？scaling-book 给了 H100 的对照：<b>Tensor Core 990 bf16 TFLOPS，CUDA Core 只有 66 TFLOPS</b>——<b>差 15 倍</b> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=What%20Is%20a%20GPU%3F">[源 Scaling Book · GPU 是什么]</a>。一个「恰好等于 FP32 速率」的数字，不可能是 Tensor Core 的数。</p>
-
-  <aside class="misconception">
-    <h3>结论：这不是「冲突」，是「没看清在量什么」</h3>
-    <p><b>29.15 TFLOPS 是 CUDA Core（着色器）的 FP32 速率，58.2 是 Tensor Core 那一档的数。</b>两个数都没错，错的是把它们并排当成同一个量的两种说法，然后去纠结「该信哪个」。</p>
-    <p>所以第 2 章的拐点<b>应该用 Tensor Core 那一档算</b>，拐点约 115 而不是 58。<b>这一处已经回填到第 2 章。</b></p>
-    <p><b>但这不等于实验不用做了。</b>规格表给的是理论峰值，而本章真正要回答的是另一个问题：<b>这张卡实际能跑到多少</b>。那个数规格表上没有，只能测。</p>
-    <p class="basis-note">这里只断定了 29.15 的身份，因为它能被结构和算术完全复算出来。<b>58.2 具体对应哪一档（FP16 累加还是 FP32 累加、含不含稀疏），本地没有能查到的权威表</b>——本地这份 CUDA Programming Guide 把各精度每周期吞吐表移到了 Best Practices Guide，我没有那一份，所以不替它定。实测会给出真正该用的那个数。</p>
-  </aside>
-
-  <p>顺带回答一个更有用的问题：规格表上密密麻麻十几行，<b>你只需要看懂其中四个数</b>。</p>
+  <div class="crux">
+    <span class="k">核心难题（The Crux）</span>
+    <p>规格表不仅把 CUDA Core 和 Tensor Core 混在一起，还常混入「2:4 稀疏翻倍」和「双向全双工翻倍」的宣传口径；更关键的是，<b>纸面峰值 ≠ 实际可达值</b>。怎么用一套最小心智模型看懂芯片结构，再用 25 行代码亲手测出你机器的真实带宽与算力？</p>
+  </div>
 </section>
 
+<!-- ══ ② 机制（SM 内部 + 存储金字塔实测悬崖） ══ -->
 <section class="s-mech" id="s-mech">
-  <h2>卡里面是什么</h2>
+  <h2>卡里面只有两件事要记牢：SM 分工与四级存储金字塔</h2>
 
-  <p>一张 GPU 由几十个结构相同的单元拼成，NVIDIA 管它叫 SM。所有 SM 共享一块大显存，各自有一小块私有的快速存储。</p>
+  <p>一张 GPU 由几十到上百个完全相同的 <b>SM</b> 拼成：所有 SM 共享一块大而慢的显存（HBM / GDDR），每个 SM 内部自带极小但极快的寄存器与共享内存（SRAM）<sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=What%20Is%20a%20GPU%3F" title="Scaling Book · GPU 是什么">[1]</a></sup>：</p>
 
   <figure class="fig" id="fig-05-1">
   <div class="fig-scroll">
@@ -103,21 +93,27 @@
     <text x="594" y="165" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)">共享内存　很小但极快</text>
 
     <text x="594" y="196" text-anchor="middle" font-size="11" fill="var(--fig-muted)">推理的重活几乎全在最上面那行</text>
-    <text x="360" y="266" text-anchor="middle" font-size="12.5" fill="var(--fig-c)">衡量推理算力时，只看 Tensor Core 的数字；CUDA Core 的 FLOPS 是另一回事</text>
+    <text x="360" y="266" text-anchor="middle" font-size="12.5" fill="var(--fig-c)">衡量推理算力只看 Tensor Core（dense）；CUDA Core 算的是另一回事</text>
     <text x="360" y="288" text-anchor="middle" font-size="11.5" fill="var(--fig-muted)">规格表常把两者混排，这是最常见的看错点</text>
   </svg>
   </div>
   <figcaption>
     <b>图 5-1</b> 卡 → SM → 计算单元
-    <span class="fig-read">这张图在说：推理的矩阵乘跑在 Tensor Core 上，所以规格表里只有那一行的算力对你有意义。</span>
+    <span class="fig-read">这张图在说：推理的矩阵乘跑在 Tensor Core 上，规格表里只有那一行的稠密算力对你有意义。</span>
   </figcaption>
   </figure>
 
-  <p>图里那三行不是并列关系。<b>一个 SM 分成 4 个结构相同的子分区</b>，每个子分区里有一个 Tensor Core、32 个 FP32 CUDA Core、一组寄存器，和一个负责调度的 Warp Scheduler <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=What%20Is%20a%20GPU%3F">[源 Scaling Book · GPU 是什么]</a>。矩阵乘走 Tensor Core，逐元素运算（ReLU、求和这类）走 CUDA Core。</p>
+  <p>比计算单元更决定一切的是<a class="concept" href="F-concepts.html#c-hbm-sram" title="点此看 HBM 仓库 vs 片上 SRAM 工作台">存储层级</a>。直接在本机运行 <code>python tutorial/labs/ch05_gpu_microbench.py</code> 的实验 2，把纯拷贝 <code>y.copy_(x)</code> 的张量从 64 KiB 扫到 64 MiB，亲眼看见带宽跨出片上缓存后的断崖式下跌：</p>
 
-  <p>两者的算力差距大到不该放在一起看：<b>H100 上 Tensor Core 是 990 bf16 TFLOPS，CUDA Core 只有 66</b> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=What%20Is%20a%20GPU%3F">[源 Scaling Book 同节]</a>。所以规格表上那两行数字差一个数量级是正常的，<b>看错行就会把拐点算错一个数量级</b>——第 2 章那笔账就是这么来的。</p>
+  <div class="term">=== [实验 2] 存储层级带宽悬崖：纯拷贝 y.copy_(x) 从 64 KiB 扫到 64 MiB (CPU) ===
+    单张量大小 |   单次读写总量 |   中位耗时(ms) |   实测带宽(GB/s)
+  ----------------------------------------------------------
+      64 KiB |      128 KiB |      0.0068 |           19.3  &lt;- 启动开销主导
+       4 MiB |        8 MiB |      0.0150 |          557.4  &lt;- 装进片上 L3 缓存，极快!
+      32 MiB |       64 MiB |      0.8674 |           77.4  &lt;- 溢出缓存，开始跌崖
+      64 MiB |      128 MiB |      2.2952 |           58.5  &lt;- 撞上主内存真实带宽 (慢 9.5×!)</div>
 
-  <p>比计算单元更值得记住的是<b>存储的层级</b>。越靠近计算单元越快，也越小：</p>
+  <p>GPU 上是完全相同的物理金字塔（按 H100 规格<sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=Memory" title="Scaling Book · 显存层级">[2]</a></sup>）：寄存器每 SM 恒定 <b>256 KB</b>（V100 到 B200 没变过）、共享内存/L1 每 SM <b>256 KB</b>、整卡 L2 缓存 <b>50 MB</b>（第三方实测全双工约 5.5 TB/s，价值主要在容量挡住 HBM）、最底层 HBM <b>80 GB / 3.35 TB/s</b>（B200 约 9 TB/s<sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=Summary%20of%20GPU%20specs" title="Scaling Book · 规格汇总表">[3]</a></sup>）：</p>
 
   <figure class="fig" id="fig-05-2">
   <svg viewBox="0 0 720 270" role="img" aria-label="从寄存器到显存的存储层级，容量与速度成反比">
@@ -125,12 +121,12 @@
       <rect x="60" y="36" width="120" height="34" rx="5" fill="var(--fig-good)" opacity="0.4" stroke="var(--fig-good)" stroke-width="1.5"/>
       <text x="120" y="58" text-anchor="middle" font-size="12" fill="var(--fig-ink)">寄存器</text>
       <text x="200" y="52" font-size="11.5" fill="var(--fig-muted)">每个 SM 256 KB</text>
-      <text x="200" y="68" font-size="11.5" fill="var(--fig-good)">最快</text>
+      <text x="200" y="68" font-size="11.5" fill="var(--fig-good)">最快（~1 周期）</text>
 
       <rect x="60" y="86" width="190" height="34" rx="5" fill="var(--fig-c)" opacity="0.35" stroke="var(--fig-c)" stroke-width="1.5"/>
       <text x="155" y="108" text-anchor="middle" font-size="12" fill="var(--fig-ink)">共享内存 / L1</text>
       <text x="270" y="102" font-size="11.5" fill="var(--fig-muted)">每个 SM 96–256 KB（按代际）</text>
-      <text x="270" y="118" font-size="11.5" fill="var(--fig-c)">极快，但要自己管</text>
+      <text x="270" y="118" font-size="11.5" fill="var(--fig-c)">极快（~20–30 周期），需自己管</text>
 
       <rect x="60" y="136" width="300" height="34" rx="5" fill="var(--fig-a)" opacity="0.3" stroke="var(--fig-a)" stroke-width="1.5"/>
       <text x="210" y="158" text-anchor="middle" font-size="12" fill="var(--fig-ink)">L2 缓存</text>
@@ -139,10 +135,10 @@
 
       <rect x="60" y="186" width="560" height="34" rx="5" fill="var(--fig-b)" opacity="0.3" stroke="var(--fig-b)" stroke-width="1.5"/>
       <text x="340" y="208" text-anchor="middle" font-size="12" fill="var(--fig-ink)">显存 HBM / GDDR　12 GB　504 GB/s</text>
-      <text x="636" y="208" font-size="11.5" fill="var(--fig-b)">最慢</text>
+      <text x="636" y="208" font-size="11.5" fill="var(--fig-b)">最慢（400+ 周期）</text>
     </g>
-    <text x="60" y="248" font-size="12.5" fill="var(--fig-c)">第 2 章说的「带宽」指的是最底下这一层——所有优化的目标都是少碰它。</text>
-    <text x="60" y="266" font-size="11.5" fill="var(--fig-muted)">上面三层快得多，但小得多；能不能用好它们，是第 6、7 章的主题。</text>
+    <text x="60" y="248" font-size="12.5" fill="var(--fig-c)">第 2 章说的「带宽」指的是最底下这一层——第 6、7 章所有优化的目标都是少碰它。</text>
+    <text x="60" y="266" font-size="11.5" fill="var(--fig-muted)">上面三层快得多，但小得多；能不能用好它们，决定了融合与 FlashAttention 的成败。</text>
   </svg>
   <figcaption>
     <b>图 5-2</b> 存储层级
@@ -150,30 +146,16 @@
   </figcaption>
   </figure>
 
-  <p>这四层的数字值得记一组具体的，不然"快"和"慢"没有尺度。按 H100 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=Memory">[源 Scaling Book · 显存层级]</a> 和逐代规格表 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=Summary%20of%20GPU%20specs">[源 Scaling Book · 规格汇总表]</a>：</p>
-
-  <div class="calc">
-    寄存器　　每个子分区 16,384 个 32 位字 → 4 × 16384 × 4 = <b>256 KB/SM</b><br>
-    　　　　　<b>从 V100 到 B200，每代都是 256 KB/SM</b>——这一项没变过<br>
-    共享内存  <b>96 KB</b>（V100）→ <b>192 KB</b>（A100）→ <b>256 KB</b>（H100 起）<br>
-    L2 缓存　 6 MB（V100）→ 40 MB（A100）→ <b>50 MB</b>（H100）→ 126 MB（B200）<br>
-    HBM　　　 H100 <b>3.35 TB/s</b>，B200 约 <b>9 TB/s</b>
-  </div>
-
-  <p>L2 那一层有个容易被忽略的性质：它<b>实测约 5.5 TB/s</b>，只比 HBM 快 1.6 倍——但它是<b>全双工</b>的，双向合计的有效带宽接近 HBM 的 3 倍 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=Memory">[源 Scaling Book · 显存层级]</a>。NVIDIA 自己不公布这个数，这是第三方测出来的。</p>
-
-  <p>所以"上面几层快得多"这句话要分开看：<b>共享内存和寄存器确实快一两个数量级，L2 并没有</b>。L2 的价值主要在容量，不在速度——它是用来少碰 HBM 的，不是用来当快存使的。</p>
-
   <aside class="misconception">
-    <h3>常见误解</h3>
-    <p><b>很多人以为</b>规格表上最大的那个算力数字就是能用的算力。<b>其实</b>那往往是<b>含稀疏</b>的数字，而推理默认跑稠密。<b>因为</b>2:4 结构化稀疏能跳过一半的乘零，标称值直接翻倍 <a class="mk mk-judge">[判断]</a>——看到一个大得可疑的数，先确认它是 dense 还是 sparse。</p>
-    <p>顺带说一个<b>有明确出处</b>的虚高机制：FMA（乘加合一）指令一个周期做一次乘加，而 NVIDIA 把它<b>记成两个 FLOP</b>，scaling-book 的原话是"NVIDIA 把这一点用到了极致，让标称值直接翻倍" <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=What%20Is%20a%20GPU%3F">[源 Scaling Book · GPU 是什么，CUDA Core 脚注]</a>。这不算作弊，是行业惯例——但你得知道自己手上的数是按哪种口径记的。</p>
-    <p><b>很多人以为</b>核心数越多越快。<b>其实</b>对 decode 来说核心数几乎无关。<b>因为</b>第 2 章已经证明它受带宽限制，算力闲着——这时候决定速度的是显存带宽那一行，不是核心数那一行。</p>
+    <h3>规格表防坑提醒</h3>
+    <p><b>避开「稀疏标称翻倍」：</b>规格表上最大的那个算力数往往是 <b>2:4 结构化稀疏</b>（跳过一半乘零直接翻倍）<a class="mk mk-judge">[判断]</a>，而在线推理默认跑稠密（dense）。此外 FMA 乘加合一指令按惯例记成 2 FLOP，看清口径再比<sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=What%20Is%20a%20GPU%3F" title="Scaling Book · GPU 是什么，CUDA Core 脚注">[1]</a></sup>。</p>
+    <p><b>核心数多不等于 Decode 快：</b>Decode 受显存带宽限制，算力闲着——核心数翻倍但带宽没变，吐字速度纹丝不动。</p>
   </aside>
 </section>
 
+<!-- ══ ③ 定量（只看四个数 + 标称 vs 实测落差） ══ -->
 <section class="s-quant" id="s-quant">
-  <h2>规格表上只有四个数要紧</h2>
+  <h2>规格表十几行，推理只需要盯住四个数</h2>
 
   <figure class="fig" id="fig-05-3">
   <svg viewBox="0 0 720 300" role="img" aria-label="规格表上四个关键数字及其用途">
@@ -198,11 +180,9 @@
     </g>
 
     <line x1="30" y1="182" x2="690" y2="182" stroke="var(--fig-line)" stroke-width="1"/>
-    <text x="30" y="208" font-size="12.5" fill="var(--fig-muted)">不太要紧的：核心数、时钟频率、显存位宽、TDP</text>
-    <text x="30" y="230" font-size="11.5" fill="var(--fig-muted)">它们已经被折算进上面四项里了，单独看反而容易误判。</text>
-
-    <rect x="30" y="248" width="660" height="40" rx="8" fill="var(--fig-c)" opacity="0.12" stroke="var(--fig-c)" stroke-width="1.5"/>
-    <text x="46" y="273" font-size="12.5" fill="var(--fig-c)">③ ÷ ② 就是第 2 章的拐点（算力 ÷ 带宽，单位 FLOP/byte）。四个数里有两个是为了算它。</text>
+    <text x="30" y="208" font-size="12.5" fill="var(--fig-muted)">不太要紧的：核心数、时钟频率、显存位宽、TDP（都已折算进上面四项里）</text>
+    <rect x="30" y="240" width="660" height="44" rx="8" fill="var(--fig-c)" opacity="0.12" stroke="var(--fig-c)" stroke-width="1.5"/>
+    <text x="46" y="267" font-size="12.5" fill="var(--fig-c)">③ 算力 ÷ ② 带宽 = 第 2 章拐点（58.2×10¹² ÷ 504×10⁹ ≈ 115 FLOP/byte，别除反！）</text>
   </svg>
   <figcaption>
     <b>图 5-3</b> 规格表上真正要看的四行
@@ -210,14 +190,7 @@
   </figcaption>
   </figure>
 
-  <p>拐点的方向别记反——<b>分子是算力、分母是带宽</b>，单位是 FLOP/byte，和第 2 章算术强度的单位一致才能比：</p>
-
-  <div class="calc">
-    拐点 = ③ 算力 ÷ ② 带宽 = 58.2×10¹² ÷ 504×10⁹ ≈ <b>115 FLOP/byte</b> <a class="mk mk-calc">[算]</a><br>
-    <span>反过来写（带宽 ÷ 算力）得到的是 byte/FLOP，和算术强度<b>没法直接比</b></span>
-  </div>
-
-  <p>但<b>标称值不等于可达值</b>。规格表给的是理论峰值，实际能跑到多少取决于算子、访存模式和散热。差距有多大？</p>
+  <p>记住同一张卡能报出相差百倍的四根「算力柱子」：稀疏标称（虚高 2×）→ 稠密标称 → 大矩阵实测（通常六到九成）→ <b>Decode B=1 实测（<code>1 ÷ 115 ≈ 0.9%</code> <a class="mk mk-calc">[算]</a>，屋顶线直接推出）</b>：</p>
 
   <figure class="fig" id="fig-05-4">
   <svg viewBox="0 0 720 300" role="img" aria-label="标称峰值与实际可达之间的差距，以及稀疏口径带来的虚高">
@@ -245,29 +218,18 @@
   </svg>
   <figcaption>
     <b>图 5-4</b> 标称与实测的几重落差
-    <span class="fig-read">这张图在说：报数字时必须讲清是哪一根柱子，否则同一张卡能说出相差百倍的"算力"。</span>
+    <span class="fig-read">这张图在说：报数字时必须讲清是哪一根柱子，否则同一张卡能说出相差百倍的「算力」。</span>
   </figcaption>
   </figure>
 
-  <p>最右那根柱子的高度不用猜，用第 2 章的屋顶线就能算出来：</p>
-
-  <div class="calc">
-    decode 批 1 时的算术强度 ≈ <b>1 FLOP/byte</b>（第 2 章：<code>2 × 批 ÷ 每参数字节数</code>，FP16 下就是批大小）<br>
-    这张卡的拐点 ≈ <b>115 FLOP/byte</b><br>
-    <span>→ 算力利用率 ≈ 1 ÷ 115 ≈ <b>0.9%</b></span> <a class="mk mk-calc">[算]</a>
-  </div>
-
-  <p><b>所以"decode 只用到百分之一量级的算力"不是实测出来的意外，是屋顶线直接推出来的结论。</b>反过来说，如果你实测 decode 的算力利用率明显高于这个数，那多半是算错了——或者你的批根本不是 1。</p>
-
-  <p>所以本章的核心动作是：<b>不要信规格表，测一次。</b>测两个数——真实可达的矩阵乘算力，和真实可达的显存带宽。</p>
-
-  <p class="verify"><b>验证点：</b>实测算力应落在稠密标称的六到九成之间 <a class="mk mk-judge">[判断]</a>。注意本章开头已经断定 <b>29.15 是 CUDA Core 的数、不参与拐点</b>，所以这次测的不是"两个候选哪个对"，而是<b>Tensor Core 那一档实际能跑到多少</b>。测出来的值填回第 2 章的拐点公式，得到的才是<b>你这张卡的</b>拐点——规格表给的 115 是上限，实际拐点会低一些。</p>
+  <p class="verify"><b>验证点：</b>在你的 GPU 上跑 <code>python tutorial/labs/ch05_gpu_microbench.py --device cuda</code>，大矩阵乘实测算力应落在稠密标称的六到九成之间 <a class="mk mk-judge">[判断]</a>；再把实测算力与实测带宽相除，填回第 2 章才是你这张卡的真实拐点。</p>
 </section>
 
+<!-- ══ ④ Trade-off（多卡三级带宽与全双工陷阱） ══ -->
 <section class="s-tradeoff" id="s-tradeoff">
-  <h2>多卡之间还有一层带宽</h2>
+  <h2>多卡之后还有更慢的两层：三级带宽悬崖与「全双工陷阱」</h2>
 
-  <p>单卡内部的层级讲完了，但一旦用到多卡，<b>卡与卡之间的带宽</b>会成为新的最慢一层——而且它比显存还慢得多。</p>
+  <p>单卡装不下模型需要上多卡做<a class="concept" href="F-concepts.html#c-allreduce" title="点此看张量并行 AllReduce 通信图解">张量并行（TP）</a>时，卡间互联立刻成为新的最慢一层。记住 H100 的三级标尺<sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=At%20the%20node%20level" title="Scaling Book · 节点内网络">[4]</a></sup>：<b>卡内 HBM 3350 GB/s → 卡间 NVLink 450 GB/s（慢 7.4× <a class="mk mk-calc">[算]</a>，Ampere 300 / Hopper 450 / Blackwell 900）→ 跨节点 IB 每卡 50 GB/s（再慢 9× <a class="mk mk-calc">[算]</a>，总衰减 67×）</b>！</p>
 
   <figure class="fig" id="fig-05-5">
   <svg viewBox="0 0 720 280" role="img" aria-label="显存、卡间互联、跨节点网络三级带宽相差一到两个数量级">
@@ -278,123 +240,96 @@
 
       <rect x="40" y="90" width="300" height="32" rx="5" fill="var(--fig-c)" opacity="0.35" stroke="var(--fig-c)" stroke-width="1.5"/>
       <text x="56" y="111" font-size="12.5" fill="var(--fig-ink)">卡间：高速互联或 PCIe</text>
-      <text x="356" y="111" font-size="12" fill="var(--fig-c)">H100 NVLink 450 GB/s（全双工，每向）</text>
+      <text x="356" y="111" font-size="12" fill="var(--fig-c)">H100 NVLink 450 GB/s（单向）</text>
 
       <rect x="40" y="140" width="110" height="32" rx="5" fill="var(--fig-b)" opacity="0.35" stroke="var(--fig-b)" stroke-width="1.5"/>
       <text x="56" y="161" font-size="12.5" fill="var(--fig-ink)">跨节点</text>
       <text x="166" y="161" font-size="12" fill="var(--fig-b)">整节点 400 GB/s，摊到 8 张卡每张 50 GB/s</text>
     </g>
 
-    <text x="40" y="206" font-size="12.5" fill="var(--fig-c)">3350 → 450 → 50：每往下一级，同样的数据搬运贵七到九倍。这决定了模型该怎么切。</text>
-    <text x="40" y="230" font-size="11.5" fill="var(--fig-muted)">消费级卡通常没有高速互联，多卡只能走 PCIe，所以张量并行在上面常常不划算。</text>
-    <text x="40" y="254" font-size="11.5" fill="var(--fig-muted)">这条是第 12 章的前提，本章只需要记住「还有更慢的一层」。</text>
+    <text x="40" y="206" font-size="12.5" fill="var(--fig-c)">3350 → 450 → 50：每往下一级贵 7–9 倍。这决定了张量并行通常绝不跨节点。</text>
+    <text x="40" y="230" font-size="11.5" fill="var(--fig-muted)">警惕「全双工」宣传口径：H100 NVLink 双向合计 900 GB/s，但任一单向最多 450 GB/s——算通信时间按单向算！</text>
+    <text x="40" y="254" font-size="11.5" fill="var(--fig-muted)">消费级多卡通常只能走慢速 PCIe，张量并行常常越切越慢（第 12 章细算）。</text>
   </svg>
   <figcaption>
-    <b>图 5-5</b> 三级带宽
-    <span class="fig-read">这张图在说：多卡不是简单的算力相加，卡间那条细管子往往才是新瓶颈。</span>
+    <b>图 5-5</b> 三级带宽与全双工口径
+    <span class="fig-read">这张图在说：多卡不是算力简单相加，卡间那条细管子往往才是新瓶颈。</span>
   </figcaption>
   </figure>
 
-  <p>图里的数字都是 H100 这一代的实数，可以当尺子用 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=Memory">[源 Scaling Book · 显存层级]</a> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=At%20the%20node%20level">[源 Scaling Book · 节点内网络]</a>：</p>
-
-  <div class="calc">
-    卡内 HBM　　　H100 <b>3.35 TB/s</b><br>
-    卡间 NVLink　 每条链路 25 GB/s × 18 条 = <b>450 GB/s</b>（Hopper，每向）<br>
-    跨节点 IB　　 每个 8 卡节点 <b>400 GB/s</b> 出口 → 每张卡约 <b>50 GB/s</b> <a class="mk mk-calc">[算]</a><br>
-    <span>→ 3350 ÷ 450 ≈ 7.4 倍，450 ÷ 50 = 9 倍</span> <a class="mk mk-calc">[算]</a>
-  </div>
-
-  <p>逐代的 NVLink 带宽也有现成的表：<b>Ampere 300 GB/s、Hopper 450 GB/s、Blackwell 900 GB/s</b>（节点内卡到卡，全双工） <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=At%20the%20node%20level">[源 Scaling Book · 节点内网络，NVLink 逐代表]</a>。</p>
-
-  <aside class="misconception">
-    <h3>读互联带宽时最容易被坑的一处：全双工</h3>
-    <p>互联带宽几乎都按<b>全双工</b>报，而这个词的含义必须照字面理解。scaling-book 的脚注把它说死了：全双工 25 GB/s 的意思是<b>每个方向各 25 GB/s、两个方向互不影响</b>；你可以在这条链路上总共传 50 GB/s，<b>但任一方向最多 25 GB/s</b> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=At%20the%20node%20level">[源 Scaling Book · 节点内网络，全双工脚注]</a>。</p>
-    <p><b>为什么这会坑人：</b>宣传材料经常报那个"总共 50"的数，而你做张量并行时算的是 AllReduce——那是<b>单向</b>把数据推出去。按 50 去估，会把通信时间算少一半，于是得出"这个并行方案划算"的错误结论。<b>看到互联带宽，先问它是单向还是双向。</b></p>
-  </aside>
-
   <aside class="decision">
-    <h3>选卡时按这个顺序问</h3>
+    <h3>选卡按这个顺序问四句</h3>
     <ol>
-      <li><b>装得下吗？</b>显存容量对上第 3 章的算式。装不下，后面都不用谈</li>
-      <li><b>decode 够快吗？</b>看显存带宽。这是在线服务体验的主要决定项</li>
-      <li><b>prefill 够快吗？</b>看 Tensor Core 稠密算力。长提示词场景才重要</li>
-      <li><b>要几张卡？</b>如果必须多卡，先确认卡间互联——没有高速互联的多卡方案要谨慎 <a class="mk mk-judge">[判断]</a></li>
+      <li><b>装得下吗？</b>显存容量先对上第 3 章的显存账本。</li>
+      <li><b>Decode 够快吗？</b>盯显存带宽。</li>
+      <li><b>Prefill 够快吗？</b>盯 Tensor Core 稠密算力（长上下文才重要）。</li>
+      <li><b>要几张卡？</b>必须多卡时先看有没有 NVLink，没高速互联要谨慎上 TP <a class="mk mk-judge">[判断]</a>。</li>
     </ol>
   </aside>
 </section>
 
+<!-- ══ ⑤ 失效边界 ══ -->
 <section class="s-limits" id="s-limits">
   <h2>这套心智模型的边界</h2>
   <ul>
-    <li><b>它没覆盖散热与功耗墙。</b>长时间满载后时钟会降，实测值随之下滑。短基准测出的峰值在生产里不一定维持得住</li>
-    <li><b>消费级和数据中心卡的取舍不同。</b>前者算力相对带宽偏高、显存小、无高速互联；照搬数据中心的调参经验常常不对</li>
-    <li><b>不同架构代际的特性差异很大。</b>FP8、异步拷贝、分布式共享内存这些能力按代际提供，决定了某些优化能不能用——第 7 章的 FA3 就是例子。低精度带来的不只是省显存：<b>H100 的 FP8 算力是 FP16 的两倍</b>（9.9e14 → 2.0e15），B200 还多出 FP4 这一档 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=Summary%20of%20GPU%20specs">[源 Scaling Book · 规格汇总表]</a></li>
-    <li><b>它没讲 SM 之间的相互干扰。</b>SM 原则上各自独立，但<b>它们共享同一块容量有限的 L2</b>，所以实际上常常被迫协同——一个 kernel 的访存模式会影响到另一个 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=What%20Is%20a%20GPU%3F">[源 Scaling Book · GPU 是什么]</a>。这也是为什么单算子基准测出的数字凑不出整体性能</li>
-    <li><b>它完全没讲 CPU 侧。</b>数据预处理、采样、调度都在 CPU 上，小模型或高并发时 CPU 可能才是瓶颈 <a class="mk mk-judge">[判断]</a></li>
+    <li><b>持续满载会降频。</b>短基准跑出的峰值，在几小时高热负载下往往维持不住。</li>
+    <li><b>代际专属硬件能力。</b>H100 的 <a class="concept" href="F-concepts.html#c-precision" title="点此看精度位宽图解">FP8</a> 算力是 FP16 的 2 倍（990 → 1979 TFLOPS），B200 新增 FP4<sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=Summary%20of%20GPU%20specs" title="Scaling Book · 规格汇总表">[3]</a></sup>；旧卡即使软件升级也享受不到。</li>
+    <li><b>SM 之间共享 L2 会互相打架。</b>单算子基准测出的漂亮数字拼不出整网真实性能<sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=What%20Is%20a%20GPU%3F" title="Scaling Book · GPU 是什么">[1]</a></sup>。</li>
+    <li><b>没覆盖 CPU 侧瓶颈。</b>分词、采样、调度与 Python 发射都在 CPU 上，小模型高并发时 CPU 可能先打满 <a class="mk mk-judge">[判断]</a>。</li>
   </ul>
 </section>
 
+<!-- ══ ⑥ 双轨动手实验 ══ -->
 <section class="s-lab" id="s-lab">
-  <h2>动手：测出这张卡的真身</h2>
+  <h2>动手：25 行代码测出你机器的算力与带宽真身</h2>
   <div class="lab-meta">
-    <span class="plat">本地</span><span>任意显存</span><span>约 40 分钟</span>
-  </div>
-  <p>动手前先过一遍 <a href="E-cloud-setup.html">附录 E · 云环境搭建</a>——选卡、建 pod、参数默认值的核对状态都在那里。</p>
-
-  <div class="track">
-    <h3>纯算轨 <em>先做这个</em></h3>
-    <p>从规格表抄下四个数：显存容量、显存带宽、Tensor Core 稠密算力、支持的精度。算出拐点。<b>写下预测</b>：实测算力会是标称的几成？实测带宽呢？</p>
+    <span class="plat">双轨：本地 CPU（3 分钟）+ 云 GPU（20 分钟）</span><span>零卡即可起步</span>
   </div>
 
   <div class="track">
-    <h3>有卡轨 <em>了结第 2 章那笔账</em></h3>
-    <p>算力用大矩阵乘测，带宽用大张量拷贝测。两者都要跑足够多次取稳定值：</p>
-    <pre><code>import torch, time
-dev = "cuda"
+    <h3>轨道一：本地一键跑通微基准 <em>先做这个</em></h3>
+    <pre><code class="lang-bash"># 测矩阵尺寸效应 (n=256..4096) + 缓存/主存带宽悬崖 + RTX 4070 / H100 规格拆解
+python tutorial/labs/ch05_gpu_microbench.py</code></pre>
+  </div>
 
-def timeit(fn, warmup=10, iters=50):
-    for _ in range(warmup): fn()
-    torch.cuda.synchronize(); t0 = time.perf_counter()
-    for _ in range(iters): fn()
-    torch.cuda.synchronize()
-    return (time.perf_counter() - t0) / iters
+  <div class="track">
+    <h3>轨道二：云 GPU 测真实 Tensor Core 算力与 HBM 带宽 <em>有卡验证</em></h3>
+    <p>租卡见 <a href="E-cloud-setup.html">附录 E · 云环境搭建</a>，直接加 <code>--device cuda</code> 跑脚本，或运行下面核心 15 行：</p>
+    <div class="code-file"><span>GPU 算力与带宽微基准核心（ch05_gpu_microbench.py）</span><span>Python</span></div>
+    <pre><code class="lang-python"># ① 算力：大矩阵乘（尺寸够大才吃得满并行度与算术强度）
+a = torch.randn(8192, 8192, device="cuda", dtype=torch.float16)
+b = torch.randn(8192, 8192, device="cuda", dtype=torch.float16)
+<span class="code-add">t_mm = timeit(lambda: a @ b)
+print(f"FP16 Tensor Core 实测: {2 * 8192**3 / t_mm / 1e12:.1f} TFLOPS")</span>
 
-# ① 算力：大矩阵乘，尺寸要够大才能喂饱
-n = 8192
-a = torch.randn(n, n, device=dev, dtype=torch.float16)
-b = torch.randn(n, n, device=dev, dtype=torch.float16)
-t = timeit(lambda: a @ b)
-print(f"FP16 matmul: {2*n**3/t/1e12:.1f} TFLOPS")
-
-# ② 带宽：纯拷贝，读一遍写一遍
-x = torch.empty(1 &lt;&lt; 28, device=dev, dtype=torch.float16)  # 512 MB
+# ② 带宽：大张量纯拷贝（512 MB 远超 L2 缓存，读一遍写一遍记 2×）
+x = torch.empty(1 &lt;&lt; 28, device="cuda", dtype=torch.float16)
 y = torch.empty_like(x)
-t = timeit(lambda: y.copy_(x))
-print(f"bandwidth: {2*x.numel()*2/t/1e9:.0f} GB/s")</code></pre>
-    <p>算力公式里的 <code>2*n³</code> 来自第 1 章那条「每参数两次运算」；带宽公式里的 <code>2×</code> 是因为拷贝要读一次写一次。</p>
+<span class="code-add">t_cp = timeit(lambda: y.copy_(x))
+print(f"HBM 带宽实测: {2 * x.numel() * 2 / t_cp / 1e9:.0f} GB/s")</span></code></pre>
   </div>
 
-  <p class="verify"><b>验证点（本章的主线）：</b>把实测算力填回第 2 章的拐点公式。<b>然后用新拐点重做第 2 章的批大小实验</b>——吞吐开始放缓的位置，应该和新拐点吻合得比之前更好。<b>注意这里测的不是「29.15 和 58.2 两个候选哪个对」</b>：那笔账本章开头已经结了（29.15 是 CUDA Core 的 FP32 速率，不参与拐点）。这一步要回答的是<b>Tensor Core 那一档实际能跑到标称的几成</b>，也就是你这张卡真实的拐点比规格表给的 115 低多少。</p>
+  <p class="verify"><b>验证点：</b>把实测 Tensor Core 算力与实测 HBM 带宽相除，算出的真实拐点应略低于规格表上限；再用这个真实拐点对照第 2 章扫批实验的放缓位置，两者吻合度会大幅提高。</p>
 </section>
 
+<!-- ══ ⑦ 延伸阅读 ══ -->
 <section class="s-source" id="s-source">
   <h2>想深入的话</h2>
   <ul>
     <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=What%20Is%20a%20GPU%3F">Scaling Book · GPU 是什么</a>
-      <span class="why">本章第三节的完整版。SM 的四个子分区、Tensor Core 与 CUDA Core 的分工都在这里</span></li>
+      <span class="why">SM 四子分区、Tensor Core 与 CUDA Core 分工的完整版</span></li>
     <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=Memory">Scaling Book · 显存层级</a>
-      <span class="why">图 5-2 每个数字的来源。L2 的全双工特性那一段值得单独看</span></li>
+      <span class="why">图 5-2 每一层数字与 L2 全双工特性的出处</span></li>
     <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=Summary%20of%20GPU%20specs">Scaling Book · 规格汇总表</a>
-      <span class="why">V100 → B200 的容量、带宽、各精度算力一页对照，比任何规格站都干净</span></li>
+      <span class="why">V100 到 B200 逐代容量、带宽、各精度算力一页对照</span></li>
     <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=At%20the%20node%20level">Scaling Book · 节点内网络</a>
-      <span class="why">图 5-5 的来源。NVLink 逐代带宽表 + 全双工的准确定义，第 12 章会正式用到</span></li>
-    <li><a href="../../books/free/NVIDIA-CUDA-C-Programming-Guide.pdf">CUDA Programming Guide</a>
-      <span class="why">存储层级和执行模型的权威定义，第 6 章会正式用到</span></li>
-    <li><a href="../../books/free/Sze-Efficient-Processing-of-DNNs-Tutorial-Survey.pdf">Sze 等 · 高效处理深度神经网络</a>
-      <span class="why">硬件与能耗的视角。注意它是 2017 年 CNN 时代的文献，读前两章建立视角即可</span></li>
+      <span class="why">NVLink 逐代带宽表与全双工脚注，直通第 12 章</span></li>
+    <li><a href="../../books/free/NVIDIA-CUDA-C-Programming-Guide.pdf">NVIDIA CUDA C++ Programming Guide</a>
+      <span class="why">执行模型与存储层级的官方权威手册</span></li>
   </ul>
 </section>
 
+<!-- ══ ⑧ 费曼练习 ══ -->
 <section class="s-feynman" id="s-feynman">
   <h2>讲给别人听</h2>
 
@@ -433,9 +368,27 @@ print(f"bandwidth: {2*x.numel()*2/t/1e9:.0f} GB/s")</code></pre>
   </div>
 </section>
 
+<!-- ══ 折叠考据区（Diátaxis） ══ -->
+<details class="ref-drawer">
+  <summary>本章文献依据与判断声明（展开核验）</summary>
+  <div class="ref-inner">
+    <section class="s-basis" id="s-basis">
+      <h2>本章依据</h2>
+      <ul>
+        <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=What%20Is%20a%20GPU%3F">Scaling Book · GPU 是什么</a> —— SM / Tensor Core / CUDA Core 分工</li>
+        <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=Memory">Scaling Book · 显存层级</a> —— 图 5-2 各层容量与带宽</li>
+        <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=Summary%20of%20GPU%20specs">Scaling Book · 规格汇总表</a> —— V100 到 B200 逐代规格</li>
+        <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=At%20the%20node%20level">Scaling Book · 节点内网络</a> —— 三级带宽与全双工口径</li>
+        <li><a href="../../books/free/NVIDIA-CUDA-C-Programming-Guide.pdf">NVIDIA CUDA C++ Programming Guide</a> &amp; <a href="../../books/free/Machine-Learning-Systems-Vol1.pdf#page=457">MLSysBook Vol I（p.457 起）</a></li>
+      </ul>
+      <p class="basis-note">本章有 <b>4</b> 处 <code>[判断]</code>，均已在正文标出（2:4 稀疏口径提示、大矩阵实测占标称六到九成区间、无高速互联慎用 TP、CPU 侧瓶颈）；微基准实测来自 <code>labs/ch05_gpu_microbench.py</code>。</p>
+    </section>
+  </div>
+</details>
+
 <section class="ch-next">
   <h2>下一章</h2>
-  <p>本章知道了硬件长什么样，也知道了实际可达值离标称有多远。<b>那剩下的差距能不能补回来？</b>第 6 章进到 kernel 这一层：同样的数学，为什么换个写法能快一倍——以及这个"一倍"是从哪几层存储之间省出来的。</p>
+  <p>现在你已经看清芯片里四层快慢悬殊的存储金字塔。<b>第 6 章进到 Kernel 层</b>：为什么完全相同的数学，把两步合成一步、或把跨步访问改成连续访问，速度就能差出几倍甚至几十倍？</p>
 </section>
 
 </main>
@@ -444,5 +397,6 @@ print(f"bandwidth: {2*x.numel()*2/t/1e9:.0f} GB/s")</code></pre>
 <script src="../app/tutorial.js"></script>
 <script src="../app/md.js"></script>
 <script src="../app/excerpt.js"></script>
+<script src="../app/code-hl.js"></script>
 </body>
 </html>
