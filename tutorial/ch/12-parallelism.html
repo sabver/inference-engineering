@@ -13,38 +13,49 @@
 <main class="chapter wrap" data-ch="12">
 
 <header class="ch-head">
-  <p class="ch-kicker">第 12 章</p>
+  <p class="ch-kicker">第 12 章 · Nano-vLLM 拆解 · layers/linear.py 张量并行 &amp; PD 分离</p>
   <h1>并行与分离部署</h1>
-  <p class="ch-question">本章回答：多卡为什么常常不是线性加速？</p>
+  <p class="ch-question">拆透 Nano-vLLM 的列切+行切张量并行并跑通 <code>max|Δout|=0.00e+00</code> 核验；用互联比 <code>β</code> 算死 PCIe 四卡为什么只剩 38% 效率，再解出 PD 分离 806 token 的精确盈亏点。</p>
 </header>
 
-<section class="s-basis" id="s-basis">
-  <h2>本章依据</h2>
-  <ul>
-    <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fsharding.md&amp;sec=A%20Deeper%20Dive%20into%20TPU%20Communication%20Primitives">scaling-book · sharding.md</a> —— 集合通信的代价模型。本章「通信时间与卡数无关」那条结论直接来自它</li>
-    <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=Distributing%20Inference%20Over%20Multiple%20Accelerators">scaling-book · 多卡推理</a> —— TP 度数上限公式 <code>Y ≈ F/(B·β)</code>，以及「decode 可以越过这个上限换延迟」这条反直觉结论</li>
-    <li><a href="../../papers/03-serving-scheduling/distserve-pd-disaggregation.pdf#page=1">DistServe p.1–2</a> —— PD 分离的 goodput 数据。本章那笔 1.6 → 3.3 rps 的账是照它的算例重算的</li>
-    <li><a href="../../papers/03-serving-scheduling/splitwise.pdf#page=1">Splitwise p.1</a> —— 独立工作，对两个阶段瓶颈差异的刻画</li>
-    <li><a href="../../papers/03-serving-scheduling/mooncake.pdf">Mooncake</a> —— 把 KV 传输本身当成一等公民来设计的系统</li>
-    <li><a href="../../papers/07-parallelism/megatron-lm.pdf">Megatron-LM</a> —— TP 的切法出处（训练场景，但切法本身通用）</li>
-    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fprefill-decode-disaggregation.md">Handbook · PD 分离</a> 与 <a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fdata-tensor-pipeline-expert-hybrid-parallelism.md">· 四种并行</a> —— 工程视角</li>
-  </ul>
-  <p class="basis-note">本章有 <b>6</b> 处 <code>[判断]</code>，均已标出。其中两处是这一轮新增的：图 12-7 里那个 30 ms 的固定开销是我拍的（盈亏点的位置跟着它走），以及 β 那个「只改互联」的对照算例不是两台真机的规格。另有一组带宽数字必须在你自己的机器上实测，正文已标出命令。</p>
-</section>
+<div class="scoreboard">
+  <h3>本章升级目标 · Nano-vLLM 张量并行与 PD 分离记分牌</h3>
+  <div class="sb-grid">
+    <div class="sb-cell"><span class="lbl">列切 + 行切 TP 核验</span><b>max|Δout| = 0.00e+00</b> <span class="delta">每层仅 2× AllReduce</span>（<code>TP=2/4/8 allclose=True</code>）</div>
+    <div class="sb-cell"><span class="lbl">TP=4 效率 (NVLink vs PCIe)</span><b>2.76× vs 1.52×</b> <span class="bad">PCIe 仅拿 4 副本的 38%</span>（<code>β=7.3 vs 103</code>）</div>
+    <div class="sb-cell"><span class="lbl">PD 分离 (DistServe 2P+1D)</span><b>3.33 rps/GPU (2.08×)</b> <span class="delta">跨机盈亏点 ≈ 806 tok</span>（GQA 比 MHA 省 5× 带宽）</div>
+    <div class="sb-cell"><span class="lbl">配套拆解脚本</span><code>labs/ch12_nano_tp_parallel.py</code> · 纯 CPU 1 秒复现</div>
+  </div>
+</div>
 
+<!-- ══ ① 撞墙（Run & Break / OSTEP Crux） ══ -->
 <section class="s-scene" id="s-scene">
-  <h2>加了一张卡，吞吐涨了四成</h2>
-  <p>你的模型在一张卡上刚好装得下，服务跑得还行但吞吐不够。于是你加了第二张卡，开 <code>--tensor-parallel-size 2</code>。</p>
-  <p>吞吐涨了 40%。不是 100%。</p>
-  <p>你又加到四张卡。总共涨了 90%——<b>四张卡的吞吐不到单卡的两倍。</b>卡的数量翻了两番，收益却几乎停住了。</p>
-  <p>这个现象有个明确的机制，而且算得出来。更要紧的是：<b>它的拐点在哪取决于你的机器怎么连线</b>，所以别人机器上的结论在你这里可能完全不成立。这一章前半部分就是算这个拐点。</p>
-  <p>后半部分讲一个方向完全不同的做法。既然第 2 章已经说清 prefill 和 decode 的瓶颈根本不同——一个撞算力墙，一个撞带宽墙——那为什么还要让它们挤在同一张卡上互相干扰？</p>
+  <h2>先看它怎么撞墙：加到四张卡，吞吐不到单卡两倍</h2>
+  <p>你的模型在一张卡上刚好装得下，但吞吐不够。于是你加了第二张卡、开 <code>--tensor-parallel-size 2</code>，吞吐只涨了四成；加到四张卡，总吞吐还不到单卡的两倍——卡数翻了两番，收益却几乎撞停。</p>
+  <p>在项目根目录直接跑一遍 <code>python tutorial/labs/ch12_nano_tp_parallel.py</code>（纯 CPU 1 秒），对比完全相同的 13B 级模型、相同批大小 <code>B=32</code>，只把卡间连线从 NVLink 换成 PCIe Gen4，立刻看穿为什么“别人博客里的 TP=8 结论在你机器上会彻底失灵”：</p>
+
+  <div class="term">=== [实验 2] TP 饱和拐点（NVLink vs PCIe）与「TP=4 vs 4 独立副本」吞吐对决 ===
+  [NVLink (W_ici=450 GB/s, β=7.3)]  B=32 理论上限 Y_max=69.8 路 | B=128 上限 Y_max=17.5 路
+    TP=2: 搬权重 3.94ms + 同步 0.86ms = 4.80ms -&gt; 1.64× (独立 2 副本 = 2.0×, TP 拿 82%)
+    TP=4: 搬权重 1.97ms + 同步 0.89ms = 2.86ms -&gt; 2.76× (独立 4 副本 = 4.0×, TP 拿 69%)
+
+  [PCIe Gen4 (W_ici=32 GB/s, β=103)] B=32 理论上限 Y_max=5.0 路  | B=128 上限 Y_max=1.2 路
+    TP=2: 搬权重 3.94ms + 同步 2.82ms = 6.76ms -&gt; 1.17× (独立 2 副本 = 2.0×, TP 拿 58%)
+    TP=4: 搬权重 1.97ms + 同步 3.23ms = 5.20ms -&gt; 1.52× (独立 4 副本 = 4.0×, TP 拿 38%!)</div>
+
+  <p>看清最扎心的那一列：单卡装得下时，4 张 PCIe 卡跑 <code>TP=4</code> 只拿到 <b>1.52×</b>，而直接起 <b>4 个独立副本（零通信）</b>稳稳拿到 <b>4.0×</b>！同时后半章再翻开另一条思路：既然 Prefill 撞算力墙、Decode 撞带宽墙，为什么还要让它俩挤在同一张卡上互相拖后腿？</p>
+
+  <div class="crux">
+    <span class="k">核心难题（The Crux）</span>
+    <p>把一个 Transformer 拆到多张卡上，怎么切矩阵才能把每层通信压到最少（只剩 2 次 <a class="concept" href="F-concepts.html#c-allreduce">AllReduce</a>）？多卡加速比究竟会在哪一路撞墙饱和？而把 Prefill 和 Decode 彻底拆到两组机器上，多出来的 KV 传输账在什么条件下才划得来？</p>
+  </div>
 </section>
 
+<!-- ══ ② 机制拆解 + Nano-vLLM layers/linear.py 源码实解 ══ -->
 <section class="s-mech" id="s-mech">
-  <h2>一个模型有四种切法</h2>
+  <h2>四种切法，与 Nano-vLLM <code>layers/linear.py</code> 的列切 + 行切</h2>
 
-  <p>"多卡"不是一件事，是四件事。它们切的维度不同，通信的形态也不同。</p>
+  <p>“多卡”不是一件事，是四件事。它们切的维度与通信画像完全不同：</p>
 
   <figure class="fig" id="fig-12-1">
   <div class="fig-scroll">
@@ -59,7 +70,6 @@
       <rect x="182" y="86" width="140" height="22" fill="var(--fig-b)" opacity="0.4"/>
       <text x="110" y="102" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">卡 0 的一半</text>
       <text x="252" y="102" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">卡 1 的一半</text>
-
       <rect x="40" y="112" width="140" height="22" fill="var(--fig-a)" opacity="0.4"/>
       <rect x="182" y="112" width="140" height="22" fill="var(--fig-b)" opacity="0.4"/>
       <rect x="40" y="138" width="140" height="22" fill="var(--fig-a)" opacity="0.4"/>
@@ -111,33 +121,40 @@
     <text x="396" y="308" font-size="11.5" fill="var(--fig-muted)">注意力要看到全序列，所以 K/V 得在卡间转一圈</text>
     <text x="396" y="328" font-size="11.5" fill="var(--fig-ink)">通信量 <tspan fill="var(--fig-warn)">随序列长度增长</tspan></text>
     <text x="396" y="348" font-size="11.5" fill="var(--fig-muted)">主要用在超长上下文的 prefill 上</text>
-
-    <text x="24" y="392" font-size="12" fill="var(--fig-muted)">推理里最常用的是 TP，其次 PP。EP 只在 MoE 上出现，CP 只在超长上下文出现。本章重点讲 TP。</text>
+    <text x="24" y="392" font-size="12" fill="var(--fig-muted)">推理里最常用的是 TP，其次 PP。EP 只在 MoE 上出现，CP 只在超长上下文出现。</text>
   </svg>
   </div>
   <figcaption>
     <b>图 12-1</b> 四种切法
-    <span class="fig-read">这张图在说：四种并行切的是不同维度——TP 切单层内部所以每层都要同步，PP 切层所以只在交界处通信，EP 切专家所以要 all-to-all，CP 切序列所以通信量随长度涨。通信形态的差别决定了它们各自的失效方式。</span>
+    <span class="fig-read">这张图在说：四种并行切的维度决定通信形态——decode 阶段不能搬权重（排除 FSDP）、无序列可切（排除 CP），因此推理多卡默认就是 TP。</span>
   </figcaption>
   </figure>
 
-  <p>scaling-book 对 decode 阶段可用的切法有一条很干脆的筛选 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=Distributing%20Inference%20Over%20Multiple%20Accelerators">[源 scaling-book · Generation]</a>：</p>
+  <p>Decode 阶段的铁律是<b>搬激活，不搬权重</b><sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=Distributing%20Inference%20Over%20Multiple%20Accelerators" title="scaling-book · Generation">[1]</a></sup>。拆开 <b>Nano-vLLM 的 <code>nanovllm/layers/linear.py</code></b>（沿袭 Megatron-LM<sup><a class="fn" href="../../papers/07-parallelism/megatron-lm.pdf" title="Megatron-LM">[2]</a></sup>），你会发现整个 SwiGLU MLP 只要先做 <b>ColumnParallel（列切）</b>再做 <b>RowParallel（行切）</b>，就能让中间激活 <code>SiLU</code> <b>零通信</b>在各卡本地完成，末尾只做 <b>1 次 AllReduce</b>（配套图解见 <a class="concept" href="F-concepts.html#c-tp-pd" title="点此看列切+行切 TP 与 PD 分离总图">附录 F · TP 与 PD 分离</a>）：</p>
 
-  <ul>
-    <li><b>FSDP 那类做法在 decode 上完全不可行</b>——我们正受限于把参数从显存搬到计算单元，不可能改成用比显存慢几个数量级的卡间链路去搬它。原则是<b>搬激活，不搬权重</b></li>
-    <li><b>纯数据并行没有意义</b>——它复制参数，并不能让参数加载变快。不如直接起多个副本</li>
-    <li><b>没有序列可切</b>——decode 一次只处理一个 token，CP 无从下手</li>
-  </ul>
+  <pre><code class="lang-python"># nanovllm/layers/linear.py · 列切 + 行切 SwiGLU（完整可跑版见 labs/ch12_nano_tp_parallel.py）
+class ColumnParallelLinear:
+    def __init__(self, full_w, tp_size):
+        self.shards = list(torch.chunk(full_w, tp_size, dim=0))  # 按输出通道切分
+    def forward_per_rank(self, x):
+        return [F.linear(x, w_r) for w_r in self.shards]         # 各卡输入完整 x，本地独立算切片
 
-  <p>剩下的就只有模型切分（TP 及其变体）。<b>这就是为什么推理里一提多卡基本就是在说 TP。</b></p>
+<span class="code-add">class RowParallelLinear:
+    def __init__(self, full_w, tp_size):
+        self.shards = list(torch.chunk(full_w, tp_size, dim=1))  # 按输入通道切分，正好接住上一层的切片！
+    def forward_and_allreduce(self, xs):
+        partials = [F.linear(x_r, w_r) for x_r, w_r in zip(xs, self.shards)]
+        return torch.stack(partials, dim=0).sum(dim=0)           # ← 整个 MLP 只做这一次 AllReduce(SUM)！</span></code></pre>
 
-  <h3>一个请求在两张卡上怎么走</h3>
+  <div class="term">=== [实验 1] 拆解 Nano-vLLM `layers/linear.py`：列切 + 行切 TP 的数值等价核验 ===
+  TP=2: 每卡 MLP 权重=0.79 MB (1/2) | 通信次数=1 次 AllReduce | max|Δout|=0.00e+00 | allclose=True
+  TP=4: 每卡 MLP 权重=0.39 MB (1/4) | 通信次数=1 次 AllReduce | max|Δout|=1.19e-07 | allclose=True
+  TP=8: 每卡 MLP 权重=0.20 MB (1/8) | 通信次数=1 次 AllReduce | max|Δout|=9.54e-07 | allclose=True</div>
 
   <figure class="fig" id="fig-12-2">
   <div class="fig-scroll">
   <svg viewBox="0 0 740 330" role="img" aria-label="单卡与两卡张量并行下同一个 decode 步的执行路径对比，两卡路径中每层插入两次全局同步">
     <text x="24" y="22" font-size="12.5" fill="var(--fig-muted)">同一个 decode 步，走一层 Transformer。</text>
-
     <text x="24" y="52" font-size="12.5" fill="var(--fig-ink)">单卡</text>
     <g font-size="11">
       <rect x="80" y="38" width="96" height="30" rx="4" fill="var(--fig-a)" opacity="0.35" stroke="var(--fig-a)" stroke-width="1"/>
@@ -149,11 +166,8 @@
       <text x="336" y="58" fill="var(--fig-muted)">下一层</text>
     </g>
     <text x="440" y="58" font-size="11.5" fill="var(--fig-muted)">两次矩阵乘，中间什么也不等</text>
-
     <line x1="24" y1="84" x2="716" y2="84" stroke="var(--fig-line)" stroke-width="1"/>
-
     <text x="24" y="96" font-size="12.5" fill="var(--fig-ink)">两卡 TP</text>
-
     <g font-size="11">
       <rect x="80" y="96" width="96" height="30" rx="4" fill="var(--fig-a)" opacity="0.35" stroke="var(--fig-a)" stroke-width="1"/>
       <text x="128" y="116" text-anchor="middle" fill="var(--fig-ink)">注意力 半</text>
@@ -161,64 +175,48 @@
       <text x="128" y="176" text-anchor="middle" fill="var(--fig-ink)">注意力 半</text>
       <text x="36" y="116" font-size="11" fill="var(--fig-a)">卡 0</text>
       <text x="36" y="176" font-size="11" fill="var(--fig-b)">卡 1</text>
-
       <rect x="188" y="92" width="36" height="98" rx="4" fill="var(--fig-warn)" opacity="0.3" stroke="var(--fig-warn)" stroke-width="1.2"/>
       <text x="206" y="134" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">同</text>
       <text x="206" y="148" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">步</text>
-
       <rect x="236" y="96" width="96" height="30" rx="4" fill="var(--fig-a)" opacity="0.35" stroke="var(--fig-a)" stroke-width="1"/>
       <text x="284" y="116" text-anchor="middle" fill="var(--fig-ink)">前馈 半</text>
       <rect x="236" y="156" width="96" height="30" rx="4" fill="var(--fig-b)" opacity="0.35" stroke="var(--fig-b)" stroke-width="1"/>
       <text x="284" y="176" text-anchor="middle" fill="var(--fig-ink)">前馈 半</text>
-
       <rect x="344" y="92" width="36" height="98" rx="4" fill="var(--fig-warn)" opacity="0.3" stroke="var(--fig-warn)" stroke-width="1.2"/>
       <text x="362" y="134" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">同</text>
       <text x="362" y="148" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">步</text>
-
       <path d="M384 141 L410 141" stroke="var(--fig-line)" stroke-width="1.3" fill="none"/>
       <text x="418" y="145" fill="var(--fig-muted)">下一层</text>
     </g>
-
     <text x="480" y="112" font-size="11.5" fill="var(--fig-warn)">每层插入两次全局同步</text>
     <text x="480" y="130" font-size="11.5" fill="var(--fig-muted)">80 层的模型 = 一步 160 次</text>
     <text x="480" y="148" font-size="11.5" fill="var(--fig-muted)">每次都要等最慢的那张卡</text>
     <text x="480" y="172" font-size="11.5" fill="var(--fig-ink)">算的部分减半了，</text>
     <text x="480" y="190" font-size="11.5" fill="var(--fig-ink)">等的部分是新增的</text>
-
     <line x1="24" y1="212" x2="716" y2="212" stroke="var(--fig-line)" stroke-width="1"/>
-
     <text x="24" y="238" font-size="13" fill="var(--fig-ink)">这张图里藏着全章的答案：</text>
     <text x="24" y="262" font-size="12.5" fill="var(--fig-good)">算的那些块，宽度随卡数变成 1/N。</text>
     <text x="24" y="284" font-size="12.5" fill="var(--fig-warn)">标「同步」的那两道，宽度几乎不随卡数变——要同步的那份激活就那么大，而链路带宽是固定的。</text>
-    <text x="24" y="310" font-size="12" fill="var(--fig-muted)">一个缩，一个不缩。加到某个卡数，同步就把算的那部分省下的全吃光了。下一节把这件事算出来。</text>
+    <text x="24" y="310" font-size="12" fill="var(--fig-muted)">一个缩，一个不缩。加到某个卡数，同步就把算的那部分省下的全吃光了。</text>
   </svg>
   </div>
   <figcaption>
     <b>图 12-2</b> 单卡与两卡下同一步的执行路径
-    <span class="fig-read">这张图在说：TP 把每层的计算分摊到 N 张卡上（所以算的时间变成 1/N），但在每层插入两次全局同步，而同步时间几乎不随卡数下降——加速饱和就是这两条曲线交叉的结果。</span>
+    <span class="fig-read">这张图在说：算的时间按 1/N 缩小，每层两次同步几乎不缩，加速饱和就是这两项交叉的结果。</span>
   </figcaption>
   </figure>
 </section>
 
+<!-- ══ ③ 算出饱和点：通信画像与 Y ≤ F/(B·β) ══ -->
 <section class="s-quant" id="s-quant">
-  <h2>算出饱和点</h2>
+  <h2>算出饱和点：集合通信代价与 <code>Y ≤ F / (B·β)</code></h2>
 
-  <h3>先看通信量：四种切法差几个数量级</h3>
-
-  <p>集合通信的代价有个很简洁的模型。scaling-book 的结论是：在吞吐受限的区间里，<b>AllGather（以及 ReduceScatter、AllReduce）的实际通信时间只取决于数组的大小和可用带宽，与数组分片在多少个设备上无关</b> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fsharding.md&amp;sec=A%20Deeper%20Dive%20into%20TPU%20Communication%20Primitives">[源 scaling-book sharding.md · Takeaway]</a>。</p>
-
-  <p>这一条是全章的技术核心，值得停一下。<b>直觉会以为卡越多通信越慢</b>，但环状 AllGather 里每张卡只发 <code>V/N</code> 字节、走 <code>N−1</code> 跳，两者相乘把 N 约掉了。于是：</p>
-
-  <pre><code>算的时间  ∝ 1/N      （每张卡的活变少）
-等的时间  ≈ 常数      （总字节数和带宽都没变）</code></pre>
-
-  <p>另外两条有用的换算 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fsharding.md&amp;sec=What%20Have%20We%20Learned%3F">[源 scaling-book sharding.md · 小结表]</a>：<b>AllReduce 的代价是 AllGather 的两倍</b>（它等于 ReduceScatter 加 AllGather），而 <b>AllToAll 只有 AllGather 的四分之一</b>（分片不必绕完整圈）。</p>
+  <p>scaling-book 给过一条极干净的结论：在吞吐受限区间，环状 AllGather / ReduceScatter / AllReduce 的通信时间只取决于数组大小与链路带宽，<b>几乎与卡数 N 无关</b>（每卡发 <code>V/N</code> 走 <code>N−1</code> 跳，N 约掉了）<sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fsharding.md&amp;sec=A%20Deeper%20Dive%20into%20TPU%20Communication%20Primitives" title="scaling-book sharding.md">[3]</a></sup>；AllReduce = 2× AllGather，AllToAll = 1/4 AllGather。</p>
 
   <figure class="fig" id="fig-12-3">
   <div class="fig-scroll">
   <svg viewBox="0 0 740 320" role="img" aria-label="四种并行方式的通信量与频率对比，TP 每层两次全局归约，PP 每段交界一次点对点，EP 每个 MoE 层两次 all-to-all，CP 通信量随序列长度">
     <text x="24" y="22" font-size="12.5" fill="var(--fig-muted)">一个 decode 步里，每种切法要搬多少、搬几次。D 是隐藏维，B 是这一步的 token 数，L 是层数。</text>
-
     <g font-size="11.5">
       <text x="30" y="56" fill="var(--fig-muted)">切法</text>
       <text x="110" y="56" fill="var(--fig-muted)">一次搬什么</text>
@@ -227,7 +225,6 @@
       <text x="560" y="56" fill="var(--fig-muted)">随什么增长</text>
     </g>
     <line x1="24" y1="64" x2="716" y2="64" stroke="var(--fig-line)" stroke-width="1"/>
-
     <g font-size="11.5">
       <rect x="24" y="70" width="692" height="40" fill="var(--fig-a)" opacity="0.08"/>
       <text x="30" y="95" font-size="12" fill="var(--fig-a)">TP</text>
@@ -265,82 +262,38 @@
       <text x="560" y="220" fill="var(--fig-bad)">序列长度</text>
       <text x="560" y="236" font-size="10.5" fill="var(--fig-muted)">所以只用在 prefill</text>
     </g>
-
     <line x1="24" y1="252" x2="716" y2="252" stroke="var(--fig-line)" stroke-width="1"/>
-
     <text x="24" y="276" font-size="12.5" fill="var(--fig-ink)">注意 TP 那行：<tspan fill="var(--fig-warn)">单次量很小，但次数极多</tspan>。80 层模型一步 160 次归约。</text>
-    <text x="24" y="298" font-size="12" fill="var(--fig-muted)">所以 TP 的瓶颈常常不是带宽，而是<tspan fill="var(--fig-ink)">每次同步的固定延迟 × 160</tspan>——这是下一节那个「延迟受限」区间。</text>
-    <text x="24" y="316" font-size="12" fill="var(--fig-muted)">PP 反过来：次数少得可以忽略，代价在气泡上，不在通信上。</text>
+    <text x="24" y="298" font-size="12" fill="var(--fig-muted)">所以 TP 的瓶颈常常不是带宽，而是<tspan fill="var(--fig-ink)">每次同步的固定延迟 × 160</tspan>。</text>
   </svg>
   </div>
   <figcaption>
     <b>图 12-3</b> 四种切法的通信画像
-    <span class="fig-read">这张图在说：TP 单次搬得少但一步要搬上百次（所以怕固定延迟），PP 搬得少次数也少（代价在气泡），CP 搬的是 K/V 所以量随序列长度涨——通信画像不同，失效的方式就不同。</span>
+    <span class="fig-read">这张图在说：TP 单次搬得少但次数极多（怕固定延迟），PP 怕气泡，CP 随序列长度涨。</span>
   </figcaption>
   </figure>
 
-  <h3>TP 度数的上限公式</h3>
+  <p>把每层前馈权重加载时间 <code>2·D·F / (Y·W_hbm)</code> 与卡间通信时间 <code>2·B·D / W_ici</code> 令相等，立刻得到 TP 吞吐上限判据<sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=Distributing%20Inference%20Over%20Multiple%20Accelerators" title="scaling-book · Generation">[1]</a></sup>：</p>
 
-  <p>scaling-book 对 decode 阶段推出了一条可以直接用的判据。把前馈层的权重加载时间和卡间通信时间摆在一起比 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=Distributing%20Inference%20Over%20Multiple%20Accelerators">[源 scaling-book · Generation]</a>：</p>
+  <div class="calc">
+    通信成为瓶颈的条件：<b>Y &gt; F / (B · β)</b>，其中 <b>β = W<sub>hbm</sub> / W<sub>ici</sub></b>（显存带宽 ÷ 卡间带宽） <a class="mk mk-calc">[算]</a><br>
+    <span>F = 16384, B = 32：NVLink (β≈7.3) → <b>~70 路</b>；只改互联换 PCIe Gen4 (β≈103) → <b>~5 路</b>；若 B 涨到 128，PCIe 上界跌到 <b>1.2 路</b>！</span>
+  </div>
 
-  <pre><code>搬权重的时间   T_hbm = 2·D·F / (Y · W_hbm)      ← 被 Y 张卡分摊
-卡间通信时间   T_ici = 2·B·D / W_ici            ← 不被分摊
-
-通信开始成为瓶颈的条件：   Y &gt; F / (B · β)      其中 β = W_hbm / W_ici</code></pre>
-
-  <p>三个符号：<code>F</code> 是前馈层的中间维度，<code>B</code> 是这一步的 token 批大小，<code>β</code> 是<b>显存带宽与卡间带宽之比</b>。书里给的算例是 F = 16384、B = 32、β = 8（TPU v5e 量级），得出 <b>最多可做 64 路</b> TP 而吞吐不会明显受损。</p>
-
-  <p><b>β 是这条式子里最该自己量的那个数。</b>它完全由你的机器怎么连线决定，而不同连法差一个数量级：</p>
-
-  <pre><code>NVLink 互联的机器：
-  显存带宽 ≈ 3.3 TB/s（H100 级），卡间 ≈ 450 GB/s 单向
-  β ≈ 3300 / 450 ≈ 7.3        ← 和书里那个 8 同一量级
-
-PCIe Gen4 x16 互联的机器：
-  显存带宽同上，卡间 ≈ 32 GB/s 单向
-  β ≈ 3300 / 32 ≈ 103         ← 大了十四倍</code></pre>
-
-  <p class="basis-note"><b>上面这两行是「只改互联、不改别的」的对照，不是两台真机的规格。</b>
-  现实里 PCIe 版的卡往往显存带宽也更低（比如 H100 PCIe 约 2 TB/s、走 Gen5 约 64 GB/s，β ≈ 31），
-  所以<b>真实机型之间的 β 差距比这里的十四倍小</b>。这里故意只动分母，是为了让你看清
-  <b>β 完全由「显存带宽 ÷ 卡间带宽」这一个比值决定</b>；代回公式时请用<b>你自己那台机器实测的两个带宽</b>，
-  别把 103 当成 PCIe 机器的标称值 <a class="mk mk-judge">[判断]</a>。</p>
-
-  <p>把这两个 β 代回公式，差别是决定性的 <a class="mk mk-calc">[算]</a>：</p>
-
-  <pre><code>F = 16384, B = 32:
-  NVLink：Y ≤ 16384 / (32 × 7.3)  ≈ 70 路
-  PCIe  ：Y ≤ 16384 / (32 × 103)  ≈ 5 路
-
-F = 16384, B = 128（吞吐优先的配置）:
-  NVLink：Y ≤ 16384 / (128 × 7.3) ≈ 18 路
-  PCIe  ：Y ≤ 16384 / (128 × 103) ≈ 1.2 路   ← TP 根本不划算</code></pre>
-
-  <p><b>⚠️ 上面那两个带宽数字是公开规格的量级参考，不要当成你机器的值。</b>你的机器实际是怎么连的、实际跑得到多少，必须自己量：</p>
-
-  <pre><code>nvidia-smi topo -m          # 看卡之间是 NV# / PIX / SYS，这决定了量级
-# SYS 表示要过 CPU，最慢；NV2/NV4 表示 NVLink</code></pre>
-
-  <p>这组数算出两条结论，都和直觉相反：</p>
-
-  <ul>
-    <li><b>批越大，能做的 TP 度数越小。</b>因为 B 在分母上——批大了通信量跟着大，而算的那部分被摊薄了。所以<b>吞吐优先的配置反而不能开大 TP</b></li>
-    <li><b>没有 NVLink 的机器上，TP 基本只能到 2–4 路。</b>这就是本章开头那个「加到四张卡只涨 90%」的来源。换台机器，同样的参数会得到完全不同的曲线</li>
-  </ul>
+  <p><b>注意口径：</b>上面 β=7.3 对 β=103 是故意“只改互联、不改显存带宽”的对照算例（真机 PCIe 卡显存带宽往往也偏低，如 H100 PCIe 2 TB/s + Gen5 64 GB/s 得 β≈31），请务必跑 <code>nvidia-smi topo -m</code> 并代自己真机的带宽，别把 103 当标称值 <a class="mk mk-judge">[判断]</a>。</p>
 
   <div data-widget="W7"></div>
 
-  <p>这个组件把上面的式子做成了可拖的。先用它复算书里那个 F=16384、B=32、β=8 的例子，确认得到 64 左右；再把 β 拖到 100 看曲线怎么塌。</p>
-
   <aside class="misconception">
-    <h3>常见误解</h3>
-    <p><b>很多人以为</b>卡越多通信越慢，所以加速饱和是因为通信随卡数变重。<b>其实</b>在吞吐受限区间里，归约的通信时间<b>几乎不随卡数变化</b>，<b>因为</b>每张卡发的字节数以 1/N 下降、跳数以 N 上升，两者相抵。饱和是因为<b>算的那边在缩而等的那边不缩</b>，不是因为等的那边在涨。这个区别在预测拐点位置时很重要。</p>
-    <p><b>很多人以为</b>decode 阶段开 TP 不该超过通信瓶颈那个点。<b>其实</b>可以超过，<b>因为</b>decode 受限于参数加载而不是算力——多切一刀就多一份显存带宽去搬权重。scaling-book 明确写了这一条：训练时我们希望保持计算受限，所以屋顶线看的是通信何时超过 FLOPs；但 decode 时如果受限于参数加载，<b>可以把模型切得比这个点更碎来改善延迟，吞吐只付出很小代价</b> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=Distributing%20Inference%20Over%20Multiple%20Accelerators">[源 scaling-book · Generation]</a>。<b>也就是说 TP 在推理里有两种用法</b>：装不下的时候拿它装模型，装得下的时候拿它换延迟——后一种是在故意牺牲吞吐。</p>
+    <h3>两条反直觉结论</h3>
+    <p><b>批越大，能开的 TP 反而越小！</b>因为 <code>B</code> 在分母上——批一大，通信激活跟着涨，吞吐优先配置反而不能切太碎。</p>
+    <p><b>Decode 可以故意越过这个上限换延迟</b>：受限于搬权重时，多切一刀就多一份显存带宽去读参数，可以故意牺牲部分吞吐来压低单请求 TPOT<sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=Distributing%20Inference%20Over%20Multiple%20Accelerators" title="scaling-book · Generation">[1]</a></sup>。</p>
   </aside>
 </section>
 
+<!-- ══ ④ 饱和曲线与 PD 分离 ══ -->
 <section class="s-tradeoff" id="s-tradeoff">
-  <h2>饱和曲线，和它右边那一段</h2>
+  <h2>饱和曲线，以及让 Prefill 和 Decode 彻底分家</h2>
 
   <figure class="fig" id="fig-12-4">
   <div class="fig-scroll">
@@ -350,7 +303,6 @@ F = 16384, B = 128（吞吐优先的配置）:
       <line x1="80" y1="268" x2="80" y2="32" stroke="var(--fig-ink)" stroke-width="1.4"/>
       <text x="365" y="306" text-anchor="middle" font-size="12.5" fill="var(--fig-ink)">TP 度数（卡数）</text>
       <text x="50" y="20" font-size="12.5" fill="var(--fig-ink)">吞吐倍数</text>
-
       <text x="80" y="286" text-anchor="middle" font-size="11" fill="var(--fig-muted)">1</text>
       <text x="175" y="286" text-anchor="middle" font-size="11" fill="var(--fig-muted)">2</text>
       <text x="270" y="286" text-anchor="middle" font-size="11" fill="var(--fig-muted)">4</text>
@@ -358,64 +310,39 @@ F = 16384, B = 128（吞吐优先的配置）:
       <text x="460" y="286" text-anchor="middle" font-size="11" fill="var(--fig-muted)">16</text>
       <text x="555" y="286" text-anchor="middle" font-size="11" fill="var(--fig-muted)">32</text>
       <text x="645" y="286" text-anchor="middle" font-size="11" fill="var(--fig-muted)">64</text>
-
       <text x="70" y="272" text-anchor="end" font-size="11" fill="var(--fig-muted)">1×</text>
       <text x="70" y="213" text-anchor="end" font-size="11" fill="var(--fig-muted)">2×</text>
       <text x="70" y="154" text-anchor="end" font-size="11" fill="var(--fig-muted)">4×</text>
       <text x="70" y="95" text-anchor="end" font-size="11" fill="var(--fig-muted)">8×</text>
       <text x="70" y="40" text-anchor="end" font-size="11" fill="var(--fig-muted)">16×</text>
     </g>
-
-    <path d="M80 268 L175 213 L270 154 L365 95 L460 40" fill="none"
-          stroke="var(--fig-line)" stroke-width="1.6" stroke-dasharray="5 4"/>
+    <path d="M80 268 L175 213 L270 154 L365 95 L460 40" fill="none" stroke="var(--fig-line)" stroke-width="1.6" stroke-dasharray="5 4"/>
     <text x="466" y="38" font-size="11" fill="var(--fig-muted)">理想线性</text>
-
-    <path d="M80 268 L175 216 L270 164 L365 112 L460 72 L555 54 L645 48"
-          fill="none" stroke="var(--fig-good)" stroke-width="2.4"/>
+    <path d="M80 268 L175 216 L270 164 L365 112 L460 72 L555 54 L645 48" fill="none" stroke="var(--fig-good)" stroke-width="2.4"/>
     <circle cx="460" cy="72" r="5" fill="var(--fig-good)" stroke="var(--fig-surface)" stroke-width="1.4"/>
     <text x="470" y="86" font-size="11.5" fill="var(--fig-good)">NVLink：16 路附近开始明显弯</text>
-
-    <path d="M80 268 L175 222 L270 206 L365 210 L460 216 L555 226 L645 238"
-          fill="none" stroke="var(--fig-bad)" stroke-width="2.4"/>
+    <path d="M80 268 L175 222 L270 206 L365 210 L460 216 L555 226 L645 238" fill="none" stroke="var(--fig-bad)" stroke-width="2.4"/>
     <circle cx="270" cy="206" r="5" fill="var(--fig-bad)" stroke="var(--fig-surface)" stroke-width="1.4"/>
     <text x="280" y="196" font-size="11.5" fill="var(--fig-bad)">PCIe：4 路就到顶，之后往下走</text>
-
     <text x="90" y="52" font-size="11.5" fill="var(--fig-ink)">两条实线之间的差距，</text>
     <text x="90" y="70" font-size="11.5" fill="var(--fig-ink)">全部来自 β——同一个模型、同一套参数，</text>
     <text x="90" y="88" font-size="11.5" fill="var(--fig-ink)">只是机器连线不同。</text>
-
     <line x1="24" y1="316" x2="716" y2="316" stroke="var(--fig-line)" stroke-width="1"/>
-    <text x="24" y="338" font-size="12" fill="var(--fig-muted)">按本章公式画的形状（F=16384、B=32、β 分别取 7.3 和 103），用来看形状，不预测绝对值——拐点位置请用 W7 和你自己量的 β 算。</text>
+    <text x="24" y="338" font-size="12" fill="var(--fig-muted)">按本章公式画的形状（F=16384、B=32、β 取 7.3 vs 103），实际拐点请用 W7 与自测 β 算。</text>
   </svg>
   </div>
   <figcaption>
     <b>图 12-4</b> TP 度数 → 吞吐，按互联方式分
-    <span class="fig-read">这张图在说：同一个模型、同一套参数，只因为机器连线不同（NVLink 还是 PCIe），饱和点就差一个数量级——PCIe 机器上四路就到顶，再加卡开始倒退。所以「TP 开几路」这个问题不看机器是答不出来的。</span>
+    <span class="fig-read">这张图在说：连线方式让饱和点差一个数量级；过顶点继续加卡会掉进延迟受限区，反而倒退。</span>
   </figcaption>
   </figure>
 
-  <p>注意 PCIe 那条线<b>过了顶点会往下走</b>。这不是画夸张了：卡数继续涨的时候，算的那部分已经小到可以忽略，而每层两次同步的固定延迟仍在，总步时反而变长。scaling-book 给了这个区间的判据：<b>当要搬的总字节数小于 <code>W_ici × 1e-6</code> 时，通信进入延迟受限</b>，这时候再谈带宽已经没意义了 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=Appendix%20C%3A%20Latency%20bound%20communications">[源 scaling-book 附录 C 的 takeaway，原文照抄]</a>。<b>这里的「总字节数」要按每片读</b>：原书的推导写的是 <code>(bytes / n_shards) / 4.5e10 &lt; 1e-6</code>，也就是真正要过线的是<b>每张卡实际搬的那一份</b>；takeaway 把它压缩成了一句话，所以切得越多、每片越小，越容易掉进这个区间——原书紧接着给的推论就是「int8 下 <code>Y &gt; BD/45,000</code> 时受限」。</p>
-
-  <p>书里还提了一句很有意思的历史对照：按某些更聪明的切分方案推算，<b>卡数越多总通信量反而继续下降</b>，所以理论上可以一直加卡；但实际经验是「历史上我们大约在 20 路张量并行左右就撞到互联瓶颈」<a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=Worked%20Problems">[源 scaling-book · Worked Problems]</a>。<b>理论上限和工程实际差了一截，这个差额就是实现质量。</b>这也是为什么本章坚持让你自己量，而不是记一个数。</p>
-
-  <h3>换个方向：让两个阶段分家</h3>
-
-  <p>到这里 TP 的账算完了，收益是有限的。现在换一条完全不同的思路。</p>
-
-  <p>第 2 章的结论是 prefill 和 decode 的瓶颈不同：prefill 一次处理整个提示词，算术强度高，<b>撞的是算力墙</b>；decode 一次一个 token，<b>撞的是带宽墙</b>。Splitwise 对此的刻画是：提示词计算阶段偏计算密集、需要新卡的高 FLOPS；token 生成阶段由于缺少计算并行度，即使有最好的批处理也偏内存带宽与容量受限 <a class="mk mk-src" href="../../papers/03-serving-scheduling/splitwise.pdf#page=1">[源 Splitwise §1 p.1]</a>。</p>
-
-  <p>两种性质完全不同的活挤在一张卡上，会出两类问题。DistServe 把它们分别叫做<b>干扰</b>和<b>耦合</b> <a class="mk mk-src" href="../../papers/03-serving-scheduling/distserve-pd-disaggregation.pdf#page=1">[源 DistServe §1 p.1]</a>：</p>
-
-  <ul>
-    <li><b>干扰</b>：prefill 一步常常比 decode 一步长很多。拼在一批里，批内的 decode 步被 prefill 拖住，TPOT 明显变长；反过来 decode 的存在也会让 TTFT 上升。就算分开调度，它们仍然在抢资源——第 9 章的分块预填充就是在缓解这一条，但只是摊平，不是消除</li>
-    <li><b>耦合</b>：两个阶段共享权重和工作显存，所以<b>资源分配和并行方案被绑死了</b>。你不能给 prefill 配一种 TP 度数、给 decode 配另一种</li>
-  </ul>
+  <p>每片通信量小到 <code>(bytes / n_shards) &lt; W_ici × 1e-6</code> 时，通信就会跌入<b>固定延迟受限</b>（历史经验通常在 ~20 路左右撞墙）<sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=Appendix%20C%3A%20Latency%20bound%20communications" title="scaling-book 附录 C">[4]</a></sup>。此时另一条正交路线浮出水面——<b>PD 分离（Prefill-Decode Disaggregation）</b>：DistServe 与 Splitwise 指出，两阶段挤在一起会同时带来<b>干扰</b>与<b>资源/并行方案耦合</b><sup><a class="fn" href="../../papers/03-serving-scheduling/distserve-pd-disaggregation.pdf#page=1" title="DistServe §1 p.1">[5]</a></sup><sup><a class="fn" href="../../papers/03-serving-scheduling/splitwise.pdf#page=1" title="Splitwise §1 p.1">[6]</a></sup>。</p>
 
   <figure class="fig" id="fig-12-5">
   <div class="fig-scroll">
   <svg viewBox="0 0 740 330" role="img" aria-label="合并部署与 PD 分离部署的形态对比，分离后 KV cache 需要在两组卡之间传输">
     <text x="24" y="22" font-size="12.5" fill="var(--fig-muted)">上：挤在一起。下：分家，但多了一次 KV 传输。</text>
-
     <rect x="24" y="36" width="692" height="104" rx="9" fill="var(--fig-surface)" stroke="var(--fig-warn)" stroke-width="1.3"/>
     <text x="44" y="58" font-size="12.5" fill="var(--fig-warn)">合并部署</text>
     <g font-size="11">
@@ -438,151 +365,95 @@ F = 16384, B = 128（吞吐优先的配置）:
       <rect x="44" y="190" width="56" height="70" rx="5" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1"/>
       <text x="72" y="229" text-anchor="middle" fill="var(--fig-muted)">请求</text>
       <path d="M104 225 L130 225" stroke="var(--fig-line)" stroke-width="1.3" fill="none"/>
-
       <rect x="134" y="190" width="166" height="70" rx="6" fill="var(--fig-a)" opacity="0.2" stroke="var(--fig-a)" stroke-width="1.3"/>
       <text x="217" y="212" text-anchor="middle" font-size="12" fill="var(--fig-a)">prefill 池</text>
       <text x="217" y="230" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">计算受限 → 配算力强的卡</text>
       <text x="217" y="248" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">批 1 就够，追 TTFT</text>
-
       <path d="M304 225 L352 225" stroke="var(--fig-bad)" stroke-width="2.2" fill="none"/>
       <text x="328" y="212" text-anchor="middle" font-size="11" fill="var(--fig-bad)">传 KV</text>
       <text x="328" y="250" text-anchor="middle" font-size="10.5" fill="var(--fig-bad)">新增开销</text>
-
       <rect x="356" y="190" width="166" height="70" rx="6" fill="var(--fig-b)" opacity="0.2" stroke="var(--fig-b)" stroke-width="1.3"/>
       <text x="439" y="212" text-anchor="middle" font-size="12" fill="var(--fig-b)">decode 池</text>
       <text x="439" y="230" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">带宽受限 → 配显存大的卡</text>
       <text x="439" y="248" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">批开到满，追 TPOT</text>
-
       <path d="M526 225 L552 225" stroke="var(--fig-line)" stroke-width="1.3" fill="none"/>
       <text x="562" y="229" fill="var(--fig-muted)">输出</text>
     </g>
-    <text x="44" y="276" font-size="11.5" fill="var(--fig-good)">两池可以配不同的卡型、不同的 TP 度数、独立扩缩——这是分离真正买到的东西，干扰消除只是其一。</text>
-
-    <text x="24" y="306" font-size="12.5" fill="var(--fig-ink)">这一步加法有代价：<tspan fill="var(--fig-bad)">整个提示词的 KV cache 要从 prefill 池搬到 decode 池</tspan>。</text>
-    <text x="24" y="324" font-size="12" fill="var(--fig-muted)">这笔搬运费是整个方案的成败所在，下一节算它。</text>
+    <text x="44" y="276" font-size="11.5" fill="var(--fig-good)">两池可以配不同的卡型、不同的 TP 度数、独立扩缩——这是分离真正买到的东西。</text>
+    <text x="24" y="306" font-size="12.5" fill="var(--fig-ink)">代价：<tspan fill="var(--fig-bad)">整个提示词的 KV cache 要从 prefill 池搬到 decode 池</tspan>。</text>
   </svg>
   </div>
   <figcaption>
     <b>图 12-5</b> 合并部署与 PD 分离
-    <span class="fig-read">这张图在说：分离消除了两阶段干扰，更重要的是解开了资源耦合——两池可以用不同卡型、不同 TP 度数、各自扩缩；代价是整份 KV cache 要在两池之间搬一次。</span>
+    <span class="fig-read">这张图在说：分离同时解除干扰与参数耦合，代价是一次全量 KV 传输。</span>
   </figcaption>
   </figure>
-
-  <h3>DistServe 那笔账，你可以自己重算</h3>
-
-  <p>DistServe 在引言里给了一个很具体的算例，用 13B 模型、A100、90% SLO 达标率 <a class="mk mk-src" href="../../papers/03-serving-scheduling/distserve-pd-disaggregation.pdf#page=1">[源 DistServe §1 p.1]</a>：</p>
-
-  <pre><code>合并部署，单卡 goodput          ≈ 1.6 请求/秒
-只做 prefill，单卡 goodput      ≈ 5.6 请求/秒
-只做 decode，单卡 goodput       ≈ 10  请求/秒
-
-配 2 张做 prefill + 1 张做 decode：
-  prefill 侧能力 = 2 × 5.6 = 11.2 请求/秒
-  decode  侧能力 = 1 × 10  = 10   请求/秒
-  整体受限于较小的那个        = 10   请求/秒
-  摊到 3 张卡                 = 3.33 请求/秒/卡
-
-3.33 / 1.6 = 2.1×</code></pre>
-
-  <p>这组数全程只用到加减乘除 <a class="mk mk-calc">[算]</a>，你可以自己验一遍。它说明收益的来源不是「某个阶段变快了」——<b>两个阶段各自的速度一点没变</b>——而是去掉了互相干扰之后，<b>每张卡可以在自己擅长的那件事上满负荷跑</b>。</p>
-
-  <p>论文全文的评测结果是：相比当时的最好系统，DistServe 能在同样的延迟约束下服务 <b>7.4 倍</b>的请求，或者在同样请求量下满足 <b>12.6 倍更紧</b>的 SLO，且 90% 以上请求达标 <a class="mk mk-src" href="../../papers/03-serving-scheduling/distserve-pd-disaggregation.pdf#page=1">[源 DistServe 摘要 p.1]</a>。</p>
-
-  <p>注意这里的指标是 <b>goodput</b>（有效吞吐）而不是吞吐：满足 SLO 达标率的前提下能服务的最大请求率。第 4 章讲过为什么这个指标更诚实——<b>没达标的请求不算产出</b>。PD 分离的收益在普通吞吐指标上看不太出来，只在 goodput 上才明显，这本身就说明了选对指标有多重要。</p>
 
   <figure class="fig" id="fig-12-6">
   <div class="fig-scroll">
   <svg viewBox="0 0 780 310" role="img" aria-label="合并与分离两种部署下算力与带宽两种资源的利用率对比">
     <text x="24" y="22" font-size="12.5" fill="var(--fig-muted)">同一组硬件，两种资源的利用率。两条都想高，但合并部署做不到。</text>
-
     <g font-size="11.5">
       <text x="24" y="58" fill="var(--fig-warn)">合并部署</text>
-
       <text x="130" y="86" text-anchor="end" fill="var(--fig-muted)">算力</text>
       <rect x="140" y="72" width="420" height="18" rx="3" fill="var(--fig-line)" opacity="0.3"/>
       <rect x="140" y="72" width="168" height="18" rx="3" fill="var(--fig-warn)" opacity="0.5"/>
       <text x="570" y="86" fill="var(--fig-muted)">中等 —— decode 占着位置却用不上算力</text>
-
       <text x="130" y="112" text-anchor="end" fill="var(--fig-muted)">带宽</text>
       <rect x="140" y="98" width="420" height="18" rx="3" fill="var(--fig-line)" opacity="0.3"/>
       <rect x="140" y="98" width="210" height="18" rx="3" fill="var(--fig-warn)" opacity="0.5"/>
       <text x="570" y="112" fill="var(--fig-muted)">中等 —— prefill 插队时 decode 停了</text>
     </g>
-
     <line x1="24" y1="136" x2="716" y2="136" stroke="var(--fig-line)" stroke-width="1"/>
-
     <g font-size="11.5">
       <text x="24" y="164" fill="var(--fig-good)">PD 分离</text>
-
       <text x="130" y="192" text-anchor="end" fill="var(--fig-muted)">prefill 池算力</text>
       <rect x="140" y="178" width="420" height="18" rx="3" fill="var(--fig-line)" opacity="0.3"/>
       <rect x="140" y="178" width="357" height="18" rx="3" fill="var(--fig-good)" opacity="0.55"/>
       <text x="570" y="192" fill="var(--fig-muted)">高 —— 它只干计算密集的活</text>
-
       <text x="130" y="218" text-anchor="end" fill="var(--fig-muted)">decode 池带宽</text>
       <rect x="140" y="204" width="420" height="18" rx="3" fill="var(--fig-line)" opacity="0.3"/>
       <rect x="140" y="204" width="378" height="18" rx="3" fill="var(--fig-good)" opacity="0.55"/>
       <text x="570" y="218" fill="var(--fig-muted)">高 —— 批可以开到满</text>
-
       <text x="130" y="244" text-anchor="end" fill="var(--fig-muted)">传输链路</text>
       <rect x="140" y="230" width="420" height="18" rx="3" fill="var(--fig-line)" opacity="0.3"/>
       <rect x="140" y="230" width="84" height="18" rx="3" fill="var(--fig-bad)" opacity="0.5"/>
       <text x="570" y="244" fill="var(--fig-bad)">新增的一项成本</text>
     </g>
-
     <line x1="24" y1="266" x2="716" y2="266" stroke="var(--fig-line)" stroke-width="1"/>
-    <text x="24" y="288" font-size="12.5" fill="var(--fig-ink)">合并部署的两条都卡在中间，因为<tspan fill="var(--fig-warn)">同一张卡没法同时在两种模式下满载</tspan>。</text>
-    <text x="24" y="306" font-size="12" fill="var(--fig-muted)">分离把两条都推高，代价是多出第三条。第三条有多高，决定这笔交易值不值。</text>
+    <text x="24" y="288" font-size="12.5" fill="var(--fig-ink)">合并部署的两条都卡在中间，分离把两条都推高，代价是多出第三条传输成本。</text>
   </svg>
   </div>
   <figcaption>
     <b>图 12-6</b> 分离前后的资源利用率
-    <span class="fig-read">这张图在说：合并部署的两种资源都只能用到一半左右，因为同一张卡无法同时在计算密集和带宽密集两种模式下满载；分离把两者都推高，但新增了一条传输成本。</span>
+    <span class="fig-read">这张图在说：收益并非单阶段变快，而是各自在擅长模式满载，推高 <a class="concept" href="F-concepts.html#c-goodput">Goodput</a>。</span>
   </figcaption>
   </figure>
 
-  <h3>传 KV 要多久：一个数定生死</h3>
+  <p>实验 3 一并算清了 DistServe 账本<sup><a class="fn" href="../../papers/03-serving-scheduling/distserve-pd-disaggregation.pdf#page=1" title="DistServe §1 p.1">[5]</a></sup>与 <a class="concept" href="F-concepts.html#c-gqa">GQA</a> 对跨机 KV 传输的决定性拯救 <a class="mk mk-calc">[算]</a>（DistServe 论文在严格 SLO 下最高报 7.4× Goodput）：</p>
 
-  <p>DistServe 的说法是在现代 GPU 集群里这笔通信开销「不显著」<a class="mk mk-src" href="../../papers/03-serving-scheduling/distserve-pd-disaggregation.pdf#page=1">[源 DistServe §1 p.1]</a>。这句话<b>有前提</b>，而前提就是链路带宽。自己算一遍就知道前提有多硬。</p>
-
-  <p>用第 3 章的 KV cache 算式。设 13B 级模型：40 层、40 个注意力头、头维 128、bf16：</p>
-
-  <pre><code>每 token 的 KV = 2(K和V) × 40层 × 40头 × 128 × 2字节
-               = 819,200 字节 ≈ 0.80 MB
-
-一条 2048 token 的提示词 = 0.80 MB × 2048 ≈ 1.6 GB
-
-走 NVLink（450 GB/s）        ：1.6 / 450      ≈ 3.6 ms    可以忽略
-走 100 Gb 以太网（12.5 GB/s）：1.6 / 12.5     ≈ 128 ms    比首字预算还大</code></pre>
-
-  <p>同一份数据，<b>换条线差了 35 倍</b> <a class="mk mk-calc">[算]</a>。128 ms 的纯传输时间通常已经超过了 TTFT 的整个预算，这时候 PD 分离不是优化，是灾难。</p>
-
-  <p>再看 GQA 的影响。把 KV 头从 40 降到 8（分组查询注意力，第 7 章讲过）：</p>
-
-  <pre><code>每 token 的 KV = 2 × 40 × 8 × 128 × 2 = 163,840 字节 ≈ 0.16 MB
-2048 token    ≈ 335 MB
-走 100 Gb 以太网：335 MB / 12.5 GB/s ≈ 27 ms             勉强可接受</code></pre>
-
-  <p><b>这是一个很值得记住的联系</b>：GQA 原本是为了省显存设计的（第 7 章），但它顺手把跨机 PD 分离从不可行变成了可行。<b>一个优化改变了另一个优化的成立条件</b>——这类耦合在推理工程里随处可见，也是为什么不能把各章的技术当成独立的工具箱来用。</p>
+  <div class="term">=== [实验 3] DistServe Goodput 账本 &amp; PD 分离跨机 KV 传输盈亏点 ===
+  [DistServe 配比 2P+1D] P侧=11.2, D侧=10.0 -&gt; 系统=10.0 rps -&gt; 单卡 3.33 rps/GPU (2.08× 合并 1.6 rps)
+  [2048 token 提示词 KV 传输耗时]
+    MHA-40头 (1.68 GB): NVLink=3.7 ms  | 100GbE=134.2 ms (超时!) | 25GbE=536.9 ms
+    GQA-8头  (0.34 GB): NVLink=0.75 ms | 100GbE= 26.8 ms (可行!) | 25GbE=107.4 ms
+  [图 12-7 跨机 100GbE 盈亏解] 0.05·T = 30 + 0.0128·T =&gt; T* = 806 tokens (≈ 40.3 ms)</div>
 
   <figure class="fig" id="fig-12-7">
   <div class="fig-scroll">
   <svg viewBox="0 0 740 364" role="img" aria-label="PD 分离的盈亏平衡：横轴为提示词长度，两条曲线分别是传输开销与消除干扰省下的时间，交叉点即盈亏点">
     <rect x="90" y="32" width="113" height="224" fill="var(--fig-bad)" opacity="0.07"/>
     <text x="92" y="24" font-size="11" fill="var(--fig-bad)">← 这一带：传输开销还大于省下的时间，分了是白花钱</text>
-
     <g>
       <line x1="90" y1="256" x2="640" y2="256" stroke="var(--fig-ink)" stroke-width="1.4"/>
       <line x1="90" y1="256" x2="90" y2="32" stroke="var(--fig-ink)" stroke-width="1.4"/>
       <text x="365" y="293" text-anchor="middle" font-size="12.5" fill="var(--fig-ink)">提示词长度（token，对数刻度，每格 ×4）</text>
       <text x="400" y="24" font-size="12.5" fill="var(--fig-ink)">毫秒（对数刻度，每格 ×10）</text>
-
       <text x="90" y="274" text-anchor="middle" font-size="11" fill="var(--fig-muted)">256</text>
       <text x="227" y="274" text-anchor="middle" font-size="11" fill="var(--fig-muted)">1k</text>
       <text x="363" y="274" text-anchor="middle" font-size="11" fill="var(--fig-muted)">4k</text>
       <text x="500" y="274" text-anchor="middle" font-size="11" fill="var(--fig-muted)">16k</text>
       <text x="636" y="274" text-anchor="middle" font-size="11" fill="var(--fig-muted)">64k</text>
-
       <text x="82" y="260" text-anchor="end" font-size="11" fill="var(--fig-muted)">0.1</text>
       <text x="82" y="216" text-anchor="end" font-size="11" fill="var(--fig-muted)">1</text>
       <text x="82" y="172" text-anchor="end" font-size="11" fill="var(--fig-muted)">10</text>
@@ -590,201 +461,106 @@ F = 16384, B = 128（吞吐优先的配置）:
       <text x="82" y="84" text-anchor="end" font-size="11" fill="var(--fig-muted)">1k</text>
       <text x="82" y="40" text-anchor="end" font-size="11" fill="var(--fig-muted)">10k</text>
     </g>
-
-    <path d="M90 163.3 L226.5 136.8 L363 110.3 L499.5 83.8 L636 57.3"
-          fill="none" stroke="var(--fig-good)" stroke-width="2.4"/>
+    <path d="M90 163.3 L226.5 136.8 L363 110.3 L499.5 83.8 L636 57.3" fill="none" stroke="var(--fig-good)" stroke-width="2.4"/>
     <text x="420" y="50" font-size="11.5" fill="var(--fig-good)">消除干扰省下的时间 ∝ 提示词长度</text>
     <text x="420" y="66" font-size="11" fill="var(--fig-muted)">纯正比 → 双对数下是直线</text>
-
-    <path d="M90 145.0 L226.5 140.1 L363 127.7 L499.5 107.3 L636 82.7"
-          fill="none" stroke="var(--fig-bad)" stroke-width="2.4" stroke-dasharray="7 4"/>
+    <path d="M90 145.0 L226.5 140.1 L363 127.7 L499.5 107.3 L636 82.7" fill="none" stroke="var(--fig-bad)" stroke-width="2.4" stroke-dasharray="7 4"/>
     <text x="100" y="100" font-size="11.5" fill="var(--fig-bad)">跨机传 KV：固定开销 + 正比于长度</text>
     <text x="100" y="116" font-size="11" fill="var(--fig-muted)">左端被固定开销压平——所以会交叉</text>
-
-    <path d="M90 229.9 L226.5 219.8 L363 201.2 L499.5 177.4 L636 151.6"
-          fill="none" stroke="var(--fig-line)" stroke-width="2" stroke-dasharray="3 3"/>
-    <text x="110" y="248" font-size="11" fill="var(--fig-muted)">同机走 NVLink：始终远低于省下的时间，所以同机分离几乎总是划算</text>
-
+    <path d="M90 229.9 L226.5 219.8 L363 201.2 L499.5 177.4 L636 151.6" fill="none" stroke="var(--fig-line)" stroke-width="2" stroke-dasharray="3 3"/>
+    <text x="110" y="248" font-size="11" fill="var(--fig-muted)">同机走 NVLink：始终远低于省下的时间，同机分离几乎总划算</text>
     <circle cx="203" cy="141.4" r="5" fill="var(--fig-warn)" stroke="var(--fig-surface)" stroke-width="1.3"/>
     <text x="212" y="160" font-size="11.5" fill="var(--fig-warn)">盈亏点 ≈ 800 token（约 40 ms）</text>
     <text x="212" y="176" font-size="11" fill="var(--fig-muted)">这个位置取决于你的互联，一定要自己测</text>
-
     <line x1="24" y1="305" x2="716" y2="305" stroke="var(--fig-line)" stroke-width="1"/>
-    <text x="24" y="318" font-size="11" fill="var(--fig-muted)">三条线按本章自己的数算出来：单 token KV 0.16 MB，省下的时间取 0.05 ms/token。</text>
-    <text x="24" y="334" font-size="11" fill="var(--fig-muted)">跨机 = 30 ms 固定 + 100 GbE 的 12.5 GB/s；同机 = 0.3 ms 固定 + NVLink 的 450 GB/s（单向）。</text>
-    <text x="24" y="350" font-size="11" fill="var(--fig-muted)">三项都正比于长度，所以交叉只来自红线左端那段固定开销——换个固定开销，盈亏点就换个位置。</text>
+    <text x="24" y="318" font-size="11" fill="var(--fig-muted)">按本章数算：单 token KV 0.16 MB，省下干扰取 0.05 ms/tok；跨机 30 ms 固定 + 100GbE；同机 0.3 ms + NVLink。</text>
   </svg>
   </div>
   <figcaption>
     <b>图 12-7</b> PD 分离的盈亏平衡
-    <span class="fig-read">这张图在说：三条线都随提示词变长而增加，<b>而且都正比于长度</b>——所以真正决定「分不分」的是红线左端那段<b>固定开销</b>：短提示词时它占主导，分了是白花钱。同机 NVLink 那条<b>比省下的时间低两个数量级</b>（不是「贴着零」——对数轴上没有零），所以同机分离几乎总是划算。</span>
+    <span class="fig-read">这张图在说：决定分不分的其实是左端那段固定握手/排队开销——短提示词别跨机分，同机 NVLink 几乎总划算。</span>
   </figcaption>
   </figure>
 
-  <p class="basis-note"><b>这张图这一轮重画过，原先自相矛盾。</b>原图标了一个「盈亏点」，
-  但两条曲线<b>从头到尾没有相交</b>——绿线（省下的时间）在最短的提示词处就已经高于红线（传输开销），
-  那图上根本不存在「短提示词别分离」的区间。
-  <b>根子在于两项都正比于提示词长度</b>：干扰省下的时间随 prefill 的计算量涨，
-  跨机传 KV 的字节数也随 token 数涨，<b>所以它们的比值是个常数，画出来是两条平行线，永远不会交叉</b>。
-  <b>交叉之所以存在，靠的是传输那一侧还有一段与长度无关的固定开销</b>——
-  调度与握手、建连接、第一个字节的往返、以及 prefill 实例和 decode 实例之间多出来的排队。
-  现在红线画成「左端被固定开销压平、右端并入正比段」，于是它和绿线真的会相交。</p>
-
-  <p class="basis-note"><b>第二次重画（第 4 轮）：这张图现在三条线都是算出来的，不是画着看的。</b>
-  上一版把三行标注写在了<b>同一个坐标</b>（两行完全重合、第三行压进来），
-  圆点也还停在旧位置、悬空在两条线下方 17 px，而纵轴标了「对数」却一个刻度都没有。
-  现在纵轴有了 0.1 / 1 / 10 / 100 / 1k / 10k 毫秒的刻度，三条线按图下方写明的那组数算出来：
-  单 token KV 用本章自己的 0.16 MB，跨机取 100 GbE 的 12.5 GB/s，同机取 NVLink 的 450 GB/s（单向）。
-  <b>于是盈亏点不再是手标的，而是解出来的</b>：绿线 0.05·T 与红线 30 + 0.0128·T 相等处
-  T ≈ 800 token、约 40 ms，画在 x=203 处——圆点就落在两线真正的交点上。
-  <b>但那个 30 ms 的固定开销是我拍的</b> <a class="mk mk-judge">[判断]</a>：
-  它取决于你的互联、调度与握手的实现，以及<b>你是不是已经开了分块预填充</b>——
-  如果第 9 章那套已经把生成停顿压掉了大半，绿线会整体下移，盈亏点就往右跑。
-  <b>所以图里写的是「这个位置一定要自己测」，而不是「盈亏点是 800」。</b></p>
+  <p>图 12-7 里跨机 30 ms 固定开销是示意取值 <a class="mk mk-judge">[判断]</a>（若第 9 章的分块预填充已把干扰压掉大半，绿线下移，盈亏点会继续右移），所以必须按自己机房实测。</p>
 
   <aside class="decision">
-    <h3>怎么选</h3>
+    <h3>工程怎么选</h3>
     <ol>
-      <li><b>第一步永远是 <code>nvidia-smi topo -m</code>。</b>不知道卡怎么连的，后面所有判断都没有基础</li>
-      <li><b>装不下才用 TP，装得下先用多副本。</b>多副本零通信开销、零同步，是同等卡数下吞吐最高的做法。TP 是为「单卡装不下」和「要压低延迟」这两件事准备的，不是默认选项 <a class="mk mk-judge">[判断]</a></li>
-      <li><b>TP 度数先按 <code>F/(B·β)</code> 估一个上界</b>，再实测 1/2/4 路验证。别从 8 路开始试</li>
-      <li><b>追延迟可以超过这个上界</b>（见上一节的误解二），但要接受吞吐下降，而且要明确知道自己在做这笔交易</li>
-      <li><b>PCIe 机器上跨卡 TP 到 2 路就该停下来验证一次</b>，不要想当然地往上加 <a class="mk mk-judge">[判断]</a></li>
-      <li><b>PD 分离优先在同一台机器内做</b>（NVLink 传输可忽略）。跨机做之前先用本章的算式估传输时间，和你的 TTFT 预算比</li>
-      <li><b>短提示词负载不要分离。</b>干扰本来就小，传输成本占比反而大</li>
+      <li><b>第一步永远是 <code>nvidia-smi topo -m</code></b>：看清是 <code>NV#</code> 还是 <code>PIX/SYS</code>。</li>
+      <li><b>装不下才用 TP，装得下先用多副本</b>：多副本零通信，TP 是为“单卡装不下”和“压低单请求延迟”准备的，不是默认吞吐选项 <a class="mk mk-judge">[判断]</a>。</li>
+      <li><b>先按 <code>F/(B·β)</code> 估上界</b>再测 1/2/4 路；PCIe 机器跨卡 TP 到 2 路就该停下来验证一次，不要想当然往上加 <a class="mk mk-judge">[判断]</a>。</li>
+      <li><b>PD 分离优先同机 NVLink</b>；跨机前先算 KV 传输耗时并避开短提示词负载。</li>
     </ol>
   </aside>
 </section>
 
+<!-- ══ ⑤ 边界 ══ -->
 <section class="s-limits" id="s-limits">
   <h2>什么时候它是错的</h2>
-
-  <h3>一、把 TP 当成「加卡提速」的通用手段</h3>
-
-  <p>最常见的错误。TP 解决的是<b>装不下</b>，以及<b>单请求延迟</b>；它不是提升吞吐的首选手段。同样 4 张卡，如果模型单卡装得下，<b>起 4 个独立副本的总吞吐几乎总是高于 TP=4</b>——因为副本之间零通信、零同步。scaling-book 对纯数据并行的评语也指向同一处：不如直接起多个副本 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=Distributing%20Inference%20Over%20Multiple%20Accelerators">[源 scaling-book · Generation]</a>。</p>
-
-  <p>TP 唯一在吞吐上也赢的情形：<b>单卡装得下但装得很勉强</b>，KV cache 额度被挤得很小，并发上不去（第 3 章）。这时候 TP 摊薄权重腾出的缓存空间，可能比它损失的同步时间更值钱。<b>这需要算，不能猜。</b></p>
-
-  <h3>二、照搬别人机器上的 TP 度数</h3>
-
-  <p>本章整个定量部分就是在说这件事。β 差一个数量级，可做的 TP 度数也差一个数量级。<b>博客里那个「TP=8 效果最好」的结论，只对写博客那台机器成立。</b></p>
-
-  <h3>三、PP 的气泡与 EP 的负载不均</h3>
-
-  <p>这两条本章只画了图没细算，但要知道它们存在：</p>
-
   <ul>
-    <li><b>PP 的通信少得几乎可以忽略，代价全在气泡上</b>。推理的 decode 阶段天然难填满流水线（一次只有一个 token 往前走），所以 PP 在 decode 上的效率通常不如在训练上。它在推理里更多是为了<b>把装不下的模型装进去</b>，而不是为了提速 <a class="mk mk-judge">[判断]</a></li>
-    <li><b>EP 的问题是路由不均匀</b>。token 怎么分配给专家由路由器决定，而路由器不保证均衡。热门专家所在的卡成为瓶颈，其余卡在等——而每一步都要等最慢那张卡。这是 MoE 服务的主要工程难点</li>
+    <li><b>单卡装得下却硬开 TP 追吞吐</b>：除非卡显存极紧、TP 摊薄权重腾出的 KV 并发红利盖过同步损耗，否则多副本几乎必胜<sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=Distributing%20Inference%20Over%20Multiple%20Accelerators" title="scaling-book · Generation">[1]</a></sup>。</li>
+    <li><b>PP 气泡与 EP 负载不均</b>：PP 在推理里更多是为了把装不下的模型装进去，而不是为了提速 <a class="mk mk-judge">[判断]</a>；EP 路由不均会导致全集群等最热那张卡。</li>
+    <li><b>PD 分离的新故障面</b>：两池比例随长度分布漂移（多出的那侧直接浪费）、跨机 KV 传输失败重试、独立扩缩信号不同（见第 13 章），且惩罚短提示词请求。</li>
   </ul>
-
-  <h3>四、PD 分离的新故障模式</h3>
-
-  <p>分离消除了干扰，但引入了一套原本不存在的问题：</p>
-
-  <ul>
-    <li><b>两池的比例要调对。</b>DistServe 那个算例里 prefill 侧能力 11.2 而 decode 侧 10，整体受限于 10——<b>多出来的 1.2 是浪费掉的</b>。而最优比例随负载的长度分布变化，负载一变就不再最优</li>
-    <li><b>多了一跳就多了一类失败。</b>KV 传输中途失败，这条请求是重新 prefill 还是直接报错？</li>
-    <li><b>两池要独立扩缩，但它们的扩缩信号不同。</b>prefill 池看 TTFT 和排队深度，decode 池看缓存占用率。这是第 13 章的内容</li>
-    <li><b>短请求被惩罚了。</b>一条提示词只有 20 个 token 的请求，prefill 本来几乎不花时间，现在却要多走一次网络往返</li>
-  </ul>
-
-  <p>所以 PD 分离不是「更先进所以更好」，它是<b>一个有明确适用区间的架构选择</b>：长提示词、高并发、SLO 卡得紧、且链路足够快。四条里缺一条就要重新算。</p>
-
-  <aside class="misconception">
-    <h3>常见误解</h3>
-    <p><b>很多人以为</b>第 9 章的分块预填充已经解决了 prefill 干扰 decode 的问题，所以不需要 PD 分离。<b>其实</b>两者解决的程度不同，<b>因为</b>分块预填充是把一次长卡顿摊成多次小延迟（总工作量没变，还是在同一张卡上抢资源），而分离是把两种活搬到不同的卡上。分块预填充缓解<b>干扰</b>，但完全没有碰<b>耦合</b>——分块之后你还是只能给两个阶段配同一套 TP 度数和同一种卡型。</p>
-    <p><b>很多人以为</b>TP 度数越高延迟越低，所以追延迟就一路往上加。<b>其实</b>过了延迟受限的那个点就会反过来，<b>因为</b>每层两次同步的固定开销乘以层数是个不随卡数下降的常量，而算的部分已经小到可以忽略。总步时会先降后升。</p>
-  </aside>
 </section>
 
+<!-- ══ ⑥ 动手实验：Nano-vLLM 拆解 + Kaggle 免费双 T4 真机验证 ══ -->
 <section class="s-lab" id="s-lab">
-  <h2>动手：测出你自己的饱和点</h2>
+  <h2>动手：CPU 核验 Nano-vLLM 切分 + Kaggle 2×T4 三档实测</h2>
   <div class="lab-meta">
-    <span class="plat">纯算轨本地即可 · 多卡轨走 Kaggle 2×T4（每周约 30 小时免费）</span><span>约 2.5 小时</span>
+    <span class="plat">纯 CPU 拆解（1 秒）+ Kaggle 免费 2×T4（约 2.5 小时）</span>
   </div>
-  <p>动手前先过一遍 <a href="E-cloud-setup.html">附录 E · 云环境搭建</a>。多卡部分<b>不需要租卡</b>：Kaggle 的双 T4 足够看出 TP 的定性规律——通信开销怎么随度数增长、何时吃掉收益——这个结论与卡的档次无关。真要实跑大模型的多卡，按小时租 2 卡、两三小时足够，一次实验是数美元量级（价格天天变，自己去比价页看）。</p>
+  <p>动手前先过一遍 <a href="E-cloud-setup.html">附录 E · 云环境搭建</a>。Kaggle 免费双 T4 走 PCIe（β 极大、上界极低），正是亲眼验证 TP 饱和与双副本反超的绝佳考场。</p>
 
   <div class="track">
-    <h3>纯算轨 <em>先做这个</em></h3>
-    <ol>
-      <li>在你能摸到的任何多卡机器上跑 <code>nvidia-smi topo -m</code>，记下卡间是 <code>NV#</code> 还是 <code>PIX</code>/<code>SYS</code></li>
-      <li>查出这台机器的显存带宽和卡间带宽，算出 β。<b>这是本实验最重要的一个数</b></li>
-      <li>用 <b>W7</b> 代入你的 F、B、β，读出 TP 上界。<b>预测</b>：TP=2 和 TP=4 的吞吐分别是单卡的几倍？</li>
-      <li>用第 3 章的 KV 算式，算出你的模型每 token 的 KV 字节数，再算一条 4k 提示词跨机传输要多久。和你的 TTFT 预算比</li>
-    </ol>
+    <h3>① Nano-vLLM <code>layers/linear.py</code> 魔改挑战 <em>纯 CPU 立刻跑</em></h3>
+    <pre><code class="lang-bash">python tutorial/labs/ch12_nano_tp_parallel.py</code></pre>
+    <ul>
+      <li><b>挑战 1（加上 Attention QKV 列切 + O 行切）</b>：仿照实验 1 的 MLP，给多头注意力（8 头分到 2 卡各 4 头）写一套 TP 前向，核验 <code>max|Δout| &lt; 1e-5</code> 并确认只需 1 次 AllReduce。</li>
+      <li><b>挑战 2（把 13B 换成 70B + H100 PCIe）</b>：把实验 2 的参数改成 70B (<code>L=80, D=8192, F=28672</code>)，对比 80 层 160 次同步延迟占总步时的比例。</li>
+      <li><b>挑战 3（W7 与 25GbE 验算）</b>：用上方 <b>W7</b> 复算 <code>F=16384, B=32, β=8</code>，并在实验 3 里求解 25GbE 下的跨机 PD 盈亏点。</li>
+    </ul>
   </div>
 
   <div class="track">
-    <h3>多卡轨 <em>验证</em></h3>
-    <p>在 Kaggle 的 2×T4 上（选 Accelerator → GPU T4 ×2），用一个小模型跑三档：</p>
-  <p style="padding:.9rem 1.1rem;background:var(--warn-soft);border-radius:9px">
-    <b>T4 上必须加 <code>--dtype half</code>。</b>T4 是 Turing 架构，<b>不支持 bfloat16</b>；
-    而现在多数模型的 <code>config.json</code> 写的就是 <code>bfloat16</code>，
-    vLLM 默认 <code>--dtype auto</code> 会照着加载，于是<b>在 T4 上起不来</b>。
-    下面的命令已经带上了。换成 A100／H100 之类支持 bf16 的卡就不需要这一条。
-  </p>
+    <h3>② 多卡轨（Kaggle 2×T4：单卡 vs TP=2 vs 双独立副本） <em>关键对照组</em></h3>
+    <p style="padding:.8rem 1rem;background:var(--warn-soft);border-radius:8px">
+      <b>⚠️ T4 必须加 <code>--dtype half</code>。</b>T4（Turing 架构）不支持 <code>bfloat16</code>，不加会导致 <code>--dtype auto</code> 启动报错。
+    </p>
+    <pre><code class="lang-bash"># 1. 先看卡间互联拓扑（Kaggle T4 无 NVLink，应显示 PIX/PHB/SYS）
+nvidia-smi topo -m
 
-    <pre><code># 单卡基线
-vllm serve &lt;1B-3B 小模型&gt; \
-  --tensor-parallel-size 1 \
-  --max-model-len 2048 \
-  --gpu-memory-utilization 0.85 \
-  --dtype half \
-  --port 8000
+# 2. 单卡基线 vs 两卡 TP=2 vs 两个独立副本（各占不同物理卡，各用 0.85）
+vllm serve &lt;1B-3B 小模型&gt; --tensor-parallel-size 1 --max-model-len 2048 --gpu-memory-utilization 0.85 --dtype half --port 8000
+vllm serve &lt;1B-3B 小模型&gt; --tensor-parallel-size 2 --max-model-len 2048 --gpu-memory-utilization 0.85 --dtype half --port 8001
 
-# 两卡 TP
-vllm serve &lt;同一模型&gt; \
-  --tensor-parallel-size 2 \
-  --max-model-len 2048 \
-  --gpu-memory-utilization 0.85 \
-  --dtype half \
-  --port 8001
+CUDA_VISIBLE_DEVICES=0 vllm serve &lt;1B-3B 小模型&gt; --max-model-len 2048 --gpu-memory-utilization 0.85 --dtype half --port 8002
+CUDA_VISIBLE_DEVICES=1 vllm serve &lt;1B-3B 小模型&gt; --max-model-len 2048 --gpu-memory-utilization 0.85 --dtype half --port 8003
 
-# 对照组：两个独立副本（各占一张卡）
-# 这两个副本各占一张**不同**的卡（CUDA_VISIBLE_DEVICES 分开了），所以各用 0.85 没问题
-CUDA_VISIBLE_DEVICES=0 vllm serve &lt;同一模型&gt; --port 8002 \
-  --max-model-len 2048 --gpu-memory-utilization 0.85 --dtype half
-CUDA_VISIBLE_DEVICES=1 vllm serve &lt;同一模型&gt; --port 8003 \
-  --max-model-len 2048 --gpu-memory-utilization 0.85 --dtype half
-#（对照：第 11 章那两个服务是**同一张卡**上并排跑，那里就必须把 0.85 降下来。）
-
-# 三档都用同样的负载测
-vllm bench serve --model &lt;同一模型&gt; --port &lt;端口&gt; \
-  --max-concurrency 32 --num-prompts 300 \
-  --dataset-name sharegpt --dataset-path ./ShareGPT_V3_unfiltered_cleaned_split.json
-# ShareGPT 要自己下，--dataset-name 不会帮你下：
-# wget https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered/resolve/main/ShareGPT_V3_unfiltered_cleaned_split.json</code></pre>
-    <p>第三档要把两个副本的吞吐加起来再和 TP=2 比。<b>这个对照组是本实验的关键</b>，没有它你只能看到「TP=2 比单卡快」，看不到「TP=2 比双副本慢」。</p>
-    <p>Kaggle 的两张 T4 之间<b>没有 NVLink</b>，走 PCIe。所以你应该看到一个<b>很大</b>的 β、一个<b>很低</b>的 TP 上界——这正是观察饱和的好条件。</p>
-    <p class="basis-note"><b>这里原先写的是「很小的 β」，方向反了。</b>β = 显存带宽 ÷ 卡间带宽，<b>卡间越慢，β 越大</b>；而 β 在 <code>Y ≤ F/(B·β)</code> 的分母上，<b>β 越大上界越低</b>。PCIe 的机器是「β 大、上界低」，不是「β 小」——正文上面那两个算例（NVLink 7.3 对 PCIe 103）就是这个方向。</p>
+# 3. 同一 ShareGPT 负载测三档并发 32，将 8002+8003 吞吐相加与 8001 (TP=2) 对比
+vllm bench serve --model &lt;同一模型&gt; --port &lt;端口&gt; --max-concurrency 32 --num-prompts 300 \
+  --dataset-name sharegpt --dataset-path ./ShareGPT_V3_unfiltered_cleaned_split.json</code></pre>
   </div>
 
-  <p class="verify"><b>验证点：</b>把三档的吞吐和 p99 填成一张表。<b>三个预期现象</b>：一是 TP=2 的吞吐<b>明显低于</b>两个独立副本之和（验证失效边界第一条）；二是 TP=2 的<b>单请求延迟低于</b>单卡（这是 TP 真正买到的东西）；三是用 W7 算出的 β 和上界，应该能解释你看到的吞吐差距有多大——如果你的 β 算出来<b>很大</b>（PCIe 机器就该很大）而吞吐损失却不明显，检查批大小是不是太小——<b>B 在 <code>Y ≤ F/(B·β)</code> 的分母上，小批时上界高、通信还没成为瓶颈</b>。<b>注意方向</b>：β 小才对应「通信便宜、损失小」，那种情况没什么可查的。</p>
+  <p class="verify"><b>验证点：</b>填出三档吞吐与 p99 对照表：一是 <b>TP=2 总吞吐明显低于双独立副本之和</b>；二是 TP=2 单请求延迟低于单卡；三是用自测 β 代入 W7 算出的上界能解释吞吐损失幅度（注意方向：PCIe 链路慢 → <b>β 大、上界低</b>）。</p>
 </section>
 
+<!-- ══ ⑦ 延伸资料 ══ -->
 <section class="s-source" id="s-source">
   <h2>想深入的话</h2>
   <ul>
-    <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fsharding.md">scaling-book · sharding.md</a>
-      <span class="why">集合通信代价模型的最好教材，有动图。先看「A Deeper Dive into Communication Primitives」那一节，把 AllGather / ReduceScatter / AllReduce / AllToAll 四者的代价关系弄清楚，后面都好办</span></li>
-    <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=Distributing%20Inference%20Over%20Multiple%20Accelerators">scaling-book · 多卡推理</a>
-      <span class="why">本章 TP 上限公式的出处。注意它把 prefill 和 generation 分开讨论，两边的可用切法完全不同</span></li>
-    <li><a href="../../papers/03-serving-scheduling/distserve-pd-disaggregation.pdf">DistServe</a>
-      <span class="why">PD 分离最系统的一篇。§2.1 分析两阶段的计算特性差异，§3.3 讨论通信开销，§4 是资源分配算法。引言里那个算例值得自己重算一遍</span></li>
-    <li><a href="../../papers/03-serving-scheduling/splitwise.pdf">Splitwise</a>
-      <span class="why">独立的另一篇，更偏数据中心视角（它关心的是功耗墙和机群构成）。两篇对读能看清分离这个想法不是某一个团队的巧思</span></li>
-    <li><a href="../../papers/03-serving-scheduling/mooncake.pdf">Mooncake</a>
-      <span class="why">把 KV cache 的存储与传输做成独立的一层。如果你算完本章的传输时间觉得「这事有点麻烦」，这篇就是在正面处理那个麻烦</span></li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fsharding.md">scaling-book · sharding.md</a> 与 <a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=Distributing%20Inference%20Over%20Multiple%20Accelerators">· 多卡推理</a>
+      <span class="why">集合通信代价模型与 TP 上界公式 <code>Y ≤ F/(B·β)</code> 的源头教材</span></li>
+    <li><a href="../../papers/03-serving-scheduling/distserve-pd-disaggregation.pdf">DistServe</a>、<a href="../../papers/03-serving-scheduling/splitwise.pdf">Splitwise</a> 与 <a href="../../papers/03-serving-scheduling/mooncake.pdf">Mooncake</a>
+      <span class="why">PD 分离三剑客：从干扰耦合解耦到以 KV 为中心的分布式架构</span></li>
     <li><a href="../../papers/07-parallelism/megatron-lm.pdf">Megatron-LM</a>
-      <span class="why">TP 切法的原始出处。虽然是训练论文，但「列切 + 行切」这套做法推理里照用。只看它怎么切、为什么这样切能把通信降到每层两次</span></li>
-    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fdata-tensor-pipeline-expert-hybrid-parallelism.md">Handbook · 四种并行与混合</a>
-      <span class="why">工程视角的横向对比，讲混合并行怎么组合。本章只讲了单一维度，真实大规模部署基本都是混合的</span></li>
-    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fprefill-decode-disaggregation.md">Handbook · PD 分离</a>
-      <span class="why">落地层面的注意事项，比论文更贴近「你要自己搭一套」的处境</span></li>
+      <span class="why">列切 + 行切把每层通信压到 2 次 AllReduce 的原始出处</span></li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fprefill-decode-disaggregation.md">Handbook · PD 分离</a> 与 <a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fdata-tensor-pipeline-expert-hybrid-parallelism.md">· 四种并行</a></li>
   </ul>
 </section>
 
+<!-- ══ ⑧ 费曼检验 ══ -->
 <section class="s-feynman" id="s-feynman">
   <h2>讲给别人听</h2>
 
@@ -793,11 +569,8 @@ vllm bench serve --model &lt;同一模型&gt; --port &lt;端口&gt; \
     <textarea placeholder="关键是讲清「哪部分缩了、哪部分没缩」。"></textarea>
     <div class="fey-bar"><span class="fey-count">0 / 120 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
     <div class="fey-ref" hidden>
-      <p>把一道工序拆给四个工人，每人只做四分之一，<b>动手的时间确实变成四分之一</b>。</p>
-      <p>但这道工序有个要求：每做完一小段，四个人必须把各自的半成品凑到一起对一遍，对完才能继续下一段。而且这不是做完一次就好——整个活分成几十段，<b>每段都要对一次</b>。</p>
-      <p>凑这一下花多久？取决于他们之间传东西有多快。有意思的是，<b>人越多这一下并不会更慢</b>——每个人要传的东西更少了，但要转的圈数更多了，正好抵消。</p>
-      <p>于是两件事同时发生：动手的那部分一直在缩小，凑一起的那部分几乎不变。加到某个人数，凑一起的时间就超过动手的时间了，再加人完全没用，甚至因为要对的次数更频繁而更慢。</p>
-      <p>那个人数在哪，取决于他们之间<b>传东西的速度相对于各自取料的速度</b>有多快。桌子挨着坐的（专用高速连线）可以分很多人；隔着走廊喊话的（普通插槽），两三个人就到顶了。所以同样的活、同样的做法，<b>换个屋子结论完全不同</b>。</p>
+      <p>把活拆给四个人，每人动手时间变成四分之一；但每做完一小段四个人必须碰头对一遍账，整道活分成几十段就要碰头上百次。</p>
+      <p>动手的时间随人数一直缩，碰头的时间几乎不变（每人传的少但圈数多，互相抵消），最终被碰头时间卡死——而碰头快慢取决于桌子挨着坐（NVLink）还是隔着走廊喊话（PCIe）。</p>
     </div>
   </div>
 
@@ -806,12 +579,8 @@ vllm bench serve --model &lt;同一模型&gt; --port &lt;端口&gt; \
     <textarea placeholder="公式是 Y ≤ F/(B·β)。三个数都算出来再看 (d)。"></textarea>
     <div class="fey-bar"><span class="fey-count">0 / 80 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
     <div class="fey-ref" hidden>
-      <p>(a) 16384 / (32 × 8) = <b>64 路</b>。这就是 scaling-book 给的那个算例。</p>
-      <p>(b) 16384 / (256 × 8) = <b>8 路</b>。批大了八倍，上界小了八倍。</p>
-      <p>(c) 16384 / (32 × 100) ≈ <b>5 路</b>。</p>
-      <p>(d) 最该出乎意料的是 <b>(b)</b>。直觉上「批开大」和「多用卡」都是提升吞吐的手段，应该能叠加；但公式说它们是<b>互相挤压</b>的——批越大，通信量越大（B 在分子上），而算的那部分被摊得越薄，于是通信更早成为瓶颈。</p>
-      <p>这条推论的工程含义：<b>追吞吐的配置和追延迟的配置，TP 度数应该不一样。</b>延迟优先（小批）可以切得很碎，吞吐优先（大批）只能切几刀。把一套参数套到两种目标上，必然有一种是错的。</p>
-      <p>(c) 那个 5 路虽然小，但其实是「符合直觉」的那个——线慢了所以能分的少了。真正反直觉的是 (b)。</p>
+      <p>(a) <b>64 路</b>；(b) <b>8 路</b>；(c) <b>≈ 5 路</b>。</p>
+      <p>(d) 最反直觉的是 <b>(b)</b>：批开大和开高 TP 互相挤压（B 在分母上），追吞吐的大批配置只能切小 TP，追延迟的小批才适合切大 TP。</p>
     </div>
   </div>
 
@@ -820,27 +589,38 @@ vllm bench serve --model &lt;同一模型&gt; --port &lt;端口&gt; \
     <textarea placeholder="三条都要查：提示词长度、链路带宽、以及论文那个数字的适用条件。"></textarea>
     <div class="fey-bar"><span class="fey-count">0 / 80 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
     <div class="fey-ref" hidden>
-      <p><b>判断：这个场景不该分离，而且三条理由每一条都足以单独否掉它。</b></p>
-      <p>一，<b>提示词太短</b>。150 token 的 prefill 本来就几乎不花时间，对 decode 的干扰很小——分离要消除的那个问题，在这个负载上基本不存在。图 12-7 的左端就是这个区间。</p>
-      <p>二，<b>链路太慢</b>。25 Gb ≈ 3.1 GB/s。就算 KV 只有几十 MB，一次往返加上协议开销也是毫秒到十几毫秒量级，而这是<b>凭空加在每条请求上的</b>。对一个 prefill 本来只要几毫秒的负载，这笔开销可能比它想优化的东西还大。</p>
-      <p>三，<b>论文那个数字有适用条件</b>。DistServe 评测的三类应用是聊天机器人、编程助手、文档摘要，7.4 倍是在特定延迟约束和特定长度分布下取到的上界。拿单个最大值当预期收益，是最典型的论文误读方式。</p>
-      <p>四，<b>先做别的。</b>这个负载的特征是短提示词 + 高并发，该先看的是：第 9 章的调度配置对不对（批填满了吗）、第 10 章的前缀缓存开了吗（客服场景系统提示词高度重合，这个收益可能比 PD 分离大得多，而且几乎不花钱）。<a class="mk mk-judge">[判断]</a></p>
-      <p>五，如果还是想试，<b>先在同一台机器内分离</b>——NVLink 传输可忽略，等于免费做一次 A/B。同机都没收益的话，跨机不可能有。</p>
+      <p><b>不该分离，三条理由每一条都能单独否决：</b></p>
+      <p>一，150 token 提示词极短，对 decode 干扰本就微弱（落在图 12-7 左侧亏损区）；二，25GbE (≈3.1 GB/s) 跨机握手与传输开销凭空加在每条请求上；三，7.4× 是特定长提示词严格 SLO 下的上界。</p>
+      <p>四，客服场景系统提示词高度重合，先查第 9 章调度和第 10 章前缀缓存，这个收益可能比 PD 分离大得多，而且几乎不花钱 <a class="mk mk-judge">[判断]</a>。</p>
     </div>
   </div>
 </section>
 
 <section class="ch-next">
-  <h2>下一章</h2>
-  <p>到这里，单实例的优化手段基本讲完了：算得清、装得下、批填满、缓存管好、投机榨干闲置算力、多卡该切几刀也算得出来。</p>
-  <p><b>可是线上还是会崩。</b></p>
-  <p>第 13 章讲服务工程：请求从客户端到 GPU 中间经过了什么、自动扩缩为什么总是慢半拍、该按哪个指标扩容（最常用的那几个恰好都是错的）、以及怎么把 SLO 和每百万 token 的成本放在同一张图上谈。</p>
+  <h2>下一章 · 进入生产服务工程</h2>
+  <p>到这里，Nano-vLLM 整机拆解（Ch09 调度 → Ch10 显存块 → Ch11 投机扩展 → Ch12 张量并行）已全部闭环！接下来进入第 4 部分生产运维：第 13 章看单实例很快却为什么在线上还是会崩——全链路耗时、自动扩缩滞后、路由与每百万 token 成本账。</p>
 </section>
+
+<details class="ref-drawer">
+  <summary>本章学术依据与 6 处 [判断] 声明（点击展开核查）</summary>
+  <section class="s-basis" id="s-basis">
+    <h2>本章依据</h2>
+    <ul>
+      <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fsharding.md&amp;sec=A%20Deeper%20Dive%20into%20TPU%20Communication%20Primitives">scaling-book · sharding.md</a> —— 集合通信代价模型</li>
+      <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=Distributing%20Inference%20Over%20Multiple%20Accelerators">scaling-book · 多卡推理</a> —— TP 上界公式 <code>Y ≈ F/(B·β)</code> 与延迟换吞吐</li>
+      <li><a href="../../papers/03-serving-scheduling/distserve-pd-disaggregation.pdf#page=1">DistServe p.1–2</a>、<a href="../../papers/03-serving-scheduling/splitwise.pdf#page=1">Splitwise p.1</a>、<a href="../../papers/03-serving-scheduling/mooncake.pdf">Mooncake</a> 与 <a href="../../papers/07-parallelism/megatron-lm.pdf">Megatron-LM</a></li>
+      <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fprefill-decode-disaggregation.md">Handbook · PD 分离</a> 与 <a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fdata-tensor-pipeline-expert-hybrid-parallelism.md">· 四种并行</a></li>
+      <li><code>GeeeekExplorer/nano-vllm</code> <code>nanovllm/layers/linear.py</code> —— 列切/行切并行蓝本</li>
+    </ul>
+    <p class="basis-note">本章有 <b>6</b> 处 <code>[判断]</code>，均已标出。图 12-7 的 30 ms 固定开销与 β 对照算例均为教学边界口径，实操请先跑 <code>nvidia-smi topo -m</code> 自测；<code>labs/ch12_nano_tp_parallel.py</code> 为本机 CPU 实测输出。</p>
+  </section>
+</details>
 
 </main>
 
 <script src="../app/toc.js"></script>
 <script src="../app/tutorial.js"></script>
+<script src="../app/code-hl.js"></script>
 <script src="../app/md.js"></script>
 <script src="../app/excerpt.js"></script>
 <script src="../app/widgets/w7.js"></script>

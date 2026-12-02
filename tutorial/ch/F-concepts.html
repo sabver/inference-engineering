@@ -86,7 +86,7 @@
 <header class="ch-head">
   <p class="ch-kicker">附录 F · 核心概念微教程</p>
   <h1>读教程卡住的专业概念，60 秒看穿</h1>
-  <p class="ch-question">附录 A 给你 1 句话查词典；这一页用「3–4 个具体数字 + 一张图 + 摸得着的小实验」，把推理工程里最容易劝退的 15 个硬核概念真正讲透。</p>
+  <p class="ch-question">附录 A 给你 1 句话查词典；这一页用「3–4 个具体数字 + 一张图 + 摸得着的小实验」，把推理工程里最容易劝退的 19 个硬核概念真正讲透。</p>
 </header>
 
 <div class="mm-banner">
@@ -100,11 +100,11 @@
 </div>
 
 <div class="c-bar">
-  <input type="search" id="cq" placeholder="搜概念名或关键词（如 mask、logits、FLOP、FP16、p99…）" autocomplete="off">
-  <button type="button" class="c-pill on" data-g="all">全部 15 个</button>
+  <input type="search" id="cq" placeholder="搜概念名或关键词（如 mask、logits、SmoothQuant、chunked、投机、TP…）" autocomplete="off">
+  <button type="button" class="c-pill on" data-g="all">全部 19 个</button>
   <button type="button" class="c-pill" data-g="ch1">Ch01 入门必通 (5)</button>
-  <button type="button" class="c-pill" data-g="hw">硬件与 Kernel (6)</button>
-  <button type="button" class="c-pill" data-g="sys">指标与系统 (4)</button>
+  <button type="button" class="c-pill" data-g="hw">硬件与算法 (8)</button>
+  <button type="button" class="c-pill" data-g="sys">系统与调度 (6)</button>
   <a id="back-link" class="c-pill" style="display:none;text-decoration:none" href="01-decode-loop.html">← 返回刚才读的章</a>
 </div>
 
@@ -965,11 +965,198 @@
   </div>
 </article>
 
+<!-- ══════════ 16. 离群值与 SmoothQuant 迁移 ══════════ -->
+<article class="c-card" id="c-quant-outlier" data-g="hw" data-kw="量化 quantization 离群值 outlier SmoothQuant AWQ W4A16 W8A8 group 128">
+  <div class="c-top">
+    <h2>16. 离群值与 SmoothQuant 难度迁移 <span class="en">Outliers / SmoothQuant / AWQ</span></h2>
+    <span class="c-badge">Ch08 核心</span>
+  </div>
+
+  <div class="c-step">
+    <span class="c-step-k">① 一句大白话</span>
+    <p class="c-intuition">模型压到 INT8/INT4 会变傻，不是因为格子太少，而是<b>不到 1% 的激活通道大出 20 倍</b>，把整张量化标尺撑爆；SmoothQuant 给激活除以 <code>s</code>、给权重乘以 <code>s</code>，<b>乘积 <code>(X/s)·(sW)</code> 一分不变</b>，却把尖刺削平了。</p>
+  </div>
+
+  <div class="c-step">
+    <span class="c-step-k">② 亲手拧一下迁移旋钮 <code>α</code>，看激活尖刺如何平摊给权重</span>
+    <div class="mini-play">
+      <div class="mp-h">同步 Ch08 实验 1（设通道 3 出现 20× 激活离群值，s = max|X|^α / max|W|^(1−α)）</div>
+      <div class="mask-btns" id="sq-btns">
+        <button type="button" class="mask-btn" data-a="0">α = 0.0（不迁移 · 激活爆表）</button>
+        <button type="button" class="mask-btn" data-a="0.25">α = 0.25（轻度迁移）</button>
+        <button type="button" class="mask-btn on" data-a="0.5">α = 0.50 ★ 甜区平衡</button>
+        <button type="button" class="mask-btn" data-a="0.75">α = 0.75（偏向权重）</button>
+        <button type="button" class="mask-btn" data-a="1">α = 1.0（过度迁移 · 权重爆表）</button>
+      </div>
+      <div class="c-svg" style="margin:.35rem 0">
+        <svg id="sq-svg" viewBox="0 0 640 166" role="img" aria-label="随 SmoothQuant 迁移系数 α 变化，激活尖刺变矮而权重相应拉高的平衡对比图"></svg>
+      </div>
+      <p class="mask-note" id="sq-note"></p>
+    </div>
+  </div>
+
+  <div class="c-pitfall">
+    <b>新人最常搞混：</b>以为「4-bit 量化一定快 4 倍」。其实 <b>W4A16 只减少显存搬运</b>，小批 decode 逼近 3.85× 提速，一旦批大小越过硬件拐点进算力区就立刻跌回 <b>1.0×</b>；想加速算力受限区必须用 <b>W8A8 / FP8</b>（且需要原生硬件 Tensor Core 支持）。
+  </div>
+
+  <div class="c-foot">
+    <span>深入阅读：<a href="08-quantization.html">第 08 章 · 量化</a> · <code>labs/ch08_quantization_lab.py</code></span>
+    <a href="08-quantization.html#s-mech">回到 Ch08 →</a>
+  </div>
+</article>
+
+<!-- ══════════ 17. 分块预填充与混合批搭车 ══════════ -->
+<article class="c-card" id="c-chunked-prefill" data-g="sys" data-kw="chunked prefill 分块预填充 混合批 hybrid batch token budget Sarathi 连续批处理 抢占">
+  <div class="c-top">
+    <h2>17. 分块预填充与混合批搭车 <span class="en">Chunked Prefill / Hybrid Batch</span></h2>
+    <span class="c-badge">Ch09 核心</span>
+  </div>
+
+  <div class="c-step">
+    <span class="c-step-k">① 一句大白话</span>
+    <p class="c-intuition">一条 4000 字长提示词插队会卡死所有正在吐字的老用户；分块预填充<b>不是轮流跑</b>，而是把长提示词切小块，塞进<b>同一步 Decode 的空闲算力里一起搭车</b>，每步总数卡在预算 <code>B</code> 以内。</p>
+  </div>
+
+  <div class="c-step">
+    <span class="c-step-k">② 切换每步 Token 预算 <code>B</code>，看新用户 TTFT 与老用户卡顿的反向拉扯</span>
+    <div class="mini-play">
+      <div class="mp-h">同步 Ch09 实验 2（32 条 Decode 正在平稳跑 20 ms/步，中途插入 1 条 P = 4000 token 长提示词）</div>
+      <div class="mask-btns" id="cp-btns">
+        <button type="button" class="mask-btn" data-i="0">不切 (Prefill-first)</button>
+        <button type="button" class="mask-btn" data-i="1">B = 128</button>
+        <button type="button" class="mask-btn on" data-i="2">B = 256 ★ Sarathi 基准</button>
+        <button type="button" class="mask-btn" data-i="3">B = 512</button>
+        <button type="button" class="mask-btn" data-i="4">B = 1024</button>
+      </div>
+      <div class="c-svg" style="margin:.35rem 0">
+        <svg id="cp-svg" viewBox="0 0 640 162" role="img" aria-label="不同 token 预算 B 下混合批的 decode 与 prefill 搭车比例及 TTFT 与单步卡顿对比"></svg>
+      </div>
+      <p class="mask-note" id="cp-note"></p>
+    </div>
+  </div>
+
+  <div class="c-pitfall">
+    <b>新人最常搞混：</b>把分块预填充画成「一步 Decode、下一步 Prefill 交替走」。交替走仍会造成规律停顿；真正的 Sarathi-Serve / vLLM 做法是<b>同一步混合批（Hybrid Batch）</b>，用 <code>B − D</code> 额度顺带算 Prefill，所以老用户的逐字节奏一步不停。
+  </div>
+
+  <div class="c-foot">
+    <span>深入阅读：<a href="09-batching.html">第 09 章 · 批处理与调度</a> · <code>labs/ch09_nano_scheduler.py</code></span>
+    <a href="09-batching.html#s-quant">回到 Ch09 →</a>
+  </div>
+</article>
+
+<!-- ══════════ 18. 投机解码与精确拒绝采样 ══════════ -->
+<article class="c-card" id="c-spec-decode" data-g="sys" data-kw="speculative decoding 投机解码 草稿模型 拒绝采样 接受率 接受长度 EAGLE Medusa KV回滚">
+  <div class="c-top">
+    <h2>18. 投机解码与精确拒绝采样 <span class="en">Speculative Decoding</span></h2>
+    <span class="c-badge">Ch11 核心</span>
+  </div>
+
+  <div class="c-step">
+    <span class="c-step-k">① 一句大白话</span>
+    <p class="c-intuition">单并发 Decode 九成算力闲着，所以大模型<b>一次并行批改 5 个词和算 1 个词差不多快</b>；让便宜小模型先猜 γ 个词，再用「重叠区直接放行 + 拒绝后从 <code>norm(max(0, p−q))</code> 补采」保证<b>输出分布数学上零误差</b>。</p>
+  </div>
+
+  <div class="c-step">
+    <span class="c-step-k">② 切换四组实测工况，看接受率 α、步数 γ 与成本 c 怎么决定赚还是亏</span>
+    <div class="mini-play">
+      <div class="mp-h">同步 Ch11 实验 1 &amp; 2（公式 τ = (1−α^(γ+1))/(1−α)，加速 = τ/(γc+1)）</div>
+      <div class="mask-btns" id="sd-btns">
+        <button type="button" class="mask-btn on" data-i="0">甲：α=0.7, γ=4, c=0.1</button>
+        <button type="button" class="mask-btn" data-i="1">乙：α=0.4, γ=4, c=0.1</button>
+        <button type="button" class="mask-btn" data-i="2">丙：α=0.4, γ=8 (贪多亏损!)</button>
+        <button type="button" class="mask-btn" data-i="3">丁：EAGLE α=0.8, γ=5, c=0.03</button>
+      </div>
+      <div class="c-svg" style="margin:.35rem 0">
+        <svg id="sd-svg" viewBox="0 0 640 162" role="img" aria-label="投机解码精确拒绝采样的分布拼合原理与四组工况下的期望接受长度与墙钟加速比"></svg>
+      </div>
+      <p class="mask-note" id="sd-note"></p>
+    </div>
+  </div>
+
+  <div class="c-pitfall">
+    <b>新人最常搞混：</b>以为投机解码是「牺牲质量换速度」或「高并发下也免费提速」。恰恰相反：它<b>数学上完全保真</b>（非近似），但只赚「闲置算力」的钱——一旦高并发把算力吃满（或 MoE 一次验证激活过多专家），总吞吐反而会跌破 1×！
+  </div>
+
+  <div class="c-foot">
+    <span>深入阅读：<a href="11-speculative.html">第 11 章 · 投机解码</a> · <code>labs/ch11_speculative_decoding.py</code></span>
+    <a href="11-speculative.html#s-mech">回到 Ch11 →</a>
+  </div>
+</article>
+
+<!-- ══════════ 19. 张量并行（列切+行切）与 PD 分离 ══════════ -->
+<article class="c-card" id="c-tp-pd" data-g="hw" data-kw="张量并行 TP ColumnParallel RowParallel AllReduce PD分离 DistServe NVLink PCIe beta">
+  <div class="c-top">
+    <h2>19. 张量并行（列切+行切）与 PD 分离 <span class="en">TP Split &amp; PD Disaggregation</span></h2>
+    <span class="c-badge">Ch12 核心</span>
+  </div>
+
+  <div class="c-step">
+    <span class="c-step-k">① 一句大白话</span>
+    <p class="c-intuition"><b>TP 列切 + 行切</b>让整个两层 MLP 中间零通信、只在末尾同步 <b>1 次 AllReduce</b>；而 <b>PD 分离</b>干脆把爱吃算力的 Prefill 和爱吃显存带宽的 Decode 拆到两组机器，代价比拼的只有跨池搬一次 KV 的耗时。</p>
+  </div>
+
+  <div class="c-step">
+    <span class="c-step-k">② 一眼看清 Nano-vLLM <code>layers/linear.py</code> 切法与 PD 分离数据流</span>
+    <div class="c-svg">
+      <svg viewBox="0 0 640 218" role="img" aria-label="上半部分展示张量并行先列切零通信过激活再行切做一次 AllReduce，下半部分展示 PD 分离两池间搬运 KV cache">
+        <!-- 上半：TP 列切 + 行切 -->
+        <rect x="10" y="8" width="620" height="98" rx="8" fill="var(--fig-surface)" stroke="var(--fig-a)" stroke-width="1.4"/>
+        <text x="24" y="27" font-size="11.5" font-weight="600" fill="var(--fig-a)">A. Nano-vLLM 张量并行：ColumnParallel → 激活(零通信) → RowParallel → 1 次 AllReduce</text>
+        <rect x="24" y="42" width="64" height="46" rx="5" fill="var(--fig-muted)" opacity="0.2"/>
+        <text x="56" y="69" text-anchor="middle" font-size="11" fill="var(--fig-ink)">完整 x</text>
+
+        <rect x="106" y="38" width="128" height="24" rx="4" fill="var(--fig-a)" opacity="0.28"/>
+        <text x="170" y="54" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">GPU 0: W1 上半 (列切)</text>
+        <rect x="106" y="68" width="128" height="24" rx="4" fill="var(--fig-b)" opacity="0.28"/>
+        <text x="170" y="84" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">GPU 1: W1 下半 (列切)</text>
+
+        <rect x="248" y="38" width="84" height="54" rx="5" fill="var(--fig-good)" opacity="0.16" stroke="var(--fig-good)" stroke-dasharray="3 2"/>
+        <text x="290" y="62" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--fig-good)">本地 SiLU</text>
+        <text x="290" y="78" text-anchor="middle" font-size="10" fill="var(--fig-good)">0 次通信!</text>
+
+        <rect x="346" y="38" width="128" height="24" rx="4" fill="var(--fig-a)" opacity="0.28"/>
+        <text x="410" y="54" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">GPU 0: W2 左半 (行切)</text>
+        <rect x="346" y="68" width="128" height="24" rx="4" fill="var(--fig-b)" opacity="0.28"/>
+        <text x="410" y="84" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">GPU 1: W2 右半 (行切)</text>
+
+        <rect x="490" y="38" width="128" height="54" rx="6" fill="var(--fig-warn)" opacity="0.24" stroke="var(--fig-warn)" stroke-width="1.3"/>
+        <text x="554" y="60" text-anchor="middle" font-size="11" font-weight="600" fill="var(--fig-warn)">1× AllReduce</text>
+        <text x="554" y="78" text-anchor="middle" font-size="10" fill="var(--fig-ink)">部分和相加 = 精确 y</text>
+
+        <!-- 下半：PD 分离 -->
+        <rect x="10" y="116" width="620" height="94" rx="8" fill="var(--fig-surface)" stroke="var(--fig-good)" stroke-width="1.4"/>
+        <text x="24" y="135" font-size="11.5" font-weight="600" fill="var(--fig-good)">B. PD 分离（Disaggregation）：算力池与带宽池彻底解耦，生死线看 KV 传输带宽</text>
+        <rect x="24" y="148" width="176" height="48" rx="6" fill="var(--fig-a)" opacity="0.2"/>
+        <text x="112" y="169" text-anchor="middle" font-size="11" font-weight="600" fill="var(--fig-a)">Prefill 算力池</text>
+        <text x="112" y="186" text-anchor="middle" font-size="10" fill="var(--fig-muted)">吃 FLOPS · 追 TTFT</text>
+
+        <rect x="218" y="152" width="194" height="40" rx="6" fill="var(--fig-bad)" opacity="0.14" stroke="var(--fig-bad)" stroke-dasharray="4 3"/>
+        <text x="315" y="169" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--fig-bad)">跨池传整份 KV cache →</text>
+        <text x="315" y="185" text-anchor="middle" font-size="10" fill="var(--fig-muted)">NVLink 0.75 ms vs 100GbE 27 ms (GQA)</text>
+
+        <rect x="430" y="148" width="188" height="48" rx="6" fill="var(--fig-b)" opacity="0.2"/>
+        <text x="524" y="169" text-anchor="middle" font-size="11" font-weight="600" fill="var(--fig-b)">Decode 带宽池</text>
+        <text x="524" y="186" text-anchor="middle" font-size="10" fill="var(--fig-muted)">吃 HBM 带宽 · 大批追 TPOT</text>
+      </svg>
+    </div>
+  </div>
+
+  <div class="c-pitfall">
+    <b>新人最常搞混：</b>忽略 <code>β = 显存带宽 ÷ 卡间带宽</code> 和「单卡装得下时优先多副本」。PCIe 机器（β≈103）开 4 路 TP 吞吐只剩 4 独立副本的 <b>38%</b>；短提示词或慢以太网（25GbE）强上跨机 PD 分离，传输开销反而会超过省下的干扰时间。
+  </div>
+
+  <div class="c-foot">
+    <span>深入阅读：<a href="12-parallelism.html">第 12 章 · 并行与分离部署</a> · <code>labs/ch12_nano_tp_parallel.py</code></span>
+    <a href="12-parallelism.html#s-mech">回到 Ch12 →</a>
+  </div>
+</article>
+
 </div><!-- /#cards -->
 
 <section class="ch-next">
   <h2>想要查全书 342 个完整词条？</h2>
-  <p>本页聚焦最容易卡住新人的 15 个核心概念可视化微教程；如果需要按字母检索全书与原书所有术语的一句话速查，请前往 <a href="A-glossary.html">附录 A · 双语术语表</a>。</p>
+  <p>本页聚焦最容易卡住新人的 19 个核心概念可视化微教程；如果需要按字母检索全书与原书所有术语的一句话速查，请前往 <a href="A-glossary.html">附录 A · 双语术语表</a>。</p>
 </section>
 
 </main>
@@ -1380,6 +1567,160 @@
     });
   });
   renderOs(0);
+
+  /* 2f. 迷你互动：SmoothQuant 难度迁移 α */
+  var sqSvg = document.getElementById("sq-svg");
+  var sqNote = document.getElementById("sq-note");
+  var sqBtns = document.querySelectorAll("#sq-btns .mask-btn");
+  function renderSq(alpha) {
+    var xOrig = [1.0, 1.2, 20.0, 0.9];
+    var wOrig = [1.0, 1.0, 1.0, 1.0];
+    var s = xOrig.map(function (xv, i) { return Math.pow(xv, alpha) / Math.pow(wOrig[i], 1 - alpha); });
+    var xS = xOrig.map(function (xv, i) { return xv / s[i]; });
+    var wS = wOrig.map(function (wv, i) { return wv * s[i]; });
+    var maxX = Math.max.apply(null, xS), maxW = Math.max.apply(null, wS);
+    var p = [];
+    // 左图：激活 X_smooth
+    p.push('<rect x="12" y="10" width="298" height="146" rx="8" fill="var(--fig-surface)" stroke="' + (maxX > 10 ? 'var(--fig-bad)' : 'var(--fig-good)') + '" stroke-width="1.3"/>');
+    p.push('<text x="26" y="30" font-size="11.5" font-weight="600" fill="var(--fig-ink)">激活 X / s（最大幅值 ' + maxX.toFixed(2) + '）</text>');
+    p.push('<line x1="26" y1="126" x2="296" y2="126" stroke="var(--fig-line)" stroke-width="1"/>');
+    xS.forEach(function (v, i) {
+      var h = Math.max(4, Math.round((v / 20.0) * 82));
+      var bx = 46 + i * 62;
+      var col = (i === 2 && v > 8) ? "var(--fig-bad)" : "var(--fig-a)";
+      p.push('<rect x="' + bx + '" y="' + (126 - h) + '" width="34" height="' + h + '" rx="3" fill="' + col + '" opacity="0.65"/>');
+      p.push('<text x="' + (bx + 17) + '" y="' + (122 - h) + '" text-anchor="middle" font-size="10" fill="var(--fig-ink)">' + v.toFixed(1) + '</text>');
+      p.push('<text x="' + (bx + 17) + '" y="142" text-anchor="middle" font-size="10" fill="var(--fig-muted)">通道 ' + (i + 1) + '</text>');
+    });
+    // 右图：权重 W_smooth
+    p.push('<rect x="330" y="10" width="298" height="146" rx="8" fill="var(--fig-surface)" stroke="' + (maxW > 10 ? 'var(--fig-bad)' : 'var(--fig-good)') + '" stroke-width="1.3"/>');
+    p.push('<text x="344" y="30" font-size="11.5" font-weight="600" fill="var(--fig-ink)">权重 W × s（最大幅值 ' + maxW.toFixed(2) + '）</text>');
+    p.push('<line x1="344" y1="126" x2="614" y2="126" stroke="var(--fig-line)" stroke-width="1"/>');
+    wS.forEach(function (v, i) {
+      var h = Math.max(4, Math.round((v / 20.0) * 82));
+      var bx = 364 + i * 62;
+      var col = (i === 2 && v > 8) ? "var(--fig-bad)" : "var(--fig-good)";
+      p.push('<rect x="' + bx + '" y="' + (126 - h) + '" width="34" height="' + h + '" rx="3" fill="' + col + '" opacity="0.65"/>');
+      p.push('<text x="' + (bx + 17) + '" y="' + (122 - h) + '" text-anchor="middle" font-size="10" fill="var(--fig-ink)">' + v.toFixed(1) + '</text>');
+      p.push('<text x="' + (bx + 17) + '" y="142" text-anchor="middle" font-size="10" fill="var(--fig-muted)">通道 ' + (i + 1) + '</text>');
+    });
+    sqSvg.innerHTML = p.join("");
+    sqNote.textContent = alpha === 0
+      ? "α = 0（不迁移）：激活通道 3 高达 20.0，其余 3 个通道全被挤进 INT8 最低几个格子里，W8A8 误差飙升。"
+      : alpha === 0.5
+        ? "★ α = 0.5（甜区）：通道 3 的缩放因子 s = √20 = 4.47，激活和权重最大幅值双双压在 4.47！乘积 (X/s)·(sW) = X·W 严格零误差（实验 1 实测误差降 3.22×）。"
+        : alpha === 1
+          ? "α = 1.0（过度迁移）：激活虽然完全拉平了，但把 20× 尖刺原封不动搬给了权重，反过来毁掉权重量化！"
+          : "α = " + alpha.toFixed(2) + "：通道 3 缩放因子 s = " + s[2].toFixed(2) + "，激活峰值 = " + maxX.toFixed(2) + "、权重峰值 = " + maxW.toFixed(2) + "，乘积始终精确等于 20.0。";
+  }
+  Array.prototype.forEach.call(sqBtns, function (b) {
+    b.addEventListener("click", function () {
+      Array.prototype.forEach.call(sqBtns, function (x) { x.classList.toggle("on", x === b); });
+      renderSq(+b.getAttribute("data-a"));
+    });
+  });
+  renderSq(0.5);
+
+  /* 2g. 迷你互动：Chunked Prefill 混合批预算 B */
+  var CP_DATA = [
+    { name: "不切 (Prefill-first)", B: 4000, pc: 4000, steps: 1,  ttft: 340.0, itl: 360.0, jit: "18.00× (严重卡顿!)", bad: true,
+      msg: "不切块：4000 token 一次性抢占整步，32 个老用户的逐字间隔突然从 20 ms 暴涨到 360 ms（停顿 18 倍）！" },
+    { name: "Hybrid B = 128",      B: 128,  pc: 96,   steps: 42, ttft: 1189.0, itl: 28.3,  jit: "1.42×", bad: false,
+      msg: "B = 128（切得过细）：老用户几乎无感（28.3 ms），但新用户 4000 字被拆成 42 步，TTFT 飙升至 1.19 秒，且重复读 KV 拖低利用率。" },
+    { name: "Hybrid B = 256 ★",    B: 256,  pc: 224,  steps: 18, ttft: 705.4,  itl: 39.2,  jit: "1.96×", bad: false,
+      msg: "★ B = 256（Sarathi-Serve A100 基准）：每步 D=32 与 224 个 prefill 搭车同跑，精确 ⌈4000/224⌉ = 18 步，老用户卡顿从 360 ms 压到 39.2 ms！" },
+    { name: "Hybrid B = 512",      B: 512,  pc: 480,  steps: 9,  ttft: 548.6,  itl: 61.0,  jit: "3.05×", bad: false,
+      msg: "B = 512：只需 9 步即可吐出首字（TTFT 降到 549 ms），老用户单步抖动约 61 ms，常落在在线服务甜区。" },
+    { name: "Hybrid B = 1024",     B: 1024, pc: 992,  steps: 5,  ttft: 522.4,  itl: 104.5, jit: "5.22×", bad: false,
+      msg: "B = 1024：新用户首字更快（5 步），但每一步里搭车 992 个 prefill token，老用户单步被拉长到 104.5 ms。" }
+  ];
+  var cpSvg = document.getElementById("cp-svg");
+  var cpNote = document.getElementById("cp-note");
+  var cpBtns = document.querySelectorAll("#cp-btns .mask-btn");
+  function renderCp(idx) {
+    var d = CP_DATA[idx];
+    var p = [];
+    // 左侧：单步混合批结构示意
+    p.push('<rect x="12" y="12" width="350" height="138" rx="8" fill="var(--fig-surface)" stroke="' + (d.bad ? 'var(--fig-bad)' : 'var(--fig-good)') + '" stroke-width="1.3"/>');
+    p.push('<text x="26" y="34" font-size="11.5" font-weight="600" fill="var(--fig-ink)">单个 GPU 前向步里的混合批（' + d.name + '）</text>');
+    if (d.bad) {
+      p.push('<rect x="26" y="50" width="320" height="36" rx="5" fill="var(--fig-bad)" opacity="0.32" stroke="var(--fig-bad)"/>');
+      p.push('<text x="186" y="72" text-anchor="middle" font-size="11" font-weight="600" fill="var(--fig-ink)">独占整步：4000 Prefill token（32 条 Decode 被暂停！）</text>');
+    } else {
+      var decW = Math.max(58, Math.round(320 * (32 / d.B)));
+      var preW = 320 - decW;
+      p.push('<rect x="26" y="50" width="' + decW + '" height="36" rx="4" fill="var(--fig-good)" opacity="0.45" stroke="var(--fig-good)"/>');
+      p.push('<text x="' + (26 + decW / 2) + '" y="72" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">D=32</text>');
+      p.push('<rect x="' + (26 + decW) + '" y="50" width="' + preW + '" height="36" rx="4" fill="var(--fig-c)" opacity="0.38" stroke="var(--fig-c)"/>');
+      p.push('<text x="' + (26 + decW + preW / 2) + '" y="72" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">搭车 Prefill = ' + d.pc + ' tok</text>');
+    }
+    p.push('<text x="26" y="108" font-size="11" fill="var(--fig-muted)">新请求需要切分步数：⌈4000 ÷ ' + d.pc + '⌉ = <tspan font-weight="600" fill="var(--fig-ink)">' + d.steps + ' 步</tspan></text>');
+    p.push('<text x="26" y="130" font-size="11" fill="' + (d.bad ? 'var(--fig-bad)' : 'var(--fig-good)') + '">' + (d.bad ? '✕ 发生生成停顿：老用户整整 360 ms 不吐字' : '✓ 零停顿：每一步 32 条老用户都照常吐出 1 个字') + '</text>');
+
+    // 右侧：实时双指标卡
+    p.push('<rect x="378" y="12" width="250" height="138" rx="8" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1.3"/>');
+    p.push('<text x="394" y="36" font-size="11.5" font-weight="600" fill="var(--fig-muted)">双指标实测对比（纯 decode = 20 ms）</text>');
+    p.push('<text x="394" y="66" font-size="12" fill="var(--fig-a)">新用户 TTFT：<tspan font-weight="600">' + d.ttft.toFixed(1) + ' ms</tspan></text>');
+    p.push('<text x="394" y="96" font-size="12" fill="' + (d.itl > 150 ? 'var(--fig-bad)' : 'var(--fig-good)') + '">老用户单步峰值 ITL：<tspan font-weight="600">' + d.itl.toFixed(1) + ' ms</tspan></text>');
+    p.push('<text x="394" y="126" font-size="11.5" fill="var(--fig-muted)">相对纯 decode 抖动：' + d.jit + '</text>');
+    cpSvg.innerHTML = p.join("");
+    cpNote.textContent = d.msg;
+  }
+  Array.prototype.forEach.call(cpBtns, function (b) {
+    b.addEventListener("click", function () {
+      Array.prototype.forEach.call(cpBtns, function (x) { x.classList.toggle("on", x === b); });
+      renderCp(+b.getAttribute("data-i"));
+    });
+  });
+  renderCp(2);
+
+  /* 2h. 迷你互动：投机解码四组工况 */
+  var SD_DATA = [
+    { lbl: "甲：α=0.7, γ=4, c=0.1",  a: 0.7, g: 4, c: 0.10, tau: 2.773, sp: 1.98, rb: 2.23,
+      msg: "★ 甜区工况：平均每轮净吐 2.77 字、回滚 2.23 个 KV 槽位，扣除 4×0.1 草稿成本后墙钟净加速 1.98×。" },
+    { lbl: "乙：α=0.4, γ=4, c=0.1",  a: 0.4, g: 4, c: 0.10, tau: 1.650, sp: 1.18, rb: 3.35,
+      msg: "偏低接受率：每轮只吐 1.65 字，3.35 个 KV 槽白算作废，仅剩 1.18× 微薄加速——该换更好的草稿模型。" },
+    { lbl: "丙：α=0.4, γ=8 (贪多!)", a: 0.4, g: 8, c: 0.10, tau: 1.666, sp: 0.93, rb: 7.33,
+      msg: "✕ 越猜越慢陷阱！接受率才 0.4 时把 γ 拉到 8，τ 几乎封顶（1.65→1.67），分母草稿成本却从 1.4 涨到 1.8，净加速跌到 0.93×！" },
+    { lbl: "丁：EAGLE α=0.8, γ=5",   a: 0.8, g: 5, c: 0.03, tau: 3.689, sp: 3.21, rb: 2.31,
+      msg: "★ EAGLE 特征层预测：既把 α 推到 0.8 又把草稿成本压到 c=0.03，平均每轮净吐 3.69 字，墙钟加速达 3.21×！" }
+  ];
+  var sdSvg = document.getElementById("sd-svg");
+  var sdNote = document.getElementById("sd-note");
+  var sdBtns = document.querySelectorAll("#sd-btns .mask-btn");
+  function renderSd(idx) {
+    var d = SD_DATA[idx];
+    var bad = d.sp < 1.0;
+    var p = [];
+    // 左侧：拒绝采样面积拼合原理（固定几何证明）
+    p.push('<rect x="12" y="12" width="308" height="138" rx="8" fill="var(--fig-surface)" stroke="var(--fig-a)" stroke-width="1.3"/>');
+    p.push('<text x="24" y="32" font-size="11" font-weight="600" fill="var(--fig-a)">精确无损原理：输出概率 ≡ p(x)</text>');
+    p.push('<rect x="24" y="46" width="170" height="32" rx="4" fill="var(--fig-good)" opacity="0.38" stroke="var(--fig-good)"/>');
+    p.push('<text x="109" y="66" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">直接接受：min(p, q)</text>');
+    p.push('<text x="204" y="66" text-anchor="middle" font-size="13" fill="var(--fig-muted)">+</text>');
+    p.push('<rect x="214" y="46" width="94" height="32" rx="4" fill="var(--fig-c)" opacity="0.32" stroke="var(--fig-c)"/>');
+    p.push('<text x="261" y="66" text-anchor="middle" font-size="10" fill="var(--fig-ink)">残差 max(0,p−q)</text>');
+    p.push('<text x="24" y="102" font-size="11" font-weight="600" fill="var(--fig-good)">= min(p,q) + max(0,p−q) ≡ p(x)</text>');
+    p.push('<text x="24" y="124" font-size="10.5" fill="var(--fig-muted)">Ch11 20万次抽样核验：max|emp−p| = 0.00082</text>');
+    p.push('<text x="24" y="140" font-size="10.5" fill="var(--fig-muted)">（零近似！注意每轮须回滚作废的 KV 槽）</text>');
+
+    // 右侧：当前工况读数
+    p.push('<rect x="334" y="12" width="294" height="138" rx="8" fill="var(--fig-surface)" stroke="' + (bad ? 'var(--fig-bad)' : 'var(--fig-good)') + '" stroke-width="1.4"/>');
+    p.push('<text x="348" y="34" font-size="11.5" font-weight="600" fill="var(--fig-ink)">' + d.lbl + '</text>');
+    p.push('<text x="348" y="60" font-size="11.5" fill="var(--fig-ink)">期望产出 τ = <tspan font-weight="600">' + d.tau.toFixed(2) + ' tok/轮</tspan>（上限 ' + (1 / (1 - d.a)).toFixed(2) + '）</text>');
+    p.push('<text x="348" y="84" font-size="11.5" fill="var(--fig-muted)">一轮成本 γc + 1 = ' + (d.g * d.c + 1).toFixed(2) + ' × 大模型一步</text>');
+    p.push('<text x="348" y="110" font-size="13" font-weight="600" fill="' + (bad ? 'var(--fig-bad)' : 'var(--fig-good)') + '">墙钟净加速比：' + d.sp.toFixed(2) + '×' + (bad ? '（比不开还慢!）' : '') + '</text>');
+    p.push('<text x="348" y="134" font-size="10.5" fill="var(--fig-muted)">平均每轮需丢弃回滚 KV 槽位：' + d.rb.toFixed(2) + ' 个</text>');
+    sdSvg.innerHTML = p.join("");
+    sdNote.textContent = d.msg;
+  }
+  Array.prototype.forEach.call(sdBtns, function (b) {
+    b.addEventListener("click", function () {
+      Array.prototype.forEach.call(sdBtns, function (x) { x.classList.toggle("on", x === b); });
+      renderSd(+b.getAttribute("data-i"));
+    });
+  });
+  renderSd(0);
 
   /* 3. 搜索与分组筛选 */
   var cq = document.getElementById("cq");

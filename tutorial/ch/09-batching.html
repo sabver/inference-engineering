@@ -13,39 +13,46 @@
 <main class="chapter wrap" data-ch="09">
 
 <header class="ch-head">
-  <p class="ch-kicker">第 09 章</p>
+  <p class="ch-kicker">第 09 章 · Nano-vLLM 拆解 · scheduler.py v0 → v2</p>
   <h1>批处理与调度</h1>
-  <p class="ch-question">本章回答：为什么一个长请求能拖垮整批人？</p>
+  <p class="ch-question">从“9 个人陪 1 个人等”出发：拆开 Nano-vLLM 的 70 行 <code>scheduler.py</code>，亲手把短请求完成时间砍掉 40×、用混合批搭车消灭 360 ms 生成停顿，并现场触发 <code>preempt()</code> 抢占。</p>
 </header>
 
-<section class="s-basis" id="s-basis">
-  <h2>本章依据</h2>
-  <ul>
-    <li><a href="../../papers/03-serving-scheduling/orca-continuous-batching.pdf#page=5">Orca §3 挑战与方案（p.5）</a> 与 <a href="../../papers/03-serving-scheduling/orca-continuous-batching.pdf#page=8">§4.2 调度算法（p.8）</a> —— 按迭代调度的原始出处</li>
-    <li><a href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=7">Sarathi-Serve §4.1（p.7）</a> —— 分块预填充本体（§2.5 p.4 是既有调度器的综述，不是这个方法的出处）</li>
-    <li><a href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=2">Sarathi-Serve §1（p.2）</a>、<a href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=6">图 7（p.6）</a>、<a href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=7">§4.1（p.7）</a>、<a href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=8">图 9（p.8）</a> —— <b>「搭车」而不是「时间分片」这个机制，本章图 9-4 原先画错了</b>，以及 token 预算这个真正的旋钮</li>
-    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fstatic-dynamic-continuous-batching.md">Handbook · 三种批处理</a> —— 工程视角</li>
-    <li><a href="https://docs.vllm.ai/en/stable/configuration/optimization/" target="_blank" rel="noopener">vLLM 优化文档</a> —— 当前默认值</li>
-  </ul>
-  <p class="basis-note">本章有 <b>2</b> 处 <code>[判断]</code>。<b>注意：本章的对照实验方向和直觉相反</b>，见动手一节。</p>
-</section>
-
-<section class="s-scene" id="s-scene">
-  <h2>九个人陪一个人等</h2>
-  <p>十条请求同时到达。九条要生成 50 个 token，一条要生成 2000 个。</p>
-  <p>如果把它们当作一批一起处理，会发生这样的事：</p>
-  <div class="calc">
-    第 50 步：九条已经答完了<br>
-    第 51 到 2000 步：<b>这九个位置空着，但没人能用</b><br>
-    第 2000 步：整批结束，九个人的结果这才一起返回
+<div class="scoreboard">
+  <h3>本章升级目标 · Nano-vLLM <code>Scheduler</code> 记分牌（CPU 实跑实测）</h3>
+  <div class="sb-grid">
+    <div class="sb-cell"><span class="lbl">v0 静态批处理</span><b>短请求等 2000 步</b> <span class="bad">槽位浪费 87.8%</span>（40 条客流 1.23 tok/步）</div>
+    <div class="sb-cell"><span class="lbl">v1 Nano-vLLM 连续批</span><b>短请求 50 步完成</b> <span class="delta">快 40× · 吞吐 ↑ 3.64×</span>（含 <code>preempt()</code> 保活）</div>
+    <div class="sb-cell"><span class="lbl">v2 + Chunked Prefill</span><b>峰值 ITL 39.2 ms</b> <span class="delta">停顿 ↓ 9.2×</span>（360 ms 停顿压进 B=256 混合批）</div>
+    <div class="sb-cell"><span class="lbl">配套拆解脚本</span><code>labs/ch09_nano_scheduler.py</code> · 真实还原 <code>scheduler.py</code></div>
   </div>
-  <p>九个本来 1 秒就能答完的人，等了 40 秒。而且这段时间里，卡上十个位置只有一个在干活——<b>算力和显存同时浪费</b>。</p>
-  <p>第 2 章告诉你批要开大，第 3 章告诉你能开多大。这一章讲<b>怎么把批真正用满</b>——因为按上面这种做法，你写的批大小和实际在跑的完全是两回事。</p>
-  <p>本章要修的两个毛病都有正式名字。第一个是上面这种<b>整批同生同死</b>（静态批处理）；第二个叫<b>生成停顿</b>（generation stall）——论文给的定义是<b>在某条请求的两次连续 decode 迭代之间插进了一个或多个 prefill</b> <a class="mk mk-src" href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=6">[源 Sarathi-Serve 图 7 图注 p.6]</a>。记住这个定义，本章后半全是在躲它。</p>
+</div>
+
+<!-- ══ ① 撞墙（Run & Break / OSTEP Crux） ══ -->
+<section class="s-scene" id="s-scene">
+  <h2>先看它怎么撞墙：九个人陪一个人等，87.8% 槽位在空转</h2>
+  <p>十条请求同时到达。九条只需要生成 50 个 token，一条要写 2000 字长文。在项目根目录运行 <code>python tutorial/labs/ch09_nano_scheduler.py</code>（纯 CPU 不到 1 秒），先看最朴素的 <b>v0 静态批</b>会怎样：</p>
+
+  <div class="term">=== [实验 1] 9 条短请求 (50 tok) + 1 条长请求 (2000 tok)：静态批 vs 连续批 ===
+  [10 条请求同批对照]
+    v0 静态批:   总步数=2000 步 | 9 条短请求完成=2000 步 | 有效槽位=2450/20000 (浪费 87.8%)
+    v1 连续批:   总步数=2000 步 | 9 条短请求完成=  50 步 (快 40×!) | 空出 9 槽位可立刻接新客
+  [40 条混合客流 (36 短 + 4 长, 10 并发槽位)]
+    v0 静态批:   总耗时= 8000 步 | 有效吞吐=1.23 tok/步 | 短请求平均完成=5000.0 步
+    v1 连续批:   总耗时= 2200 步 | 有效吞吐=4.45 tok/步 (3.64×) | 短请求执行时长=  50.0 步</div>
+
+  <p>九个本来 1 秒就能答完的人被锁在车上等了 40 秒，卡上 <b>87.8%</b> 的位置都在空跑。第 2 章告诉你批要开大，第 3 章告诉你能开多大——这一章决定你能不能把批<b>真正用满</b>。</p>
+  <p>本章要修的两个毛病各有正式名字：第一个是上面这种整批同生同死的<b>静态批浪费</b>；第二个叫<b>生成停顿</b>（generation stall）——某条请求的两次连续 decode 迭代之间，被突然插进了一个或多个大块 prefill<sup><a class="fn" href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=6" title="Sarathi-Serve 图 7 图注 p.6">[1]</a></sup>。</p>
+
+  <div class="crux">
+    <span class="k">核心难题（The Crux）</span>
+    <p>GPU 矩阵乘喜欢整整齐齐的大批，可真实用户的提示词和回答长度千差万别，既有随时结束的短请求、又有突然闯入的 4000 字长提示词，还有可能突然耗尽的 KV 显存。推理引擎的调度器如何在<b>每一步迭代（~20 ms）之间</b>动态换人、让 Prefill 搭 Decode 的便车，并在显存告急时体面止损？</p>
+  </div>
 </section>
 
+<!-- ══ ② 机制拆解 + Nano-vLLM scheduler.py 源码实解 ══ -->
 <section class="s-mech" id="s-mech">
-  <h2>三种拼批方式</h2>
+  <h2>三种拼批方式，以及 Nano-vLLM <code>scheduler.py</code> 的 70 行真相</h2>
 
   <figure class="fig" id="fig-09-1">
   <div class="fig-scroll">
@@ -101,7 +108,7 @@
   </figcaption>
   </figure>
 
-  <p>第三种做法的关键，在于<b>把调度的时间粒度从"一整条请求"降到"一步生成"</b> <a class="mk mk-src" href="../../papers/03-serving-scheduling/orca-continuous-batching.pdf#page=8">[源 Orca §4.2]</a>。</p>
+  <p><a class="concept" href="F-concepts.html#c-batching-paged" title="不懂连续批处理？点此 60 秒看懂">按迭代调度（Continuous Batching）</a>的核心洞见来自 Orca<sup><a class="fn" href="../../papers/03-serving-scheduling/orca-continuous-batching.pdf#page=8" title="Orca §4.2 调度算法 p.8">[2]</a></sup>：把调度粒度从“一整条请求”降到“<b>一步前向</b>”。</p>
 
   <figure class="fig" id="fig-09-2">
   <svg viewBox="0 0 720 260" role="img" aria-label="每一步生成之后调度器都有一次重新编队的机会">
@@ -140,43 +147,66 @@
   </figcaption>
   </figure>
 
+  <h3>打开 <code>nanovllm/engine/scheduler.py</code>：双队列 + 抢占全貌</h3>
+  <p>在真实推理引擎里，调度器长什么样？<b>Nano-vLLM</b>（与第 10 章 <code>block_manager.py</code> 上下对接）只用两个 Python 双端队列 <code>waiting</code> 与 <code>running</code>，不到 50 行代码就写完了整套 <code>schedule()</code> 与 <code>preempt()</code>。注意高亮部分就是显存块告急时的保活逻辑：</p>
+
+  <pre><code class="lang-python"># nanovllm/engine/scheduler.py · 核心片段（精简标注，完整可跑版见 labs/ch09_nano_scheduler.py）
+def schedule(self) -&gt; tuple[list[Sequence], bool]:
+    # 阶段 1：Prefill 优先 —— 有排队新人、没超批预算且 KV 物理块够用，就拉进 running
+    scheduled, num_seqs, num_batched_tokens = [], 0, 0
+    while self.waiting and num_seqs &lt; self.max_num_seqs:
+        seq = self.waiting[0]
+        if (num_batched_tokens + seq.num_tokens &gt; self.max_num_batched_tokens
+                or not self.block_manager.can_allocate(seq)):
+            break
+        num_seqs += 1
+        self.block_manager.allocate(seq)            # ← 联动第 10 章 BlockManager 申请物理块
+        num_batched_tokens += seq.num_tokens
+        self.waiting.popleft(); self.running.append(seq); scheduled.append(seq)
+    if scheduled:
+        return scheduled, True                      # ← 原版 Nano-vLLM：本步纯 Prefill（会打断 Decode！）
+
+<span class="code-add">    # 阶段 2：Decode + 显存不足时抢占（Preemption）
+    while self.running and num_seqs &lt; self.max_num_seqs:
+        seq = self.running.popleft()
+        while not self.block_manager.can_append(seq):
+            if self.running:
+                self.preempt(self.running.pop())    # ← 踢掉队尾最年轻的请求，释放其全部 KV 块
+            else:
+                self.preempt(seq); break
+        else:
+            num_seqs += 1; self.block_manager.may_append(seq); scheduled.append(seq)</span>
+    self.running.extendleft(reversed(scheduled))
+    return scheduled, False</code></pre>
+
+  <p>运行实验 3，把物理池压紧到仅 <b>10 个块</b>（160 token 总容量）并塞进 3 条请求，你能亲眼看到第 18 步时 KV 池告急、<code>preempt()</code> 干净利落地踢掉队尾 <code>Seq 2</code> 腾出空块，等 <code>Seq 0/1</code> 答完归还 10 块后，第 37 步 <code>Seq 2</code> 重新入场跑完——<b>全程零 OOM</b>：</p>
+
+  <div class="term">=== [实验 3] Nano-vLLM `scheduler.py` 实跑：直击 KV 物理块耗尽触发 preempt() ===
+  Step   1 [PREFILL] batch=[0, 1, 2]  running=[0, 1, 2] waiting=[]   free_blocks= 4
+  Step  18 [DECODE ] batch=[0, 1]     running=[0, 1]    waiting=[2]  free_blocks= 2  &lt;-- ★ KV 块耗尽！触发 preempt()，队尾 Seq [2] 释放块退回 waiting
+  Step  36 [DECODE ] batch=[0, 1]     running=[]        waiting=[2]  free_blocks=10  &lt;-- Seq [0, 1] 完成并归还全部物理块
+  Step  37 [PREFILL] batch=[2]        running=[2]       waiting=[]   free_blocks= 6
+  Step  55 [DECODE ] batch=[2]        running=[]        waiting=[]   free_blocks=10  &lt;-- 全程 55 步零 OOM！</div>
+
   <aside class="misconception">
     <h3>常见误解</h3>
-    <p><b>很多人以为</b>把 <code>max-num-seqs</code> 设大就等于批大。<b>其实</b>那只是上限。<b>因为</b>真实批大小取决于<b>同一时刻有多少请求在跑</b>——如果请求稀疏、或者显存只够装几条（第 3 章），实际批可能只有个位数。你以为算术强度是 128，实际是 6。</p>
-    <p><b>很多人以为</b>这些调度优化需要自己开启。<b>其实</b>主流引擎的新版本<b>默认就开着</b>。<b>因为</b>它们早已成为标准做法——所以本章的实验方向是反的：要关掉它们才能看到差别，见动手一节。</p>
+    <p><b>把 <code>max-num-seqs</code> 设大就等于批大？</b>那只是上限。真实批大小取决于同一时刻有多少请求在跑以及显存够装几条（第 3 章）——你以为算术强度 128，实际可能只有 6。</p>
+    <p><b>以为这些调度优化需要手动开启？</b>主流 vLLM / SGLang 新版<b>默认已全部开启</b>连续批处理与分块预填充——所以本章真机实验方向是反的：<b>要关掉它们看退化</b>。</p>
   </aside>
 </section>
 
+<!-- ══ ③ 第二个麻烦：Prefill 打断 Decode 与混合批搭车 ══ -->
 <section class="s-quant" id="s-quant">
-  <h2>第二个麻烦：prefill 会打断 decode</h2>
+  <h2>第二个麻烦：Prefill 打断 Decode，与“搭车”而不是“轮流”</h2>
 
-  <p>换人机制解决了"答完的人占着位置"。但还有一类浪费来自<b>两个阶段的工作量差异</b>（第 1 章）。</p>
+  <p>留意上面 Nano-vLLM <code>schedule()</code> 的第 14 行：<code>if scheduled: return scheduled, True</code>。一旦有新请求到达，原版调度器会<b>先单跑一整步 Prefill</b>，把所有正在平稳吐字的 Decode 请求晾在一边——如果新来一条 4000 token 的长提示词，老用户就撞上了一堵 360 ms 的<b>生成停顿</b>！</p>
 
-  <p><b>先把这件事写成式子</b>，否则后面那个「旋钮」只能靠感觉拧。调度器每一步真正在分配的，
-  是一个<b>token 预算</b>——论文管它叫 token budget，一批里的 token 总数被它卡住 <a class="mk mk-src" href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=8">[源 Sarathi-Serve §4.2 p.8；怎么定这个预算在 §4.3 p.9]</a>：</p>
-
-  <div class="calc">
-    设每步的 token 预算 = <b>B</b>，正在生成的请求数 = <b>D</b>（每条每步恰好 1 个 token）<br>
-    <span>前提是 <b>D &lt; B</b>——decode 先占额度，<b>D 一旦顶到 B，这一步一个 prefill token 都搭不上</b>，
-    新请求只能干等，式子里的分母变成 0 也正是这个意思</span><br>
-    一步里留给预填充搭车的额度 = <b>B − D</b><br>
-    一条长度 P 的提示词需要的步数 = <b>⌈P ÷ (B − D)⌉</b> <a class="mk mk-calc">[算]</a><br>
-    它的首字延迟 ≈ <b>⌈P ÷ (B − D)⌉ × 每步时间</b> <a class="mk mk-calc">[算]</a>
-  </div>
-
-  <p>代进具体数（论文给 Mistral-7B 在单张 A100 上用的预算就是 <b>256</b><a class="mk mk-src" href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=8">[源 Sarathi-Serve 图 9 p.8]</a>）：</p>
+  <p>Sarathi-Serve 的解药是用一个<b>每步 token 预算 <code>B</code></b>，把长 Prefill 切块与正在跑的 <code>D</code> 条 Decode 塞进<b>同一个混合批（Hybrid Batch）</b><sup><a class="fn" href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=8" title="Sarathi-Serve §4.2 与图 9 p.8">[3]</a></sup>：</p>
 
   <div class="calc">
-    B = 256、D = 32、P = 4000　→　每步能搭 224 个 prefill token，需要 <b>18 步</b> <a class="mk mk-calc">[算]</a><br>
-    按每步 20 ms 算，首字 ≈ <b>360 ms</b>；而不切的话这 4000 个 token 挤在一步里，
-    那一步会长到让所有在跑的请求都卡住 <a class="mk mk-calc">[算]</a><br>
-    <span><b>那个 20 ms 是为了算得下去才按住不动的</b>：混合批里多搭了 prefill token，一步会比纯 decode 的一步慢一些，
-    论文图 9 整张图就是在量这个「搭车的增量成本」，并说明 naive 的整条 prefill 混批能把单步延迟推高到 28.3 倍，
-    而切块把它压回一个紧得多的界内 <a class="mk mk-src" href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=8">[源 Sarathi-Serve §4.2 与图 9 p.8]</a>。
-    <b>所以这里算出来的 360 ms 是个下限</b>，真机上会偏大</span><br>
-    <span>→ <b>注意 D 在分母上</b>：正在生成的请求越多，留给预填充的额度越小，新请求的首字越慢。
-    这就是「并发一高，新用户等得更久」的算术来源，也是论文说
-    <b>Sarathi 对延迟的相对影响会随 decode 批大小和上下文长度变小</b>的另一面 <a class="mk mk-src" href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=8">[源 Sarathi-Serve 图 9 图注 p.8]</a></span>
+    设每步 token 预算 = <b>B</b>，正在 Decode 的请求数 = <b>D</b>（前提 <b>D &lt; B</b>，否则分母变 0、新请求干等）<br>
+    一步留给 Prefill 搭车的额度 = <b>B − D</b>　→　长度 P 的提示词需切 <b>⌈P ÷ (B − D)⌉</b> 步 <a class="mk mk-calc">[算]</a><br>
+    <span>代入论文 A100 口径（<b>B = 256</b>、D = 32、P = 4000）：每步搭车 224 tok → 精确 <b>18 步</b>（按纯 decode 20 ms 估下限 ≈ 360 ms，计入搭车增量见下方实验 2）</span>
   </div>
 
   <figure class="fig" id="fig-09-3">
@@ -227,14 +257,7 @@
   </figcaption>
   </figure>
 
-  <p>对策是<b>把长预填充切成小块，和正在进行的生成拼进同一个批里</b> <a class="mk mk-src" href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=7">[源 Sarathi-Serve §4.1 p.7]</a>。
-  <b>这里的措辞很要紧，差一点意思就全变了。</b>论文的原话是：
-  <b>把所有正在进行的 decode 和一（或多）个 prefill 块「合并」成一个批，直到这个批填满预先设定的 token 预算</b>，
-  从而让新请求加入时<b>不必暂停正在进行的 decode</b> <a class="mk mk-src" href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=2">[源 Sarathi-Serve §1 p.2]</a>。
-  §4.1 把这件事的理由讲得更透：<b>decode 批严重受内存限制、算术强度很低，这份「强度余量」正好可以让额外的计算搭车</b>
-  <a class="mk mk-src" href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=7">[源 Sarathi-Serve §4.1 p.7]</a>——
-  所以它不是「这一步做生成、下一步做预填充」的轮流，而是<b>同一步里两件事一起做</b>（论文称之为 hybrid batch）。
-  这个区别决定了逐字节奏能不能保住：轮流的话 decode 照样会隔几步停一次，搭车才真的不停。</p>
+  <p><b>这里有一个极其关键的机制区分：搭车，不是轮流。</b><a class="concept" href="F-concepts.html#c-chunked-prefill" title="点此亲手切换 B=128/256/512/1024 看混合批搭车">Chunked Prefill</a> 不是“一步 Decode、下一步 Prefill 交替占步”（那是时间分片，Decode 照样会隔步卡顿），而是趁着 Decode 算术强度极低的余量，把一小块 Prefill 塞进<b>同一个前向批里一起算</b><sup><a class="fn" href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=7" title="Sarathi-Serve §4.1 p.7">[4]</a></sup>——而 Orca 虽然也能混批但不切块，所以<b>混合批是必要条件，切块才是充分条件</b><sup><a class="fn" href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=6" title="Sarathi-Serve 图 7 图注 p.6">[1]</a></sup>。</p>
 
   <figure class="fig" id="fig-09-4">
   <div class="fig-scroll">
@@ -297,18 +320,13 @@
   </figcaption>
   </figure>
 
-  <p class="basis-note"><b>这张图这一轮重画过，原先画错了机制。</b>原图把切之后的时间轴画成
-  「生成一步 → 预填充一小块 → 生成一步 → 预填充一小块」的<b>交替方块</b>，
-  那是<b>时间分片</b>（time-slicing）。<b>但论文做的不是分片，是搭车。</b>
-  原话是把所有正在进行的 decode 与一（或多）个 prefill 块<b>合并进同一个批</b>，
-  直到填满预设的 token 预算 <a class="mk mk-src" href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=2">[源 Sarathi-Serve §1 p.2]</a>，
-  §4.1 还给了为什么能这么干的理由——<b>decode 批的算术强度低得有余量，正好让额外计算搭车</b>
-  <a class="mk mk-src" href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=7">[源 Sarathi-Serve §4.1 p.7]</a>。
-  <b>这个区别不是画法问题，它决定结论对不对</b>：如果真是交替占步，那么每插一个预填充块，
-  decode 就还是会停一步，逐字间隔照样有规律的毛刺；只有「同一步里一起算」才真的做到
-  论文说的<b>不暂停正在进行的 decode</b>。
-  顺带一提，Orca 也支持混合批，但它<b>不切块</b>，所以含长提示词的那一步执行时间依然很长、
-  停顿依然存在——<b>混合批只是必要条件，切块才是充分条件</b> <a class="mk mk-src" href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=6">[源 Sarathi-Serve 图 7 图注 p.6]</a>。</p>
+  <div class="term">=== [实验 2] Prefill 停顿 vs Chunked Prefill 混合批搭车（D=32, P=4000） ===
+  方案 (Token 预算 B)          每步搭车 P_c  需切几步   新请求 TTFT   老请求单步峰值 ITL  相对纯 decode 抖动
+  -----------------------------------------------------------------------------------------------
+  不切 (Prefill-first)            4000       1      340.0 ms         360.0 ms      18.00× (停顿!)
+  Hybrid Chunked B=256             224      18      705.4 ms          39.2 ms       1.96×
+  Hybrid Chunked B=512             480       9      548.6 ms          61.0 ms       3.05×
+  Hybrid Chunked B=1024            992       5      522.4 ms         104.5 ms       5.22×</div>
 
   <figure class="fig" id="fig-09-5">
   <svg viewBox="0 0 720 330" role="img" aria-label="分块大小对首字延迟与逐字间隔的反向影响">
@@ -344,19 +362,14 @@
   </figcaption>
   </figure>
 
-  <p class="basis-note"><b>左端不是「越小越好」，它有自己的代价。</b>手册写得很直接：
-  <b>块切得过小会降低 GPU 利用率，还会额外增加注意力的开销</b> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fstatic-dynamic-continuous-batching.md&amp;sec=Chunked%20prefill">[源 Handbook · 三种批处理 §分块预填充]</a>——
-  因为同一段上下文会被反复读进来算注意力。所以这条曲线左端会翘起来，甜区才是中间那一段。
-  <b>收益有多大也有实测可参照</b>：在尾延迟约束下，Sarathi-Serve 相对 vLLM 把服务容量提到
-  <b>Mistral-7B 单卡 2.6 倍、Yi-34B 双卡最高 3.7 倍、Falcon-180B 配流水并行最高 5.6 倍</b>
-  <a class="mk mk-src" href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=1">[源 Sarathi-Serve 摘要 p.1]</a>。
-  <b>注意这是「容量」而不是「延迟」</b>——同一个 SLO 下能多接多少请求，口径和第 4 章的 goodput 是一回事。</p>
+  <p>左端并不是越小越好：块切得太细会反复重读前面的上下文 KV cache，拉低 GPU 利用率<sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fstatic-dynamic-continuous-batching.md&amp;sec=Chunked%20prefill" title="Handbook · 分块预填充">[5]</a></sup>。在尾延迟 SLO 约束下，Sarathi-Serve 相对传统 vLLM 将单卡 Mistral-7B <a class="concept" href="F-concepts.html#c-goodput">有效容量（Goodput）</a>拉升到 <b>2.6×</b>、Yi-34B 双卡最高 <b>3.7×</b>、Falcon-180B 流水并行最高 <b>5.6×</b><sup><a class="fn" href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=1" title="Sarathi-Serve 摘要 p.1">[6]</a></sup>。</p>
 
   <div data-widget="W4"></div>
 
-  <p class="verify"><b>验证点：</b>构造一组混合负载——大量短请求持续在跑，中途插入一条超长提示词的请求。<b>记录在跑请求的逐字间隔</b>。关掉分块预填充时，插入的那一刻应该出现一个明显的尖峰；打开后尖峰应该变矮变宽。<b>这个尖峰的高度就是你的 p99 来源之一。</b></p>
+  <p class="verify"><b>验证点：</b>构造大量短请求持续在跑的混合负载，中途插入一条超长提示词，<b>记录在跑请求的逐字间隔</b>。关掉分块预填充时插入瞬间会出现明显尖峰；打开后尖峰变矮变宽——那个尖峰高度就是你的 p99 主要来源。</p>
 </section>
 
+<!-- ══ ④ 调度器决策全景与负载敏感性 ══ -->
 <section class="s-tradeoff" id="s-tradeoff">
   <h2>调度器每一步在决定什么</h2>
 
@@ -436,73 +449,70 @@
   </figure>
 </section>
 
+<!-- ══ ⑤ 边界 ══ -->
 <section class="s-limits" id="s-limits">
   <h2>调度解决不了的事</h2>
   <ul>
-    <li><b>显存不够时，调度只能决定谁等。</b>第 3 章的上限是硬的；调度器能做的是让等待更公平、更少浪费，不能变出空间</li>
-    <li><b>负载本身均匀时收益很小。</b>如果你的请求长度高度一致（比如固定模板的分类任务），这一章的大部分内容收益有限</li>
-    <li><b>抢占不是免费的。</b>把请求踢出去，它的缓存要么丢弃（恢复时重算）要么占着地方。频繁抢占会让系统在来回倒腾上耗掉大量算力 <a class="mk mk-judge">[判断]</a></li>
-    <li><b>它改善不了单条请求的最好情况。</b>空载时发一条请求，这一章的所有优化都不起作用——它们优化的是「很多人同时来」的情况</li>
-    <li><b>参数需要按负载调。</b>块大小、批上限这些没有通用最优值，换个负载形状就要重调 <a class="mk mk-judge">[判断]</a></li>
+    <li><b>显存不够时，调度只能决定谁等</b>：第 3 章的 KV 上限是硬的，调度器变不出显存。</li>
+    <li><b>负载本身均匀时收益很小</b>：固定模板分类任务里静态批几乎不浪费。</li>
+    <li><b>抢占不是免费的</b>：把请求踢回 waiting，它的缓存丢弃意味着恢复时重算 Prefill；频繁抢占会让系统在来回倒腾上耗掉大量算力 <a class="mk mk-judge">[判断]</a>。</li>
+    <li><b>它改善不了单条请求的最好情况</b>：空载单发一条请求，调度器零收益。</li>
+    <li><b>参数需要按负载调</b>：块大小、批上限没有通用最优值，换个负载形状就要重调 <a class="mk mk-judge">[判断]</a>。</li>
   </ul>
 </section>
 
+<!-- ══ ⑥ 动手实验：Nano-vLLM 魔改 + 反向关停验证 ══ -->
 <section class="s-lab" id="s-lab">
-  <h2>动手：关掉它们，看退化</h2>
+  <h2>动手：魔改 Nano-vLLM <code>scheduler.py</code> + 真机关停看退化</h2>
   <div class="lab-meta">
-    <span class="plat">本地或 Colab</span><span>约 1 小时</span>
+    <span class="plat">CPU 拆解（1 秒）+ 云卡/Colab vLLM（约 1 小时）</span>
   </div>
-  <p>动手前先过一遍 <a href="E-cloud-setup.html">附录 E · 云环境搭建</a>——选卡、建 pod、参数默认值的核对状态都在那里。</p>
+  <p>动手前先过一遍 <a href="E-cloud-setup.html">附录 E · 云环境搭建</a>。</p>
 
   <p style="padding:.9rem 1.1rem;background:var(--warn-soft);border-radius:9px">
-    <b>本章实验的方向和前几章相反。</b> 主流引擎的新版本<b>默认已经开启</b>按迭代调度和分块预填充，
-    所以不存在「打开它看提升」这回事——照那个思路做，你会发现开关前后没区别，然后怀疑自己测错了。
-    <b>正确做法是关掉它们，观察性能退化。</b> 具体开关名随版本变化，<b>先跑 <code>vllm serve --help</code> 确认当前默认值</b>。
+    <b>⚠️ 真机实验的方向和前几章相反。</b>主流 vLLM 新版<b>默认已经开启</b>连续批处理和分块预填充，不存在“打开它看提升”——<b>正确做法是关掉它们，观察 p99 性能退化</b>，并先用 <code>vllm serve --help</code> 确认当前版本的开关名。
   </p>
 
   <div class="track">
-    <h3>纯算轨 <em>先做这个</em></h3>
-    <p>回到开头那个场景：九条 50 token、一条 2000 token。算出两种做法下的<b>总 GPU 步数</b>和<b>九条短请求的平均完成时间</b>：(a) 整批一起走完；(b) 每步可换人。<b>预测两者的差距</b>。</p>
+    <h3>① Nano-vLLM <code>scheduler.py</code> 魔改挑战 <em>纯 CPU 立刻跑</em></h3>
+    <pre><code class="lang-bash">python tutorial/labs/ch09_nano_scheduler.py</code></pre>
+    <ul>
+      <li><b>挑战 1（给 Nano-vLLM 加上 Chunked Prefill）</b>：改造脚本里的 <code>NanoScheduler.schedule()</code>，不再 <code>if scheduled: return scheduled, True</code>，而是先给所有 <code>running</code> 每条留 1 个 decode 预算，再用剩余 <code>B - D</code> 给 <code>waiting[0]</code> 切块推进 <code>seq.prefilled</code>。</li>
+      <li><b>挑战 2（改变抢占受害者）</b>：把实验 3 里 <code>self.running.pop()</code>（踢最年轻请求 LIFO）改成 <code>popleft()</code>（踢最老请求 FIFO），统计总重算 token 数涨了多少！</li>
+      <li><b>挑战 3（饥饿陷阱）</b>：把实验 2 里并发 <code>D</code> 拉升到 <code>256</code>（顶满 <code>B=256</code>），观察新请求为何彻底饿死。</li>
+    </ul>
   </div>
 
   <div class="track">
-    <h3>有卡轨 <em>验证</em></h3>
-    <p>用<b>长短混合</b>的负载压测，这是本实验成立的前提——等长请求看不出差别：</p>
-    <pre><code># 1. 先看当前默认开了什么
+    <h3>② 有卡轨（vLLM 反向关停压测） <em>必须用长短混合数据集</em></h3>
+    <pre><code class="lang-bash"># 1. 先核对当前默认开启的调度开关
 vllm serve --help | grep -i -E "chunked|prefill|num-seqs|scheduling"
 
-# 2. 基线：默认配置
+# 2. 基线：默认配置（必须用 ShareGPT 长短混合负载，默认 random 是等长看不出差别！）
 vllm serve &lt;模型&gt; --max-model-len 4096
 vllm bench serve --model &lt;模型&gt; --max-concurrency 16 \
   --dataset-name sharegpt --dataset-path ./ShareGPT_V3_unfiltered_cleaned_split.json
-# ↑ 必须显式指定混合长度的数据集。**默认的 random 是等长请求**，
-#   而等长正是本实验看不出差别的那种负载——不换数据集，这一步必然得到「没区别」。
-# ShareGPT 数据集要自己下，--dataset-name sharegpt 不会帮你下：
-# wget https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered/resolve/main/ShareGPT_V3_unfiltered_cleaned_split.json
 
-# 3. 关掉分块预填充再测一次（参数名以 --help 为准）
-# 4. 对比两次的 TTFT p99 和 逐字间隔 p99，而不是均值</code></pre>
+# 3. 关掉 chunked prefill（参数名以 --help 为准）重测，对比 TTFT p99 与 ITL p99</code></pre>
   </div>
 
-  <p class="verify"><b>验证点：</b>关掉之后，<b>均值可能变化不大，但 p99 应该明显变差</b>——这正是第 4 章说的「均值掩盖尾部」。如果 p99 也没变，检查两件事：负载是不是太均匀（图 9-7），以及并发是不是太低根本没形成排队。<b>两种情况下这一章的优化本来就不该有收益</b>，这也是一个有价值的结论。</p>
+  <p class="verify"><b>验证点：</b>关掉之后，<b>均值可能变化不大，但 ITL p99 应该明显变差</b>（呼应第 4 章“均值掩盖尾部”）。若 p99 也没变，检查负载是否太均匀（图 9-7）以及并发是否太低没形成排队。</p>
 </section>
 
+<!-- ══ ⑦ 延伸资料 ══ -->
 <section class="s-source" id="s-source">
   <h2>想深入的话</h2>
   <ul>
-    <li><a href="../../papers/03-serving-scheduling/orca-continuous-batching.pdf#page=5">Orca §3（p.5）</a>
-      <span class="why">按迭代调度的动机，讲得比任何二手材料都清楚</span></li>
-    <li><a href="../../papers/03-serving-scheduling/orca-continuous-batching.pdf#page=8">Orca §4.2（p.8）</a>
-      <span class="why">调度算法本体。工程实现早被超越，但思路的原始表述在这里</span></li>
+    <li><a href="../../papers/03-serving-scheduling/orca-continuous-batching.pdf#page=5">Orca §3（p.5）与 §4.2（p.8）</a>
+      <span class="why">按迭代调度的原始动机与算法本体</span></li>
     <li><a href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=7">Sarathi-Serve §4.1–4.3（p.7–9）</a>
-      <span class="why">分块预填充本体、无停顿批处理，以及 token 预算该怎么定</span></li>
-    <li><a href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=4">Sarathi-Serve §2.5（p.4）</a>
-      <span class="why">既有调度器的分类（优先 prefill / 优先 decode），读它是为了知道这个方法在反对什么</span></li>
+      <span class="why">分块预填充、无停顿混合批以及 token 预算定法（§2.5 p.4 综述既有调度器）</span></li>
     <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fstatic-dynamic-continuous-batching.md">Handbook · 三种批处理</a>
       <span class="why">工程视角的对照，读完论文再看会很快</span></li>
   </ul>
 </section>
 
+<!-- ══ ⑧ 费曼检验 ══ -->
 <section class="s-feynman" id="s-feynman">
   <h2>讲给别人听</h2>
 
@@ -511,9 +521,8 @@ vllm bench serve --model &lt;模型&gt; --max-concurrency 16 \
     <textarea placeholder="绕开术语讲清楚。"></textarea>
     <div class="fey-bar"><span class="fey-count">0 / 120 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
     <div class="fey-ref" hidden>
-      <p>把卡想成一辆班车，一趟能坐十个人。老办法是：十个人一起上车，车要等所有人都到站了才回总站，中途谁到了也不能下。</p>
-      <p>九个人在第一站就到了，可车还得载着他们跑完最后那位的全程。他们既下不去，空出来的座位也接不了新乘客——座位明明空着，站台上的人却只能干等。</p>
-      <p>新办法是允许随时上下客：每到一站都停一下，到站的下车，等着的上车。路程一点没少，但没人再陪着别人兜圈子，车也始终坐得满。</p>
+      <p>把卡想成一辆能坐十人的班车。老办法是十人一起上车、必须等所有人都到终点才放人，九个在第一站就到的人只能干陪着兜圈子，空出来的座也接不了新客。</p>
+      <p>新办法是允许每站上下客：到站立刻下车，站台新人立刻补位。总路程没少，但没人陪跑、车始终坐得满。</p>
     </div>
   </div>
 
@@ -522,11 +531,10 @@ vllm bench serve --model &lt;模型&gt; --max-concurrency 16 \
     <textarea placeholder="四问分开算，注意 (a)(b) 的答案可能出乎意料。"></textarea>
     <div class="fey-bar"><span class="fey-count">0 / 80 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
     <div class="fey-ref" hidden>
-      <p>(a) <b>2000 步。</b>受最长那条支配。</p>
-      <p>(b) <b>还是 2000 步。</b>这一点最容易答错——换人机制<b>不能让最长那条变快</b>，总步数不变。</p>
-      <p>(c) 整批方式下，九条都是 <b>2000 步</b>才拿到结果；可换人方式下是 <b>50 步</b>。<b>差 40 倍。</b></p>
-      <p>(d) <b>短请求的完成时间，以及整体吞吐</b>（因为空出的位置能接新人）。最长那条请求的延迟<b>几乎没有改善</b>。</p>
-      <p>要点：这类优化改善的是<b>其他人受到的牵连</b>，不是重活本身。弄混这一点，就会对它抱有错误的期待。</p>
+      <p>(a) <b>2000 步</b>（受最长那条支配）。</p>
+      <p>(b) <b>还是 2000 步！</b>换人机制不能让最长那条变快。</p>
+      <p>(c) 整批 <b>2000 步</b> vs 可换人 <b>50 步</b>——差 <b>40 倍</b>（与实验 1 一致）。</p>
+      <p>(d) <b>短请求的完成时间，以及持续来客下的整体吞吐</b>（实验 1 提速 3.64×）；最长那条本身几乎不快。</p>
     </div>
   </div>
 
@@ -535,25 +543,39 @@ vllm bench serve --model &lt;模型&gt; --max-concurrency 16 \
     <textarea placeholder="想想什么样的负载看不出这些优化的价值。"></textarea>
     <div class="fey-bar"><span class="fey-count">0 / 80 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
     <div class="fey-ref" hidden>
-      <p>一，<b>压测用的请求等长</b>。长度一致时静态批也不浪费多少（图 9-7）。验证：换成长短混合再测。</p>
-      <p>二，<b>并发太低</b>，根本没形成排队。空载时这些优化不起作用。验证：加大并发。</p>
-      <p>三，<b>只看了均值</b>。这类优化主要改善尾部。验证：看 p99 而不是 p50。</p>
-      <p>四，<b>旧版本其实也开着</b>。这些早已是默认行为，"升级后才有"的假设可能一开始就不成立。验证：查两个版本的默认值。</p>
-      <p>五，<b>瓶颈在显存</b>。批被第 3 章的上限卡死在个位数，调度再好也填不满。验证：看启动日志里的缓存容量。</p>
+      <p>一，<b>压测用的请求等长</b>（验证：换 ShareGPT 长短混合负载）。</p>
+      <p>二，<b>并发太低没排队</b>（验证：拉高并发）。</p>
+      <p>三，<b>只看了均值没看尾部</b>（验证：对比 p99）。</p>
+      <p>四，<b>旧版其实早已默认开启</b>（验证：查两个版本默认参数）。</p>
+      <p>五，<b>显存卡死了并发上限</b>（验证：查启动日志 KV 容量）。</p>
     </div>
   </div>
 </section>
 
 <section class="ch-next">
-  <h2>下一章</h2>
-  <p>本章反复撞到同一堵墙：<b>显存不够，调度器只能决定谁等</b>。而显存里最大的那块是 KV 缓存。</p>
-  <p>第 10 章专门管它：怎么分配才不浪费、相同前缀怎么共享、装不下时往哪儿挪。做好了，第 3 章算出的那个并发上限还能往上抬一截。</p>
+  <h2>下一章 · Nano-vLLM <code>block_manager.py</code></h2>
+  <p>刚才在实验 3 里你已经亲眼撞到那堵墙：<b>物理块一耗尽，调度器只能触发 <code>preempt()</code> 踢人</b>。第 10 章立刻拆开 <code>scheduler.py</code> 脚下的 <b>150 行 <code>block_manager.py</code></b>，看 PagedAttention 和 Prefix Caching 怎么把并发拉升 4.25×、显存砍掉 75%。</p>
 </section>
+
+<details class="ref-drawer">
+  <summary>本章学术依据与 2 处 [判断] 声明（点击展开核查）</summary>
+  <section class="s-basis" id="s-basis">
+    <h2>本章依据</h2>
+    <ul>
+      <li><a href="../../papers/03-serving-scheduling/orca-continuous-batching.pdf#page=5">Orca §3（p.5）</a> 与 <a href="../../papers/03-serving-scheduling/orca-continuous-batching.pdf#page=8">§4.2 调度算法（p.8）</a> —— 按迭代调度原始出处</li>
+      <li><a href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=2">Sarathi-Serve §1（p.2）、图 7（p.6）、§4.1（p.7）、图 9（p.8）</a> —— 分块预填充搭车机制与 token 预算</li>
+      <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fstatic-dynamic-continuous-batching.md">Handbook · 三种批处理</a> 与 <a href="https://docs.vllm.ai/en/stable/configuration/optimization/" target="_blank" rel="noopener">vLLM 优化文档</a></li>
+      <li><code>GeeeekExplorer/nano-vllm</code> <code>nanovllm/engine/scheduler.py</code> —— 双队列与抢占逻辑蓝本</li>
+    </ul>
+    <p class="basis-note">本章有 <b>2</b> 处 <code>[判断]</code>，均已标出。<b>注意：真机对照实验方向与直觉相反</b>（关掉默认优化看退化）；<code>labs/ch09_nano_scheduler.py</code> 为本机 CPU 实测输出。</p>
+  </section>
+</details>
 
 </main>
 
 <script src="../app/toc.js"></script>
 <script src="../app/tutorial.js"></script>
+<script src="../app/code-hl.js"></script>
 <script src="../app/md.js"></script>
 <script src="../app/excerpt.js"></script>
 <script src="../app/widgets/w3.js"></script>
