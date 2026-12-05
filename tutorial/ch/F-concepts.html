@@ -86,7 +86,7 @@
 <header class="ch-head">
   <p class="ch-kicker">附录 F · 核心概念微教程</p>
   <h1>读教程卡住的专业概念，60 秒看穿</h1>
-  <p class="ch-question">附录 A 给你 1 句话查词典；这一页用「3–4 个具体数字 + 一张图 + 摸得着的小实验」，把推理工程里最容易劝退的 19 个硬核概念真正讲透。</p>
+  <p class="ch-question">附录 A 给你 1 句话查词典；这一页用「3–4 个具体数字 + 一张图 + 摸得着的小实验」，把推理工程里最容易劝退的 21 个硬核概念真正讲透。</p>
 </header>
 
 <div class="mm-banner">
@@ -100,11 +100,11 @@
 </div>
 
 <div class="c-bar">
-  <input type="search" id="cq" placeholder="搜概念名或关键词（如 mask、logits、SmoothQuant、chunked、投机、TP…）" autocomplete="off">
-  <button type="button" class="c-pill on" data-g="all">全部 19 个</button>
+  <input type="search" id="cq" placeholder="搜概念名或关键词（如 mask、SmoothQuant、chunked、投机、冷启动、RTFx…）" autocomplete="off">
+  <button type="button" class="c-pill on" data-g="all">全部 21 个</button>
   <button type="button" class="c-pill" data-g="ch1">Ch01 入门必通 (5)</button>
-  <button type="button" class="c-pill" data-g="hw">硬件与算法 (8)</button>
-  <button type="button" class="c-pill" data-g="sys">系统与调度 (6)</button>
+  <button type="button" class="c-pill" data-g="hw">硬件与算法 (9)</button>
+  <button type="button" class="c-pill" data-g="sys">系统与生产 (7)</button>
   <a id="back-link" class="c-pill" style="display:none;text-decoration:none" href="01-decode-loop.html">← 返回刚才读的章</a>
 </div>
 
@@ -1152,11 +1152,106 @@
   </div>
 </article>
 
+<!-- ══════════ 20. 冷启动、前缀路由与有效成本放大 ══════════ -->
+<article class="c-card" id="c-autoscaling-cost" data-g="sys" data-kw="冷启动 cold start 扩缩容 路由 前缀路由 峰谷比 有效成本 每百万token成本 SLO 膝点">
+  <div class="c-top">
+    <h2>20. 冷启动缺口与峰谷有效成本 <span class="en">Cold Start &amp; Effective Cost</span></h2>
+    <span class="c-badge">Ch13 核心</span>
+  </div>
+
+  <div class="c-step">
+    <span class="c-step-k">① 一句大白话</span>
+    <p class="c-intuition">为保早高峰多买的 GPU，如果一天里只有 30% 时间在干活、其余 70% 在发呆，<b>账单却按 24 小时照付</b>——这直接把你的每百万 token 真实成本乘以 <b>3.3 倍</b>，远超绝大多数单卡引擎调参的幅度。</p>
+  </div>
+
+  <div class="c-step">
+    <span class="c-step-k">② 亲手切换集群全天平均利用率，看单卡有效租金怎么飙到 $119/小时</span>
+    <div class="mini-play">
+      <div class="mp-h">同步 Ch13 实验 3（8×H100 节点 $47.76/h · 单卡 $5.97/h · 满载峰值 10,000 tok/s）</div>
+      <div class="mask-btns" id="uc-btns">
+        <button type="button" class="mask-btn" data-i="0">100% 满载</button>
+        <button type="button" class="mask-btn" data-i="1">70% 良好</button>
+        <button type="button" class="mask-btn on" data-i="2">30% 典型日夜峰谷</button>
+        <button type="button" class="mask-btn" data-i="3">10% 重度尖峰</button>
+        <button type="button" class="mask-btn" data-i="4">5% 灾难闲置</button>
+      </div>
+      <div class="c-svg" style="margin:.35rem 0">
+        <svg id="uc-svg" viewBox="0 0 640 156" role="img" aria-label="集群利用率从 100% 降至 5% 时闲置空转占比上升以及每百万 token 成本与有效卡时费率成倍放大"></svg>
+      </div>
+      <p class="mask-note" id="uc-note"></p>
+    </div>
+  </div>
+
+  <div class="c-pitfall">
+    <b>新人最常搞混：</b>用 <code>GPU 利用率</code> 或 <code>服务端 p99</code> 判断扩容与健康度。NVML 的 GPU 利用率跑任何小 kernel 都报 100%；而过载时请求堆在引擎门外的应用队列里，<b>服务端 p99 会走平全绿，客户端却已炸到 12 秒</b>！
+  </div>
+
+  <div class="c-foot">
+    <span>深入阅读：<a href="13-serving.html">第 13 章 · 服务工程</a> · <code>labs/ch13_serving_ops_sim.py</code></span>
+    <a href="13-serving.html#s-tradeoff">回到 Ch13 →</a>
+  </div>
+</article>
+
+<!-- ══════════ 21. 迭代去噪 vs 自回归，与语音硬实时 RTFx ══════════ -->
+<article class="c-card" id="c-diffusion-rtfx" data-g="hw" data-kw="多模态 multimodal VLM 扩散 diffusion 迭代去噪 自回归 语音 TTS RTF RTFx 实时率">
+  <div class="c-top">
+    <h2>21. 迭代去噪 vs 自回归，与语音硬实时 <code>RTFx</code> <span class="en">Diffusion &amp; Audio RTFx</span></h2>
+    <span class="c-badge">Ch14 核心</span>
+  </div>
+
+  <div class="c-step">
+    <span class="c-step-k">① 一句大白话</span>
+    <p class="c-intuition">扩散模型从批 1 开始就同时算整张图的几千个潜空间块（<b>批 1 即算力受限、无 KV、步数自定</b>），所以文本那套靠闲置算力赚钱的优化全失效；而流式语音的逐帧预算由音频帧率定死，<b>慢一点就断音</b>。</p>
+  </div>
+
+  <div class="c-step">
+    <span class="c-step-k">② 两类生成原型与 <code>RTFx</code> vs <code>RTF</code> 方向红线</span>
+    <div class="c-svg">
+      <svg viewBox="0 0 640 218" role="img" aria-label="上半部分对比自回归与迭代去噪的步数与算力瓶颈，下半部分展示音频 RTFx 大于 1 才跟得上播放且与模型卡 RTF 互为倒数">
+        <!-- 上半：两类原型 -->
+        <rect x="10" y="8" width="302" height="96" rx="8" fill="var(--fig-surface)" stroke="var(--fig-a)" stroke-width="1.3"/>
+        <text x="24" y="28" font-size="11.5" font-weight="600" fill="var(--fig-a)">原型一：自回归（文本 / VLM / 离散 TTS）</text>
+        <text x="24" y="48" font-size="10.5" fill="var(--fig-ink)">• 步数由数据决定（不知道几步停）</text>
+        <text x="24" y="66" font-size="10.5" fill="var(--fig-ink)">• 有持续增长的 KV cache（需分页/连续批）</text>
+        <text x="24" y="84" font-size="10.5" fill="var(--fig-bad)">• B=1 算术强度 ≈ 1 FLOP/B（带宽受限）</text>
+
+        <rect x="328" y="8" width="302" height="96" rx="8" fill="var(--fig-surface)" stroke="var(--fig-c)" stroke-width="1.3"/>
+        <text x="342" y="28" font-size="11.5" font-weight="600" fill="var(--fig-c)">原型二：迭代去噪（图像 / 视频扩散）</text>
+        <text x="342" y="48" font-size="10.5" fill="var(--fig-ink)">• 步数 N 由你设（支持高峰期 30→12 动态降质）</text>
+        <text x="342" y="66" font-size="10.5" fill="var(--fig-ink)">• 无 KV 增长，但总时 = 常数项(编码+VAE) + N×步时</text>
+        <text x="342" y="84" font-size="10.5" fill="var(--fig-good)">• B=1 算术强度 ≈ 4096 FLOP/B（直接算力受限!）</text>
+
+        <!-- 下半：语音 RTFx vs RTF -->
+        <rect x="10" y="114" width="620" height="96" rx="8" fill="var(--fig-surface)" stroke="var(--fig-bad)" stroke-width="1.4"/>
+        <text x="24" y="134" font-size="11.5" font-weight="600" fill="var(--fig-bad)">音频硬实时红线：RTFx（越大越快，须 &gt; 1） ≠ RTF（越小越快，须 &lt; 1）</text>
+        <rect x="24" y="146" width="278" height="50" rx="6" fill="var(--fig-good)" opacity="0.16" stroke="var(--fig-good)"/>
+        <text x="163" y="166" text-anchor="middle" font-size="11" font-weight="600" fill="var(--fig-good)">RTFx = 生成音频时长 ÷ 计算耗时</text>
+        <text x="163" y="184" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">例：RTFx = 6.7×（快 6.7 倍，流畅！）</text>
+
+        <text x="320" y="175" text-anchor="middle" font-size="13" font-weight="600" fill="var(--fig-muted)">互为倒数</text>
+
+        <rect x="358" y="146" width="258" height="50" rx="6" fill="var(--fig-warn)" opacity="0.16" stroke="var(--fig-warn)"/>
+        <text x="487" y="166" text-anchor="middle" font-size="11" font-weight="600" fill="var(--fig-warn)">RTF = 计算耗时 ÷ 生成音频时长</text>
+        <text x="487" y="184" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">例：模型卡写 RTF = 0.15 等价 6.7×！</text>
+      </svg>
+    </div>
+  </div>
+
+  <div class="c-pitfall">
+    <b>新人最常搞混：</b>① 把模型卡上的 <code>RTF = 0.15</code> 当成 <code>RTFx</code> 以为慢了 6 倍（其实快 6.7 倍）；② 给扩散模型开 W4A16 指望提速 4 倍（算力受限只省显存不提速，FP8 才提速）；③ 砍一半步数以为耗时砍半，忘了文本编码 + VAE 常数项。
+  </div>
+
+  <div class="c-foot">
+    <span>深入阅读：<a href="14-modalities.html">第 14 章 · 其他模态</a> · <code>labs/ch14_multimodal_roofline.py</code></span>
+    <a href="14-modalities.html#s-mech">回到 Ch14 →</a>
+  </div>
+</article>
+
 </div><!-- /#cards -->
 
 <section class="ch-next">
   <h2>想要查全书 342 个完整词条？</h2>
-  <p>本页聚焦最容易卡住新人的 19 个核心概念可视化微教程；如果需要按字母检索全书与原书所有术语的一句话速查，请前往 <a href="A-glossary.html">附录 A · 双语术语表</a>。</p>
+  <p>本页覆盖全书 15 章最容易卡住新人的 21 个核心概念可视化微教程；如果需要按字母检索全书与原书所有术语的一句话速查，请前往 <a href="A-glossary.html">附录 A · 双语术语表</a>。</p>
 </section>
 
 </main>
@@ -1721,6 +1816,54 @@
     });
   });
   renderSd(0);
+
+  /* 2i. 迷你互动：集群峰谷利用率与有效成本 */
+  var UC_DATA = [
+    { u: 100, tps: 10000, gpuHr: 5.97,   perM: 1.33, mult: "1.0×", bad: false,
+      msg: "100% 满载（理想基准）：8×H100 稳跑 10,000 tok/s，每百万 token 仅 $1.33。现实中几乎不可能全天拉满。" },
+    { u: 70,  tps: 7000,  gpuHr: 8.53,   perM: 1.90, mult: "1.4×", bad: false,
+      msg: "70% 利用率（优秀线上水平）：通过多区域错峰或离线任务填谷，成本仅比理论底价贵 43%。" },
+    { u: 30,  tps: 3000,  gpuHr: 19.90,  perM: 4.42, mult: "3.3×", bad: false,
+      msg: "★ 30% 利用率（典型日夜峰谷）：70% 时间卡在发呆，有效卡时从 $5.97 跳到 $19.90，单价直接贵 3.3 倍！" },
+    { u: 10,  tps: 1000,  gpuHr: 59.70,  perM: 13.27, mult: "10.0×", bad: true,
+      msg: "10% 利用率（重度尖峰预留）：90% 租金白烧，每百万 token 飙到 $13.27——此时优化峰谷比比调引擎参数值钱 10 倍！" },
+    { u: 5,   tps: 500,   gpuHr: 119.40, perM: 26.53, mult: "20.0×", bad: true,
+      msg: "✕ 5% 利用率（灾难级闲置）：为保早高峰买常驻卡却闲一整天，单卡有效价飙至 $119.40/小时，不如直接调 API 或缩容到零！" }
+  ];
+  var ucSvg = document.getElementById("uc-svg");
+  var ucNote = document.getElementById("uc-note");
+  var ucBtns = document.querySelectorAll("#uc-btns .mask-btn");
+  function renderUc(idx) {
+    var d = UC_DATA[idx];
+    var p = [];
+    // 左侧：24 小时干活 vs 空转条
+    p.push('<rect x="12" y="12" width="320" height="132" rx="8" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1.3"/>');
+    p.push('<text x="26" y="34" font-size="11.5" font-weight="600" fill="var(--fig-ink)">24 小时 GPU 账单构成（干活 vs 空转）</text>');
+    var actW = Math.max(14, Math.round(290 * d.u / 100));
+    var idleW = 290 - actW;
+    p.push('<rect x="26" y="48" width="' + actW + '" height="34" rx="4" fill="var(--fig-good)" opacity="0.55"/>');
+    if (idleW > 0) {
+      p.push('<rect x="' + (26 + actW) + '" y="48" width="' + idleW + '" height="34" rx="4" fill="var(--fig-bad)" opacity="0.22" stroke="var(--fig-bad)" stroke-dasharray="3 2"/>');
+    }
+    p.push('<text x="26" y="102" font-size="11" fill="var(--fig-good)">■ 有效服务时间：' + d.u + '%（均吞吐 ' + d.tps.toLocaleString() + ' tok/s）</text>');
+    p.push('<text x="26" y="122" font-size="11" fill="var(--fig-bad)">□ 空转白交租金：' + (100 - d.u) + '%</text>');
+
+    // 右侧：真实成本读数卡
+    p.push('<rect x="348" y="12" width="280" height="132" rx="8" fill="var(--fig-surface)" stroke="' + (d.bad ? 'var(--fig-bad)' : 'var(--fig-c)') + '" stroke-width="1.4"/>');
+    p.push('<text x="364" y="36" font-size="11.5" fill="var(--fig-muted)">折算到真正产出的每一分算力：</text>');
+    p.push('<text x="364" y="68" font-size="12.5" font-weight="600" fill="' + (d.bad ? 'var(--fig-bad)' : 'var(--fig-ink)') + '">有效单卡费率：$' + d.gpuHr.toFixed(2) + ' / GPU·h</text>');
+    p.push('<text x="364" y="98" font-size="13" font-weight="600" fill="' + (d.bad ? 'var(--fig-bad)' : 'var(--fig-good)') + '">每百万 Token：$' + d.perM.toFixed(2) + '（' + d.mult + '）</text>');
+    p.push('<text x="364" y="126" font-size="10.5" fill="var(--fig-muted)">对比标称单卡 $5.97/h 与满载 $1.33/1M</text>');
+    ucSvg.innerHTML = p.join("");
+    ucNote.textContent = d.msg;
+  }
+  Array.prototype.forEach.call(ucBtns, function (b) {
+    b.addEventListener("click", function () {
+      Array.prototype.forEach.call(ucBtns, function (x) { x.classList.toggle("on", x === b); });
+      renderUc(+b.getAttribute("data-i"));
+    });
+  });
+  renderUc(2);
 
   /* 3. 搜索与分组筛选 */
   var cq = document.getElementById("cq");

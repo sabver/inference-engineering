@@ -13,297 +13,237 @@
 <main class="chapter wrap" data-ch="13">
 
 <header class="ch-head">
-  <p class="ch-kicker">第 13 章</p>
+  <p class="ch-kicker">第 13 章 · 生产黑盒压测与服务工程 · 运维闭环</p>
   <h1>服务工程</h1>
-  <p class="ch-question">本章回答：单实例已经很快了，为什么线上还是会崩？</p>
+  <p class="ch-question">压测全绿、上线就炸：用仿真直击「客户端 12.9 秒 vs 服务端 499 ms」过载盲区，算清冷启动余量、前缀路由命中率与峰谷成本的 3.3×–20× 乘数。</p>
 </header>
 
-<section class="s-basis" id="s-basis">
-  <h2>本章依据</h2>
-  <ul>
-    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Ffast-scaling.md">Handbook · 自动扩缩与冷启动</a> —— 冷启动四阶段、扩缩指标为什么常用的那几个都不对、余量怎么留。本章前两节基本跟随它</li>
-    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Fbuild-and-maintenance-cost.md">Handbook · 成本构成</a> —— 每百万 token 成本公式、AWS 的 GPU 时价、空闲对有效成本的放大。W8 的算式来自这里</li>
-    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Finference-routing.md">Handbook · 推理路由</a> —— 六种路由策略及各自的盲点</li>
-    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Fcomprehensive-observability.md">Handbook · 可观测性</a> —— 分层埋点清单</li>
-    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Fmulti-cloud-and-cross-region-inference.md">Handbook · 多云与跨区域</a> —— 容量不足时的现实选择</li>
-    <li><a href="../../papers/03-serving-scheduling/distserve-pd-disaggregation.pdf#page=1">DistServe</a> —— goodput 这个指标的定义与用法，第 12 章已引</li>
-    <li>第 4 章的延迟指标、第 9 章的调度、第 12 章的分离部署 —— 本章讲的是把这三章的结论放到真实流量下会出什么事</li>
-  </ul>
-  <p class="basis-note">本章有 <b>5</b> 处 <code>[判断]</code>，均已标出。本章引用的价格是某个时间点的公开报价，正文标了日期，<b>不要当成当前价</b>。</p>
-</section>
+<div class="scoreboard">
+  <h3>本章升级目标 · 生产服务工程记分牌（仿真 + vLLM 压测）</h3>
+  <div class="sb-grid">
+    <div class="sb-cell"><span class="lbl">过载盲区（早高峰 24 rps）</span><b>服务端 p99 499 ms</b> <span class="bad">客户端 p99 12.9 秒!</span>（排队藏在门外）</div>
+    <div class="sb-cell"><span class="lbl">冷启动压降 (8min → 2min)</span><b>阈值 25.6 → 36.4</b> <span class="delta">白赚 1.35 台常驻 GPU</span></div>
+    <div class="sb-cell"><span class="lbl">8 副本路由 (私有前缀)</span><b>轮询 13.0% (≈1/8)</b> <span class="delta">会话亲和 100%</span>（全局前缀轮询也中 99.6%）</div>
+    <div class="sb-cell"><span class="lbl">峰谷成本 &amp; SLO 膝点</span><b>30% 利用率贵 3.3×</b> <span class="bad">SLO 1s→200ms 贵 4.4×</span> · <code>labs/ch13_serving_ops_sim.py</code></div>
+  </div>
+</div>
 
+<!-- ══ ① 撞墙（Run & Break / OSTEP Crux） ══ -->
 <section class="s-scene" id="s-scene">
-  <h2>压测全绿，上线就炸</h2>
-  <p>压测报告写得很漂亮：p99 TTFT 480 ms，吞吐 1800 token/s，GPU 利用率 92%。一切都在 SLO 之内。</p>
-  <p>上线第二天早上九点，告警响了。客户端报的 p99 是 11 秒，而<b>服务端的指标面板上 p99 还是 500 ms</b>。两个数字都没错。</p>
-  <p>扩容按钮按下去，五分钟后新副本才开始接流量。这五分钟里，队列已经堆到几千条，新来的请求排在最后面——<b>扩容来得太晚，救不了已经在排队的人。</b></p>
-  <p>到中午流量回落，你发现昨天为了保住早高峰加的那批卡，现在整天闲着，<b>账单却按整天算。</b></p>
-  <p>这一章讲的就是这三件事：GPU 之外那段没人埋点的延迟、扩容必然慢半拍这个硬约束、以及怎么把 SLO 和每百万 token 的成本放在同一张图上谈——因为这两个数永远是在互相拉扯。</p>
+  <h2>先看它怎么撞墙：压测全绿，早高峰客户端却飙到 12.9 秒</h2>
+  <p>压测报告写得很漂亮：p99 TTFT 480 ms，吞吐 1800 tok/s，GPU 利用率 92%，全在 SLO 之内。可上线第二天早高峰，客户端告警响了：用户实际等了十几秒，而<b>推理引擎的监控面板上 p99 依然是一条平稳的 500 ms 绿线</b>。</p>
+  <p>在项目根目录跑一遍 <code>python tutorial/labs/ch13_serving_ops_sim.py</code>（纯 CPU 不到 1 秒），给一个稳态容量约 17 rps 的副本打入 40 秒早高峰（24 rps），亲眼复现这道最致命的生产盲区：</p>
+
+  <div class="term">=== [实验 1] 过载盲区复现：为什么客户端 p99 炸到 11+ 秒，服务端面板仍全绿 ~500 ms？ ===
+  模拟时长: 90s (共 1445 条请求，早高峰 40s 到达率 24 rps &gt; 单副本容量 ~17 rps)
+  服务端引擎面板 TTFT : p50 =  460.3 ms | p99 =  499.4 ms  &lt;-- 一条平线，全绿不报警!
+  客户端真实体感 TTFT : p50 = 6352.3 ms | p99 = 12893.6 ms &lt;-- 队列最长积压 12.6s!</div>
+
+  <p>紧接着第二和第三记闷棍同时砸下来：按下扩容按钮，新副本要 5 分钟后才能接流量，这 5 分钟里的缺口全由老副本硬扛；到中午流量回落，昨天为早高峰买的那批卡闲了一整天，<b>账单却按 24 小时照付</b>。</p>
+
+  <div class="crux">
+    <span class="k">核心难题（The Crux）</span>
+    <p>为什么单卡调到最优的服务一上线就会在三处同时失血——监控盲区、冷启动滞后、峰谷空转？在真实生产里，该在哪里埋点、拿哪个指标提前扩容、如何路由才不打碎第 10 章的前缀缓存，又该按什么顺序压低每百万 token 真实成本？</p>
+  </div>
 </section>
 
+<!-- ══ ② 机制拆解：全链路盲区 & 冷启动四阶段 ══ -->
 <section class="s-mech" id="s-mech">
   <h2>一、服务端的 TTFT 不是用户的 TTFT</h2>
 
-  <p>第 4 章定义了 TTFT。但那是<b>引擎</b>测到的 TTFT：从引擎收到请求、到引擎吐出第一个 token。用户感到的那个数前后还各挂着一串东西。</p>
+  <p>两个数字都没错，它们量的是不同区间：引擎只统计进门处理过的请求，过载时上游应用层队列截流排着长队，引擎侧的到达率被钳在容量线上——所以<b>服务端 p99 干脆走平不动，客户端却正在爆炸</b>。</p>
 
   <figure class="fig" id="fig-13-1">
   <div class="fig-scroll">
   <svg viewBox="0 0 740 350" role="img" aria-label="请求从客户端到 GPU 的全链路分解，引擎测得的 TTFT 只覆盖其中一段，前后各有若干跳通常没有埋点">
     <text x="24" y="22" font-size="12.5" fill="var(--fig-muted)">一条请求从按下回车到看见第一个字，中间经过的每一跳。</text>
-
     <g font-size="10.5">
       <rect x="24" y="40" width="58" height="34" rx="4" fill="var(--fig-line)" opacity="0.25" stroke="var(--fig-line)" stroke-width="1"/>
       <text x="53" y="55" text-anchor="middle" fill="var(--fig-ink)">客户端</text>
       <text x="53" y="68" text-anchor="middle" fill="var(--fig-muted)">DNS/TLS</text>
-
       <rect x="88" y="40" width="58" height="34" rx="4" fill="var(--fig-line)" opacity="0.25" stroke="var(--fig-line)" stroke-width="1"/>
       <text x="117" y="55" text-anchor="middle" fill="var(--fig-ink)">负载</text>
       <text x="117" y="68" text-anchor="middle" fill="var(--fig-muted)">均衡</text>
-
       <rect x="152" y="40" width="58" height="34" rx="4" fill="var(--fig-line)" opacity="0.25" stroke="var(--fig-line)" stroke-width="1"/>
       <text x="181" y="55" text-anchor="middle" fill="var(--fig-ink)">网关</text>
       <text x="181" y="68" text-anchor="middle" fill="var(--fig-muted)">鉴权/限流</text>
-
       <rect x="216" y="40" width="58" height="34" rx="4" fill="var(--fig-warn)" opacity="0.3" stroke="var(--fig-warn)" stroke-width="1.2"/>
       <text x="245" y="55" text-anchor="middle" fill="var(--fig-ink)">应用层</text>
       <text x="245" y="68" text-anchor="middle" fill="var(--fig-warn)">队列</text>
-
       <rect x="280" y="40" width="58" height="34" rx="4" fill="var(--fig-line)" opacity="0.25" stroke="var(--fig-line)" stroke-width="1"/>
       <text x="309" y="55" text-anchor="middle" fill="var(--fig-ink)">路由器</text>
       <text x="309" y="68" text-anchor="middle" fill="var(--fig-muted)">选副本</text>
-
       <rect x="344" y="40" width="58" height="34" rx="4" fill="var(--fig-warn)" opacity="0.3" stroke="var(--fig-warn)" stroke-width="1.2"/>
       <text x="373" y="55" text-anchor="middle" fill="var(--fig-ink)">引擎</text>
       <text x="373" y="68" text-anchor="middle" fill="var(--fig-warn)">排队</text>
-
       <rect x="408" y="40" width="58" height="34" rx="4" fill="var(--fig-a)" opacity="0.35" stroke="var(--fig-a)" stroke-width="1.2"/>
       <text x="437" y="55" text-anchor="middle" fill="var(--fig-ink)">prefill</text>
       <text x="437" y="68" text-anchor="middle" fill="var(--fig-muted)">GPU</text>
-
       <rect x="472" y="40" width="58" height="34" rx="4" fill="var(--fig-line)" opacity="0.25" stroke="var(--fig-line)" stroke-width="1"/>
       <text x="501" y="55" text-anchor="middle" fill="var(--fig-ink)">流式回</text>
       <text x="501" y="68" text-anchor="middle" fill="var(--fig-muted)">传</text>
-
       <rect x="536" y="40" width="58" height="34" rx="4" fill="var(--fig-line)" opacity="0.25" stroke="var(--fig-line)" stroke-width="1"/>
       <text x="565" y="55" text-anchor="middle" fill="var(--fig-ink)">客户端</text>
       <text x="565" y="68" text-anchor="middle" fill="var(--fig-muted)">渲染</text>
     </g>
-
     <rect x="344" y="88" width="122" height="20" rx="3" fill="var(--fig-a)" opacity="0.25" stroke="var(--fig-a)" stroke-width="1.2"/>
     <text x="405" y="102" text-anchor="middle" font-size="11" fill="var(--fig-a)">引擎报的 TTFT</text>
-
     <rect x="24" y="114" width="570" height="20" rx="3" fill="var(--fig-bad)" opacity="0.18" stroke="var(--fig-bad)" stroke-width="1.2"/>
     <text x="309" y="128" text-anchor="middle" font-size="11" fill="var(--fig-bad)">用户感到的 TTFT</text>
-
     <text x="604" y="102" font-size="11" fill="var(--fig-a)">这一段</text>
     <text x="604" y="128" font-size="11" fill="var(--fig-bad)">和这一段</text>
-
     <line x1="24" y1="156" x2="716" y2="156" stroke="var(--fig-line)" stroke-width="1"/>
-
     <text x="24" y="180" font-size="13" fill="var(--fig-ink)">两段的差额里，有两处是会突然爆炸的：</text>
-
     <rect x="24" y="192" width="334" height="88" rx="8" fill="var(--fig-surface)" stroke="var(--fig-warn)" stroke-width="1.3"/>
     <text x="42" y="214" font-size="12.5" fill="var(--fig-warn)">应用层队列</text>
     <text x="42" y="234" font-size="11.5" fill="var(--fig-muted)">容量不够时请求堆在这里。它<tspan fill="var(--fig-ink)">不在</tspan>引擎的</text>
     <text x="42" y="252" font-size="11.5" fill="var(--fig-muted)">视野里，所以引擎的 p99 一点没变——</text>
     <text x="42" y="270" font-size="11.5" fill="var(--fig-ink)">引擎只知道自己处理过的那些请求。</text>
-
     <rect x="382" y="192" width="334" height="88" rx="8" fill="var(--fig-surface)" stroke="var(--fig-warn)" stroke-width="1.3"/>
     <text x="400" y="214" font-size="12.5" fill="var(--fig-warn)">引擎排队</text>
     <text x="400" y="234" font-size="11.5" fill="var(--fig-muted)">批已满、显存不够时，请求在引擎内部等。</text>
     <text x="400" y="252" font-size="11.5" fill="var(--fig-muted)">好的引擎会把这段算进 TTFT 并暴露</text>
     <text x="400" y="270" font-size="11.5" fill="var(--fig-ink)">队列深度——但你得去看那个指标。</text>
-
-    <text x="24" y="306" font-size="12.5" fill="var(--fig-ink)">开篇那个「客户端 11 秒、服务端 500 毫秒」，差额全在左边那个框里。</text>
-    <text x="24" y="328" font-size="12" fill="var(--fig-muted)">各跳的具体耗时必须换成你自己量的——这张图给的是<tspan fill="var(--fig-ink)">该在哪里埋点</tspan>，不是耗时的预期值。</text>
-    <text x="24" y="346" font-size="12" fill="var(--fig-muted)">没有端到端埋点的服务，SLO 是写给自己看的。</text>
+    <text x="24" y="306" font-size="12.5" fill="var(--fig-ink)">实验 1 里的「客户端 12.9 秒、服务端 499 毫秒」，差额全在左边那个框里。</text>
+    <text x="24" y="328" font-size="12" fill="var(--fig-muted)">没有端到端埋点的服务，SLO 是写给自己看的。</text>
   </svg>
   </div>
   <figcaption>
     <b>图 13-1</b> 全链路耗时分解与埋点位置
-    <span class="fig-read">这张图在说：引擎报的 TTFT 只覆盖中间一段，而容量不足时真正膨胀的是它<b>看不到</b>的应用层队列——所以服务端面板全绿和用户体验崩掉可以同时成立。</span>
+    <span class="fig-read">这张图在说：过载时应用层队列在引擎视野之外爆炸，所以服务端面板走平全绿与用户体感崩塌可以同时成立。</span>
   </figcaption>
   </figure>
 
-  <p>这解释了开篇那个矛盾。<b>两个数字都是对的，它们量的不是同一段。</b>如果你只有服务端埋点，容量不足这件事在你的面板上<b>根本不可见</b>——引擎只统计它处理过的请求，排在门外的那些对它不存在。</p>
-
-  <aside class="misconception">
-    <h3>常见误解</h3>
-    <p><b>很多人以为</b>引擎的 p99 TTFT 没涨就说明服务是健康的。<b>其实</b>这个指标在过载时会<b>停在原地不再上涨</b>，<b>因为</b>引擎只收它能处理的那些，收不下的在上游排队，而排队的那些<b>不计入</b>引擎的统计。<b>要说准确：在普通的 FIFO 排队下它是「走平」，不是「变好」</b>——引擎侧看到的到达率被钳在它的容量上，于是它自己的队列长度稳住，p99 画出来是一条平线。<b>而同一时刻用户侧的端到端延迟正在爆炸。</b>这类指标最危险：<b>它不会报警，因为它压根不再动了</b>——你盯着一条平稳的曲线，以为一切正常。</p>
-  </aside>
-
-  <h2>二、扩容必然慢半拍</h2>
-
-  <p>第二个机制比第一个更难绕过，因为它是物理的。<b>一个新副本从"决定要加"到"能接第一条请求"之间，要走完四个阶段</b> <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Ffast-scaling.md">[源 Handbook · 冷启动问题]</a>：</p>
+  <h2>二、扩容必然慢半拍：冷启动四阶段</h2>
+  <p>一个新副本从“决定扩容”到“接第一条流量”要串行跑完四段（要机器 → 拉镜像 → 加载权重 → 引擎初始化/抓 CUDA Graph），动辄 5–15 分钟；其中<b>第 ④ 步引擎初始化往往比加载权重本身还慢</b>，优化启动前务必四段分别计时<sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Ffast-scaling.md" title="Handbook · 冷启动问题">[1]</a></sup>：</p>
 
   <figure class="fig" id="fig-13-2">
   <div class="fig-scroll">
   <svg viewBox="0 0 740 426" role="img" aria-label="冷启动四阶段串行累加，以及扩容滞后导致的容量缺口">
     <text x="24" y="22" font-size="12.5" fill="var(--fig-muted)">上：冷启动的四段，默认情况下基本是串行相加的。</text>
-
     <g font-size="11">
       <text x="24" y="52" fill="var(--fig-muted)">① 云上要到机器</text>
       <rect x="150" y="38" width="130" height="20" rx="3" fill="var(--fig-bad)" opacity="0.4"/>
       <text x="290" y="52" fill="var(--fig-ink)">数分钟；抢手的卡更久，甚至要不到</text>
-
       <text x="24" y="80" fill="var(--fig-muted)">② 拉容器镜像</text>
       <rect x="150" y="66" width="104" height="20" rx="3" fill="var(--fig-warn)" opacity="0.45"/>
       <text x="290" y="80" fill="var(--fig-ink)">镜像 10–20 GB，还要解压，数分钟</text>
-
       <text x="24" y="108" fill="var(--fig-muted)">③ 加载模型权重</text>
       <rect x="150" y="94" width="88" height="20" rx="3" fill="var(--fig-warn)" opacity="0.45"/>
       <text x="290" y="108" fill="var(--fig-ink)">70B BF16 ≈ 140 GB，1 GB/s 也要两分多钟</text>
-
       <text x="24" y="136" fill="var(--fig-muted)">④ 引擎初始化</text>
       <rect x="150" y="122" width="96" height="20" rx="3" fill="var(--fig-warn)" opacity="0.45"/>
       <text x="290" y="136" fill="var(--fig-ink)">分配缓存、初始化通信、编译 kernel、预热、抓图</text>
-
       <line x1="150" y1="152" x2="420" y2="152" stroke="var(--fig-line)" stroke-width="1"/>
       <text x="24" y="172" font-size="12" fill="var(--fig-ink)">总计</text>
       <rect x="150" y="158" width="418" height="20" rx="3" fill="var(--fig-bad)" opacity="0.3"/>
       <text x="580" y="172" font-size="12" fill="var(--fig-bad)">几分钟到十几分钟</text>
     </g>
-
     <text x="24" y="200" font-size="12" fill="var(--fig-c)">④ 常常比 ③ 还长——所以「让权重加载更快」对端到端启动的改善，往往不如预期。</text>
-
     <line x1="24" y1="218" x2="716" y2="218" stroke="var(--fig-line)" stroke-width="1"/>
-
     <text x="24" y="244" font-size="12.5" fill="var(--fig-muted)">下：这段时间里发生了什么。</text>
-
     <g>
       <line x1="80" y1="356" x2="660" y2="356" stroke="var(--fig-ink)" stroke-width="1.3"/>
       <line x1="80" y1="356" x2="80" y2="248" stroke="var(--fig-ink)" stroke-width="1.3"/>
       <text x="370" y="374" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)">时间</text>
       <text x="28" y="266" font-size="11" fill="var(--fig-ink)">负载</text>
-
       <path d="M200 307.0 L240 299.2 L280 289.4 L360 278.6 L420 275.1 L420 307.0 Z" fill="var(--fig-bad)" opacity="0.18"/>
-
       <path d="M80 336.4 L160 318.8 L200 307.0 L240 299.2 L280 289.4 L360 278.6 L460 272.7 L560 287.4 L660 316.8" fill="none" stroke="var(--fig-bad)" stroke-width="2.3"/>
       <text x="566" y="278" font-size="11" fill="var(--fig-bad)">实际流量</text>
-
-      <path d="M80 307.0 L420 307.0 L420 258.0 L660 258.0"
-            fill="none" stroke="var(--fig-good)" stroke-width="2.3"/>
+      <path d="M80 307.0 L420 307.0 L420 258.0 L660 258.0" fill="none" stroke="var(--fig-good)" stroke-width="2.3"/>
       <text x="92" y="301" font-size="11" fill="var(--fig-good)">已就绪容量（1 副本）</text>
       <text x="470" y="252" font-size="11" fill="var(--fig-good)">2 副本——接得住峰值了</text>
-
       <line x1="200" y1="248" x2="200" y2="356" stroke="var(--fig-bad)" stroke-width="1.2" stroke-dasharray="2 3"/>
       <text x="196" y="348" text-anchor="end" font-size="10.5" fill="var(--fig-bad)">流量越过容量</text>
       <line x1="240" y1="248" x2="240" y2="356" stroke="var(--fig-warn)" stroke-width="1.3" stroke-dasharray="3 3"/>
       <text x="290" y="348" font-size="10.5" fill="var(--fig-warn)">决定扩容</text>
       <line x1="420" y1="248" x2="420" y2="356" stroke="var(--fig-warn)" stroke-width="1.3" stroke-dasharray="3 3"/>
       <text x="424" y="348" font-size="10.5" fill="var(--fig-warn)">新副本就绪</text>
-
       <text x="330" y="300" font-size="11.5" fill="var(--fig-bad)">容量缺口</text>
       <text x="415" y="326" text-anchor="end" font-size="10.5" fill="var(--fig-muted)">这段全靠已有副本硬扛</text>
     </g>
-
-    <text x="24" y="396" font-size="12" fill="var(--fig-muted)">缺口的宽度 = 检测滞后 + 冷启动时长，没法靠调参数消掉——只能靠「提前扩」和「留余量」把它填上。</text>
-    <text x="24" y="414" font-size="12" fill="var(--fig-ink)">注意扩完容是接得住的：问题出在那一段空窗，不是容量不够。</text>
+    <text x="24" y="396" font-size="12" fill="var(--fig-muted)">缺口的宽度 = 检测滞后 + 冷启动时长——只能靠「提前扩」和「留余量」把它填上。</text>
   </svg>
   </div>
   <figcaption>
     <b>图 13-2</b> 冷启动四阶段与扩容滞后
-    <span class="fig-read">这张图在说：新副本就绪要走完四个串行阶段共几分钟到十几分钟，这段时间里的流量增长只能由已有副本吸收——所以扩容策略真正的参数不是"何时扩"而是"提前多久扩、留多少余量"。</span>
+    <span class="fig-read">这张图在说：新副本就绪前的流量增长全靠老副本余量吸收，优化冷启动直接等价于白赚常驻容量。</span>
   </figcaption>
   </figure>
-
-  <p>第四阶段值得特别记住。它包含分配 KV cache 显存、初始化卡间通信、编译或挑选优化 kernel、跑预热、以及抓 CUDA graph——Handbook 的原话是，在一台没有任何缓存的新节点上，这一步<b>可能比加载权重本身还久</b>，所以「光让权重加载更快，对端到端启动的改善常常不如预期」<a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Ffast-scaling.md">[源 Handbook · 冷启动问题]</a>。</p>
-
-  <p>这条很有用，<b>因为它纠正一个很自然的优化冲动</b>：看到启动慢，第一反应是去优化权重加载（换快存储、并行下载）。那确实会改善第三段，但如果第四段更长，端到端几乎没变。<b>优化之前先把四段分别计时。</b></p>
 </section>
 
+<!-- ══ ③ 定量：扩缩指标、余量算式与路由 ══ -->
 <section class="s-quant" id="s-quant">
-  <h2>三、该按什么指标扩容</h2>
+  <h2>三、该按什么指标扩容，以及路由如何决定前缀命中率</h2>
 
-  <p>既然扩容慢半拍，<b>扩容的触发信号就必须尽可能早。</b>而最常用的那三个指标恰好都不行。</p>
+  <p>从普通 Web 服务照搬过来的三个指标（CPU、NVML GPU 利用率、QPS）在推理服务上全错<sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Ffast-scaling.md" title="Handbook · 扩缩指标">[1]</a></sup>——尤其 NVML 的 GPU 利用率只要采样窗口里跑过一瞬小 kernel 就报 100%，完全不反映批大小。主信号必须是<b>并发数</b>，辅以队列深度与 KV 缓存占用率：</p>
 
   <figure class="fig" id="fig-13-3">
   <div class="fig-scroll">
-  <svg viewBox="0 0 740 340" role="img" aria-label="六种扩缩指标的可用性对照，以及六种路由策略各自的盲点">
+  <svg viewBox="0 0 740 340" role="img" aria-label="六种扩缩指标的可用性对照，以及各自的盲点">
     <text x="24" y="22" font-size="12.5" fill="var(--fig-muted)">扩缩该看哪个数。前三个是从普通 Web 服务搬过来的，在这里都不对。</text>
-
     <g font-size="11.5">
       <text x="30" y="50" fill="var(--fig-muted)">指标</text>
       <text x="200" y="50" fill="var(--fig-muted)">为什么不对 / 为什么好用</text>
       <text x="630" y="50" fill="var(--fig-muted)">判定</text>
     </g>
     <line x1="24" y1="58" x2="716" y2="58" stroke="var(--fig-line)" stroke-width="1"/>
-
     <g font-size="11.5">
       <rect x="24" y="64" width="692" height="30" fill="var(--fig-bad)" opacity="0.08"/>
       <text x="30" y="84" fill="var(--fig-ink)">CPU 利用率</text>
       <text x="200" y="84" fill="var(--fig-muted)">活在 GPU 上，而且 Python 的 GIL 限制了 CPU 并行度</text>
       <text x="630" y="84" fill="var(--fig-bad)">别用</text>
-
       <rect x="24" y="98" width="692" height="30" fill="var(--fig-bad)" opacity="0.08"/>
       <text x="30" y="118" fill="var(--fig-ink)">GPU 利用率</text>
       <text x="200" y="118" fill="var(--fig-muted)">采样窗口里跑过任何 kernel 就报「忙」，余量充足时也是 100%</text>
       <text x="630" y="118" fill="var(--fig-bad)">别用</text>
-
       <rect x="24" y="132" width="692" height="30" fill="var(--fig-bad)" opacity="0.08"/>
       <text x="30" y="152" fill="var(--fig-ink)">QPS</text>
       <text x="200" y="152" fill="var(--fig-muted)">请求的输入输出长度差异巨大，一条不等于一条</text>
       <text x="630" y="152" fill="var(--fig-bad)">别用</text>
-
       <rect x="24" y="166" width="692" height="30" fill="var(--fig-good)" opacity="0.1"/>
       <text x="30" y="186" fill="var(--fig-ink)">并发数</text>
       <text x="200" y="186" fill="var(--fig-muted)">在排队或在处理的请求数，和真实负载直接相关</text>
       <text x="630" y="186" fill="var(--fig-good)">主信号</text>
-
       <rect x="24" y="200" width="692" height="30" fill="var(--fig-warn)" opacity="0.1"/>
       <text x="30" y="220" fill="var(--fig-ink)">队列深度</text>
       <text x="200" y="220" fill="var(--fig-muted)">饱和之后才反应，所以要和并发数配着用</text>
       <text x="630" y="220" fill="var(--fig-warn)">辅助</text>
-
       <rect x="24" y="234" width="692" height="30" fill="var(--fig-warn)" opacity="0.1"/>
       <text x="30" y="254" fill="var(--fig-ink)">KV 缓存占用率</text>
       <text x="200" y="254" fill="var(--fig-muted)">受序列长度影响大，适合当第二信号</text>
       <text x="630" y="254" fill="var(--fig-warn)">辅助</text>
     </g>
-
     <line x1="24" y1="278" x2="716" y2="278" stroke="var(--fig-line)" stroke-width="1"/>
-    <text x="24" y="302" font-size="12.5" fill="var(--fig-ink)">注意 GPU 利用率那一行：它<tspan fill="var(--fig-bad)">既不能用来扩容，也不能用来证明「卡已经用满了」</tspan>。</text>
-    <text x="24" y="324" font-size="12" fill="var(--fig-muted)">第 2 章算过：decode 时算力大半闲着，但利用率照样报 90%+。这两处是同一个坑。</text>
+    <text x="24" y="302" font-size="12.5" fill="var(--fig-ink)">注意 GPU 利用率：它<tspan fill="var(--fig-bad)">既不能用来扩容，也不能用来证明「卡已经用满了」</tspan>。</text>
   </svg>
   </div>
   <figcaption>
     <b>图 13-3</b> 六种扩缩指标的判定
-    <span class="fig-read">这张图在说：从 Web 服务搬过来的三个指标（CPU、GPU 利用率、QPS）在推理服务上都会误读负载，并发数才是主信号，队列深度和缓存占用率只能当辅助——因为它们都要等饱和之后才动。</span>
+    <span class="fig-read">这张图在说：并发数是唯一靠谱的主信号，队列深度与 KV 占用率用于辅助兜底。</span>
   </figcaption>
   </figure>
 
-  <p>GPU 利用率那条特别值得警惕，因为它的失效方式很隐蔽。Handbook 的解释是：基于 NVML 的工具只要在采样窗口内有任何 kernel 运行过（哪怕只跑了一瞬）就把 GPU 报成「已利用」，它<b>完全不反映批处理情况和实际吞吐</b>，于是导致过早扩容，或者对剩余容量产生虚假信心 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Ffast-scaling.md">[源 Handbook · 扩缩指标]</a>。</p>
+  <div class="calc">
+    安全扩容阈值 <b>≤ C − r · T<sub>cold</sub> / N</b> <a class="mk mk-calc">[算]</a><br>
+    <span>（C 为单副本稳态容量，r 为高峰并发增速，T<sub>cold</sub> 为冷启动秒数，N 为当前副本数）</span>
+  </div>
 
-  <p><b>这和第 2 章是同一个坑。</b>那一章算过：decode 阶段算力大半在等数据，但 GPU 利用率照样报很高。所以这个指标既不能用来做扩容决策，也不能用来证明"卡已经吃满了，没法再优化了"。</p>
+  <p>实验 2 一并算清了冷启动余量与 8 副本路由的真实分化——<b>注意区分「全局系统提示词」与「会话私有前缀」</b>，轮询的 <code>1/N</code> 崩塌只发生在后者<sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Finference-routing.md" title="Handbook · 路由策略">[2]</a></sup>：</p>
 
-  <h3>余量怎么算</h3>
+  <div class="term">=== [实验 2] 冷启动扩容阈值算账 &amp; 8 副本路由对两类前缀的截然不同影响 ===
+  费曼 13-2 优化前 (8min 冷启, C=40, N=5): 每副本留 14.4 余量 -&gt; 安全阈值 25.6 (仅用 64% C)
+  费曼 13-2 优化后 (2min 冷启, C=40, N=5): 每副本留  3.6 余量 -&gt; 安全阈值 36.4 (可用 91% C -&gt; 白赚 1.35 台 GPU!)
 
-  <p>知道了该看并发数，还要定一个阈值。Handbook 给的做法很直接：<b>把扩容目标设在单副本真实容量之下</b>——如果一个副本能从容处理 32 条并发，目标就定在 20–24 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Ffast-scaling.md">[源 Handbook · 扩容策略]</a>。</p>
-
-  <p>为什么是这个量级，可以从图 13-2 推出来 <a class="mk mk-calc">[算]</a>。设冷启动 <code>T_cold</code>、流量增速 <code>r</code>（并发数/秒）、单副本容量 <code>C</code>、当前 <code>N</code> 个副本：</p>
-
-  <pre><code>决定扩容到新副本就绪，这段时间流量涨了   ΔL = r · T_cold
-这段增量必须由已有的 N 个副本吸收，所以：
-    必须预留的余量  ≥ r · T_cold
-    每副本的余量    ≥ r · T_cold / N
-    扩容阈值        ≤ C − r · T_cold / N
-
-举例：C = 32，冷启动 5 分钟 = 300 秒，N = 4，
-流量在高峰期每秒涨 0.1 条并发：
-    每副本余量 ≥ 0.1 × 300 / 4 = 7.5
-    阈值 ≤ 32 − 7.5 ≈ 24         ← 正好落在 Handbook 给的 20–24 区间</code></pre>
-
-  <p>这个式子比记住"20–24"有用得多，因为它告诉你<b>三个旋钮各自怎么影响阈值</b>：冷启动越长要留越多余量；副本越多余量可以越薄（增量被更多副本摊薄）；流量越陡要留越多。你的服务如果冷启动是 15 分钟而不是 5 分钟，阈值就得压到 10 左右——照抄 20–24 会直接导致缺口。</p>
-
-  <h3>路由：选错副本等于浪费缓存</h3>
-
-  <p>扩出来的副本要被用上，就要有人决定每条请求去哪一个。这件事比想象的重要，因为第 10 章那个前缀缓存<b>只在请求落到有缓存的那个副本上才有用</b>。</p>
+  [8 副本路由实测 (200 多轮用户 × 10 轮 = 2000 交错到达请求)]
+    轮询路由 -&gt; 全局系统提示词命中率:  99.6%  (各副本均被预热，代价是存 8 份显存!)
+    轮询路由 -&gt; 会话私有前缀命中率:    13.0%  (跌到 ~1/8 = 12.5%!)
+    会话亲和 -&gt; 会话私有前缀命中率:   100.0%  (多轮对话/Agent 必选，配合负载防热点)</div>
 
   <figure class="fig" id="fig-13-4">
   <div class="fig-scroll">
   <svg viewBox="0 0 740 392" role="img" aria-label="六种路由策略的对照，分别给出对全局前缀和会话私有前缀的命中率，1/N 只对后者成立">
     <text x="24" y="22" font-size="12.5" fill="var(--fig-muted)">六种路由策略，以及它们对<tspan fill="var(--fig-ink)">两种完全不同的前缀</tspan>各自意味着什么。</text>
-
     <g font-size="11.5">
       <text x="28" y="50" fill="var(--fig-muted)">策略</text>
       <text x="138" y="50" fill="var(--fig-muted)">依据</text>
@@ -314,187 +254,108 @@
       <text x="620" y="54" font-size="10.5" fill="var(--fig-muted)">命中率</text>
     </g>
     <line x1="24" y1="58" x2="716" y2="58" stroke="var(--fig-line)" stroke-width="1"/>
-
     <g font-size="11.5">
-      <text x="28" y="80" fill="var(--fig-ink)">轮询</text>
-      <text x="138" y="80" fill="var(--fig-muted)">依次轮流</text>
-      <text x="272" y="80" fill="var(--fig-muted)">完全不看负载也不看缓存</text>
-      <text x="536" y="80" fill="var(--fig-good)">≈100%</text>
-      <text x="620" y="80" fill="var(--fig-bad)">约 1/N</text>
-
-      <text x="28" y="106" fill="var(--fig-ink)">随机</text>
-      <text x="138" y="106" fill="var(--fig-muted)">掷骰子</text>
-      <text x="272" y="106" fill="var(--fig-muted)">丢掉了几乎所有运行时信息</text>
-      <text x="536" y="106" fill="var(--fig-good)">≈100%</text>
-      <text x="620" y="106" fill="var(--fig-bad)">约 1/N</text>
-
-      <text x="28" y="132" fill="var(--fig-ink)">最少负载</text>
-      <text x="138" y="132" fill="var(--fig-muted)">当前在跑的少</text>
-      <text x="272" y="132" fill="var(--fig-muted)">请求时长差异大时比轮询好，但仍不看缓存</text>
-      <text x="536" y="132" fill="var(--fig-good)">≈100%</text>
-      <text x="620" y="132" fill="var(--fig-bad)">约 1/N</text>
-
-      <text x="28" y="158" fill="var(--fig-ink)">定向</text>
-      <text x="138" y="158" fill="var(--fig-muted)">调用方指定</text>
-      <text x="272" y="158" fill="var(--fig-muted)">把调度责任推给了调用方</text>
-      <text x="536" y="158" fill="var(--fig-good)">≈100%</text>
-      <text x="620" y="158" fill="var(--fig-muted)">看调用方</text>
-
-      <text x="28" y="184" fill="var(--fig-ink)">缓存占用感知</text>
-      <text x="138" y="184" fill="var(--fig-muted)">谁的缓存不挤</text>
-      <text x="272" y="184" fill="var(--fig-muted)">避免抢占，但对前缀身份一样是盲的</text>
-      <text x="536" y="184" fill="var(--fig-good)">≈100%</text>
-      <text x="620" y="184" fill="var(--fig-bad)">约 1/N</text>
-
-      <text x="28" y="210" fill="var(--fig-ink)">前缀感知</text>
-      <text x="138" y="210" fill="var(--fig-muted)">谁有这段前缀</text>
-      <text x="272" y="210" fill="var(--fig-muted)">可能把请求送到一个已经很忙的副本</text>
-      <text x="536" y="210" fill="var(--fig-good)">≈100%</text>
-      <text x="620" y="210" fill="var(--fig-good)">高</text>
+      <text x="28" y="80" fill="var(--fig-ink)">轮询</text><text x="138" y="80" fill="var(--fig-muted)">依次轮流</text><text x="272" y="80" fill="var(--fig-muted)">完全不看负载也不看缓存</text><text x="536" y="80" fill="var(--fig-good)">≈100%</text><text x="620" y="80" fill="var(--fig-bad)">约 1/N</text>
+      <text x="28" y="106" fill="var(--fig-ink)">随机</text><text x="138" y="106" fill="var(--fig-muted)">掷骰子</text><text x="272" y="106" fill="var(--fig-muted)">丢掉了几乎所有运行时信息</text><text x="536" y="106" fill="var(--fig-good)">≈100%</text><text x="620" y="106" fill="var(--fig-bad)">约 1/N</text>
+      <text x="28" y="132" fill="var(--fig-ink)">最少负载</text><text x="138" y="132" fill="var(--fig-muted)">当前在跑的少</text><text x="272" y="132" fill="var(--fig-muted)">比轮询好，但仍不看缓存</text><text x="536" y="132" fill="var(--fig-good)">≈100%</text><text x="620" y="132" fill="var(--fig-bad)">约 1/N</text>
+      <text x="28" y="158" fill="var(--fig-ink)">定向</text><text x="138" y="158" fill="var(--fig-muted)">调用方指定</text><text x="272" y="158" fill="var(--fig-muted)">把调度责任推给了调用方</text><text x="536" y="158" fill="var(--fig-good)">≈100%</text><text x="620" y="158" fill="var(--fig-muted)">看调用方</text>
+      <text x="28" y="184" fill="var(--fig-ink)">缓存占用感知</text><text x="138" y="184" fill="var(--fig-muted)">谁的缓存不挤</text><text x="272" y="184" fill="var(--fig-muted)">避免抢占，但对前缀身份是盲的</text><text x="536" y="184" fill="var(--fig-good)">≈100%</text><text x="620" y="184" fill="var(--fig-bad)">约 1/N</text>
+      <text x="28" y="210" fill="var(--fig-ink)">前缀感知</text><text x="138" y="210" fill="var(--fig-muted)">谁有这段前缀</text><text x="272" y="210" fill="var(--fig-muted)">可能把请求送到已饱和副本</text><text x="536" y="210" fill="var(--fig-good)">≈100%</text><text x="620" y="210" fill="var(--fig-good)">高</text>
     </g>
-
     <line x1="24" y1="228" x2="716" y2="228" stroke="var(--fig-line)" stroke-width="1"/>
-
-    <text x="24" y="252" font-size="12.5" fill="var(--fig-ink)">两列差这么多，是因为「前缀」有两种，而 <tspan fill="var(--fig-bad)">1/N 只对右边那种成立</tspan>：</text>
-    <text x="24" y="274" font-size="12" fill="var(--fig-good)">全局前缀（所有人共用的那条系统提示词）：每个副本都会被它预热，前 N 条请求之后 N 个副本上全都有。</text>
-    <text x="24" y="292" font-size="12" fill="var(--fig-muted)">　所以轮询也照样命中——代价不在命中率，而是<tspan fill="var(--fig-ink)">这段前缀被存了 N 份</tspan>（第 10 章那 100 MB 变成 N × 100 MB）。</text>
-    <text x="24" y="316" font-size="12" fill="var(--fig-bad)">会话私有前缀（多轮对话、Agent 的草稿）：只存在于上一轮落到的那一个副本上。</text>
-    <text x="24" y="334" font-size="12" fill="var(--fig-muted)">　换个副本就要从头重算整段，所以缓存盲的策略命中率只有约 1/N——<tspan fill="var(--fig-ink)">副本越多摊得越薄</tspan>。</text>
-    <text x="24" y="358" font-size="12" fill="var(--fig-muted)">但最后一行也不是免费的：<tspan fill="var(--fig-ink)">命中了缓存却落在一台已经饱和的副本上，仍然可能更慢。</tspan></text>
-    <text x="24" y="378" font-size="12" fill="var(--fig-muted)">所以实践中要把负载和前缀两个信号一起看，而不是二选一。</text>
+    <text x="24" y="252" font-size="12.5" fill="var(--fig-ink)">两列差这么多，是因为 <tspan fill="var(--fig-bad)">1/N 只对会话私有前缀成立</tspan>：</text>
+    <text x="24" y="276" font-size="12" fill="var(--fig-good)">全局前缀：每个副本都被预热，轮询也照样命中——代价是存了 N 份显存。</text>
+    <text x="24" y="302" font-size="12" fill="var(--fig-bad)">会话私有前缀（多轮对话 / Agent）：只在上轮落点副本上，轮询命中率跌成 1/N。</text>
+    <text x="24" y="330" font-size="12" fill="var(--fig-muted)">实践中要把「负载」与「前缀」两个信号一起看：命中缓存但落进饱和副本反而更慢。</text>
   </svg>
   </div>
   <figcaption>
     <b>图 13-4</b> 六种路由策略
-    <span class="fig-read">这张图在说：<b>「缓存收益被削成 1/N」只对会话私有前缀成立</b>——全局系统提示词会把每个副本都预热，轮询也照样命中，代价是被存了 N 份。真正怕路由盲的是多轮对话和 Agent 的私有前缀。而前缀感知路由也不能单用，因为命中缓存却落在饱和副本上仍然可能更慢。</span>
+    <span class="fig-read">这张图在说：真正怕缓存盲路由的是多轮对话与 Agent 的私有前缀；全局系统提示词的代价在 N 份显存。</span>
   </figcaption>
   </figure>
 
-  <p>Handbook 对这组取舍的说法是：轮询路由是完全「缓存盲」的，有 N 个副本时<b>一条后续请求</b>落到持有<b>上一轮那段 KV</b> 的副本上的概率只有约 1/N，而它点名的场景是<b>长提示词、多轮对话和 Agent 工作流</b>；另一头是，缓存命中落在一个已饱和的副本上，仍然可能比不命中更慢 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Finference-routing.md">[源 Handbook · 路由策略]</a>。</p>
-
-  <p class="basis-note"><b>这里要把原文的限定词读准，否则会学到一条错的结论。</b>1/N 说的是<b>「后续请求找回上一轮的 KV」</b>——那段缓存只存在于上一轮落到的那<b>一个</b>副本上。它<b>不</b>适用于全局共享的系统提示词：那条前缀每个副本都会被路过的请求预热，前 N 条之后 N 个副本上全都有，轮询的命中率也接近 100%。<b>全局前缀的代价不在命中率，而在显存</b>——第 10 章省下的那 100 MB，在 N 个副本上变成 N × 100 MB。<b>所以「扩容削弱了前缀缓存」这句话，对会话私有前缀是对的，对全局系统提示词是错的。</b>（上一版这张图把两种情形混成了一种，副标题写着「同一条带长系统提示词的请求」却给出 1/N。）</p>
-
-  <p>一个很实用的折中是<b>会话亲和</b>：同一个会话（或同一个客户端）的请求固定路由到同一副本。对多轮对话特别有效，因为第二轮的前缀就是第一轮的全部内容——这是前缀重合度最高的场景，而且实现成本几乎为零 <a class="mk mk-judge">[判断]</a>。</p>
+  <p>一个极实用的折中是<b>会话亲和</b>：把同一会话固定路由到同一副本，第二轮前缀天然 100% 重合第一轮，而且实现成本几乎为零 <a class="mk mk-judge">[判断]</a>。</p>
 </section>
 
+<!-- ══ ④ SLO、峰谷有效成本与多云容量 ══ -->
 <section class="s-tradeoff" id="s-tradeoff">
-  <h2>四、SLO 和成本在同一张图上</h2>
+  <h2>四、SLO 与峰谷成本在同一张图上</h2>
 
-  <p>前面讲的都是"怎么不崩"。这一节讲"崩不崩和花多少钱是同一个问题"。</p>
+  <p>每百万 token 成本公式极其简洁：<code>GPU 时价 × 1,000,000 / (均吞吐 × 3600)</code><sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Fbuild-and-maintenance-cost.md" title="Handbook · 成本构成">[3]</a></sup>。但全天峰谷利用率是个<b>直接乘在成本上的放大器</b>（按 2026 年 10 月 AWS <code>p5.48xlarge</code> 8×H100 报价 47.76 美元/小时参考口径，不要当成当前价；可去 <a class="concept" href="F-concepts.html#c-autoscaling-cost" title="点此交互切换集群利用率，看有效单卡租金怎么飙到 119 美元/小时">附录 F · 峰谷成本交互图</a> 亲手点看）：</p>
 
-  <p>成本有个很简单的起点式子 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Fbuild-and-maintenance-cost.md">[源 Handbook · 怎么衡量成本]</a>：</p>
+  <div class="term">=== [实验 3] 峰谷利用率放大（8×H100 $47.76/h, 满载 10,000 tok/s） &amp; L 形 SLO 膝点 ===
+    利用率 100% -&gt; 有效单卡 $  5.97/h | 每百万 Token $ 1.33 ( 1.0×)
+    利用率  30% -&gt; 有效单卡 $ 19.90/h | 每百万 Token $ 4.42 ( 3.3×)
+    利用率   5% -&gt; 有效单卡 $119.40/h | 每百万 Token $26.53 (20.0×)
 
-  <pre><code>每百万 token 成本 = GPU 每小时成本 × 1,000,000 / (每秒 token 数 × 3600)</code></pre>
-
-  <p>Handbook 给的算例：一台 8×H100 的节点在真实流量下稳定跑到 10,000 token/s，即每小时处理 3600 万 token。按 AWS Capacity Block 的 <code>p5.48xlarge</code> 报价 47.76 美元/小时（US East，2026 年 10 月的公开报价），得 <b>约 1.33 美元/百万 token</b>。</p>
-
-  <p><b>但接下来这一步才是重点。</b>如果这台节点只有 30% 的时间在以那个速率服务（也就是全时段平均约 3000 token/s），同一台节点的成本变成 <b>约 4.42 美元/百万 token</b> <a class="mk mk-calc">[算]</a>：</p>
-
-  <pre><code>47.76 × 1e6 / (10000 × 3600) = 1.327   ← 满负荷
-47.76 × 1e6 / ( 3000 × 3600) = 4.422   ← 三成负荷，贵 3.3 倍</code></pre>
-
-  <p>换个角度看同一件事更刺眼。按 H100 单卡 5.97 美元/卡时算，<b>实际在服务的那些卡时的有效成本</b>是 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Fbuild-and-maintenance-cost.md">[源 Handbook · 为什么容量利用率重要]</a>：</p>
-
-  <pre><code>100% 时间在服务 → 5.97 美元/卡时
- 70%            → 8.53
- 30%            → 19.90
-  5%            → 119.40      ← 一张卡一小时一百二十美元</code></pre>
-
-  <p>最后那一行就是"为了早高峰多买的卡，闲了一整天"的真实价格。<b>而上一节讲的所有东西——冷启动、余量、提前扩——都在决定你落在这张表的哪一行。</b></p>
+    L 形 SLO 曲线: p99=1000ms (1.51×) -&gt; 350ms 膝点 (2.96×) -&gt; 200ms (6.62×, 比 1s 贵 4.4×!)</div>
 
   <div data-widget="W8"></div>
-
-  <p>这个组件把上面两条式子合起来，从 QPS 和 SLO 倒推卡数和每百万 token 成本。<b>重点不是那个绝对值</b>（你的吞吐数要自己测），而是拖动"峰谷比"时看成本怎么跳——那一跳通常比任何单点优化的收益都大。</p>
 
   <figure class="fig" id="fig-13-5">
   <div class="fig-scroll">
   <svg viewBox="0 0 815 378" role="img" aria-label="SLO 紧度与每百万 token 成本的权衡曲线，曲线在中段有一个膝点，越过之后成本陡升">
     <rect x="100" y="34" width="89" height="244" fill="var(--fig-bad)" opacity="0.07"/>
     <rect x="500" y="34" width="140" height="244" fill="var(--fig-line)" opacity="0.08"/>
-
     <g>
       <line x1="90" y1="278" x2="650" y2="278" stroke="var(--fig-ink)" stroke-width="1.4"/>
       <line x1="90" y1="278" x2="90" y2="34" stroke="var(--fig-ink)" stroke-width="1.4"/>
-      <text x="370" y="316" text-anchor="middle" font-size="12.5" fill="var(--fig-ink)">p99 首字延迟目标（越往左越严 · 对数刻度，每十倍 296 px）</text>
+      <text x="370" y="316" text-anchor="middle" font-size="12.5" fill="var(--fig-ink)">p99 首字延迟目标（越往左越严 · 对数刻度）</text>
       <text x="56" y="24" font-size="12.5" fill="var(--fig-ink)">每百万 token 成本（相对值 · 对数刻度）</text>
-
       <text x="100" y="296" text-anchor="middle" font-size="11.5" fill="var(--fig-muted)">150ms</text>
       <text x="189" y="296" text-anchor="middle" font-size="11.5" fill="var(--fig-muted)">300ms</text>
       <text x="344" y="296" text-anchor="middle" font-size="11.5" fill="var(--fig-muted)">1s</text>
       <text x="485" y="296" text-anchor="middle" font-size="11.5" fill="var(--fig-muted)">3s</text>
       <text x="636" y="296" text-anchor="middle" font-size="11.5" fill="var(--fig-muted)">10s</text>
-
       <text x="80" y="282" text-anchor="end" font-size="11.5" fill="var(--fig-muted)">1×</text>
       <text x="80" y="226" text-anchor="end" font-size="11.5" fill="var(--fig-muted)">2×</text>
       <text x="80" y="170" text-anchor="end" font-size="11.5" fill="var(--fig-muted)">4×</text>
       <text x="80" y="114" text-anchor="end" font-size="11.5" fill="var(--fig-muted)">8×</text>
       <text x="80" y="58" text-anchor="end" font-size="11.5" fill="var(--fig-muted)">16×</text>
     </g>
-
-    <path d="M100.0 54.0 L119.8 98.9 L137.0 125.2 L160.4 152.1 L184.8 173.5 L208.9 190.4 L235.4 205.6 L264.7 219.2 L298.1 231.6 L337.3 243.0 L387.2 253.7 L445.3 262.2 L515.6 268.7 L578.5 272.2 L640.0 274.4"
-          fill="none" stroke="var(--fig-a)" stroke-width="2.4"/>
-
+    <path d="M100.0 54.0 L119.8 98.9 L137.0 125.2 L160.4 152.1 L184.8 173.5 L208.9 190.4 L235.4 205.6 L264.7 219.2 L298.1 231.6 L337.3 243.0 L387.2 253.7 L445.3 262.2 L515.6 268.7 L578.5 272.2 L640.0 274.4" fill="none" stroke="var(--fig-a)" stroke-width="2.4"/>
     <circle cx="209" cy="191" r="6" fill="var(--fig-good)" stroke="var(--fig-surface)" stroke-width="1.4"/>
     <text x="222" y="160" font-size="12" fill="var(--fig-good)">膝点 ≈ 350 ms、成本 2.9×</text>
     <text x="222" y="178" font-size="11.5" fill="var(--fig-muted)">判据：SLO 放松 1%，成本正好降 1%</text>
-
     <text x="104" y="236" font-size="11.5" fill="var(--fig-bad)">严到 200 ms 以内：批压到接近 1</text>
-    <text x="104" y="254" font-size="11.5" fill="var(--fig-bad)">再紧就不只是贵——这张卡做不到</text>
-
-    <text x="508" y="112" font-size="11.5" fill="var(--fig-muted)">松到这里：</text>
-    <text x="508" y="130" font-size="11.5" fill="var(--fig-muted)">批已开到显存上限</text>
-    <text x="508" y="148" font-size="11.5" fill="var(--fig-muted)">再松也省不下来</text>
-
+    <text x="104" y="254" font-size="11.5" fill="var(--fig-bad)">再紧不是贵——这张卡做不到</text>
+    <text x="508" y="112" font-size="11.5" fill="var(--fig-muted)">松到这里：批已到显存上限</text>
+    <text x="508" y="130" font-size="11.5" fill="var(--fig-muted)">再松也省不下来</text>
     <line x1="24" y1="330" x2="716" y2="330" stroke="var(--fig-line)" stroke-width="1"/>
-    <text x="24" y="348" font-size="12" fill="var(--fig-muted)">曲线是写明的式子：成本 = 1 + 450 ÷ (t − 120 ms)，其中 120 ms 是这张卡的下限。</text>
-    <text x="24" y="366" font-size="12" fill="var(--fig-muted)">左陡右平的 L 形——所以 SLO 该定在膝点附近，而不是「尽量严」。</text>
+    <text x="24" y="348" font-size="12" fill="var(--fig-muted)">式子：成本 = 1 + 450 ÷ (t − 120 ms)，左陡右平的 L 形——SLO 该定在膝点，而非「尽量严」。</text>
   </svg>
   </div>
   <figcaption>
     <b>图 13-5</b> SLO 紧度与成本
-    <span class="fig-read">这张图在说：成本对 SLO 的敏感度不是线性的，而是一条<b>左陡右平的 L 形</b>——右端放松已经省不下来，左端收紧则成本陡升、并且在 120 ms 附近这张卡<b>根本做不到</b>。所以把 SLO 定在膝点附近性价比最高，「尽量严」换不到用户感知得到的改善。</span>
+    <span class="fig-read">这张图在说：右端平（显存封顶），左端竖墙（批压到 1 撞物理下限）；把 p99 从 1s 压到 200ms 成本涨 4.4 倍。</span>
   </figcaption>
   </figure>
 
-  <p>这条曲线的机制在第 9 章：<b>SLO 越紧，批就得越小</b>（大批会拉长单请求延迟），而批越小单卡吞吐越低，同样的流量就要更多卡。<b>注意它是 L 形的，不是两端都平</b>——这两种说法给出的建议完全不同，值得说清：</p>
-
-  <ul>
-    <li><b>右端是真的平</b>：批已经开到显存上限（第 3 章），再放松 SLO 也没有空间可用了，曲线贴着 1× 走</li>
-    <li><b>左端不平，而且不是「平」能描述的</b>：批压到 1 之后就没有再小的余地了，这时成本不是停在某个高位，而是<b>陡升并撞上一条竖墙</b>——比某个值更严的 SLO 在这张卡上<b>不是贵，是做不到</b>（要换更快的卡，那就是另一条曲线了）。图里那条式子的 <code>t − 120 ms</code> 就是这堵墙：t 趋近 120 ms 时成本趋于无穷</li>
-  </ul>
-
-  <p><b>所以 SLO 不该是"尽量严"，该是"定在膝点"。</b>按图里那条式子，把 p99 从 1 秒压到 200 毫秒，成本是 1.51× → 6.62×，<b>涨 4.4 倍</b>，而用户大概分辨不出来 <a class="mk mk-judge">[判断]</a>。这个判断要和产品一起做，不是工程单方面能定的——但工程该把这张图画出来给产品看。</p>
+  <p>把 p99 从 1 秒硬压到 200 毫秒，成本从 1.51× 跳到 6.62×（<b>涨 4.4 倍</b>），而终端用户多半分辨不出来 <a class="mk mk-judge">[判断]</a>——工程的职责是把图 13-5 画出来给产品一起拍板。</p>
 
   <aside class="decision">
-    <h3>容量规划的顺序</h3>
+    <h3>容量规划的正确顺序</h3>
     <ol>
-      <li><b>先量单副本的真实容量</b>：在你的 SLO 下，一个副本能稳住多少并发、多少 token/s。<b>所有后续计算都建立在这个数上</b>，它错了后面全错</li>
-      <li><b>量冷启动四段各自的耗时</b>，别只量总时间——要知道该优化哪一段</li>
-      <li><b>用上面那个式子算扩容阈值</b>，而不是抄一个默认值</li>
-      <li><b>算峰谷比。</b>这是成本里最大的一项，而且通常是唯一能大幅改善的一项（错峰、批处理任务填谷、缩容到零）</li>
-      <li><b>把 SLO–成本曲线画出来，和产品一起定膝点</b></li>
-      <li><b>最后才去调引擎参数。</b>前五条每一条的量级都比引擎调参大 <a class="mk mk-judge">[判断]</a></li>
+      <li>先量单副本在目标 SLO 下的真实容量（所有后续算账的根基）。</li>
+      <li>冷启动四段分别计时，用公式 <code>C − r·T<sub>cold</sub>/N</code> 定扩容阈值。</li>
+      <li>先治峰谷比（错峰、离线任务填谷、缩容到零），再画 SLO–成本曲线定膝点。</li>
+      <li><b>最后才去调引擎参数</b>——前几条每一条的量级都比引擎调参大 <a class="mk mk-judge">[判断]</a>。</li>
     </ol>
   </aside>
-
-  <h3>容量要不到的时候</h3>
 
   <figure class="fig" id="fig-13-6">
   <div class="fig-scroll">
   <svg viewBox="0 0 740 300" role="img" aria-label="单区域、多区域与多云三种容量来源的对照，以及各自的代价">
     <text x="24" y="22" font-size="12.5" fill="var(--fig-muted)">冷启动第一段「云上要到机器」可能直接失败。这时候的三个选项。</text>
-
     <rect x="20" y="38" width="226" height="170" rx="9" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1.2"/>
     <text x="133" y="60" text-anchor="middle" font-size="13" fill="var(--fig-ink)">单区域</text>
     <g font-size="11.5">
       <rect x="48" y="74" width="170" height="24" rx="4" fill="var(--fig-a)" opacity="0.3"/>
       <text x="133" y="91" text-anchor="middle" fill="var(--fig-ink)">一个区域的配额</text>
-      <text x="44" y="122" fill="var(--fig-muted)">延迟最低</text>
-      <text x="44" y="142" fill="var(--fig-muted)">运维最简单</text>
-      <text x="44" y="166" fill="var(--fig-bad)">热门卡要不到时</text>
-      <text x="44" y="184" fill="var(--fig-bad)">没有退路</text>
+      <text x="44" y="122" fill="var(--fig-muted)">延迟最低、运维最简单</text>
+      <text x="44" y="166" fill="var(--fig-bad)">热门卡要不到时没有退路</text>
     </g>
-
     <rect x="258" y="38" width="226" height="170" rx="9" fill="var(--fig-surface)" stroke="var(--fig-warn)" stroke-width="1.2"/>
     <text x="371" y="60" text-anchor="middle" font-size="13" fill="var(--fig-warn)">多区域</text>
     <g font-size="11.5">
@@ -502,12 +363,9 @@
       <text x="326" y="91" text-anchor="middle" fill="var(--fig-ink)">区域 A</text>
       <rect x="376" y="74" width="80" height="24" rx="4" fill="var(--fig-b)" opacity="0.3"/>
       <text x="416" y="91" text-anchor="middle" fill="var(--fig-ink)">区域 B</text>
-      <text x="282" y="122" fill="var(--fig-muted)">配额加倍，还能错峰</text>
-      <text x="282" y="142" fill="var(--fig-muted)">（两地高峰时间不同）</text>
-      <text x="282" y="166" fill="var(--fig-warn)">跨区延迟进入 TTFT</text>
-      <text x="282" y="184" fill="var(--fig-warn)">权重要存两份</text>
+      <text x="282" y="122" fill="var(--fig-muted)">配额加倍 + 跨时区错峰</text>
+      <text x="282" y="166" fill="var(--fig-warn)">跨区延迟入 TTFT，权重存两份</text>
     </g>
-
     <rect x="496" y="38" width="224" height="170" rx="9" fill="var(--fig-surface)" stroke="var(--fig-c)" stroke-width="1.2"/>
     <text x="608" y="60" text-anchor="middle" font-size="13" fill="var(--fig-c)">多云</text>
     <g font-size="11.5">
@@ -517,133 +375,80 @@
       <text x="616" y="91" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">云 2</text>
       <rect x="652" y="74" width="60" height="24" rx="4" fill="var(--fig-c)" opacity="0.3"/>
       <text x="682" y="91" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">云 3</text>
-      <text x="518" y="122" fill="var(--fig-muted)">容量最有保障</text>
-      <text x="518" y="142" fill="var(--fig-muted)">还能比价</text>
-      <text x="518" y="166" fill="var(--fig-c)">运维复杂度最高</text>
-      <text x="518" y="184" fill="var(--fig-c)">出网流量要花钱</text>
+      <text x="518" y="122" fill="var(--fig-muted)">容量最有保障、还能比价</text>
+      <text x="518" y="166" fill="var(--fig-c)">运维最复杂、出网流量花钱</text>
     </g>
-
     <line x1="24" y1="228" x2="716" y2="228" stroke="var(--fig-line)" stroke-width="1"/>
-    <text x="24" y="252" font-size="12.5" fill="var(--fig-ink)">这是一道<tspan fill="var(--fig-ink)">容量确定性 vs 运维复杂度</tspan>的取舍，不是技术先进程度的排序。</text>
-    <text x="24" y="274" font-size="12" fill="var(--fig-muted)">多区域有一个常被忽略的好处：两地高峰时间不同，<tspan fill="var(--fig-ink)">同一批卡的峰谷比天然变好</tspan>——这直接改善上一节那张成本表。</text>
-    <text x="24" y="294" font-size="12" fill="var(--fig-muted)">也有一个常被忽略的坏处：权重要在每个地方各存一份，存储和同步都是成本。</text>
+    <text x="24" y="254" font-size="12" fill="var(--fig-muted)">多区域额外买到的是「跨时区错峰」——直接改善峰谷利用率与单价。</text>
   </svg>
   </div>
   <figcaption>
     <b>图 13-6</b> 三种容量来源
-    <span class="fig-read">这张图在说：单区域、多区域、多云是一道容量确定性对运维复杂度的取舍；多区域额外买到的是更好的峰谷比（两地高峰错开），这项收益直接作用在成本上，常被忽略。</span>
+    <span class="fig-read">这张图在说：单区域、多区域、多云是容量确定性对运维复杂度的取舍，多区域还能顺手改善峰谷比。</span>
   </figcaption>
   </figure>
 </section>
 
+<!-- ══ ⑤ 边界 ══ -->
 <section class="s-limits" id="s-limits">
   <h2>什么时候这些做法是错的</h2>
-
-  <h3>一、只有服务端埋点</h3>
-
-  <p>本章第一节那张图的全部意义。<b>没有客户端埋点，你的 SLO 是写给自己看的。</b>而且过载时服务端指标会<b>走平</b>（不再上涨），而用户侧正在爆炸——所以这不是"精度差一点"，是<b>"它根本不再跟着用户的痛苦动了"</b>。</p>
-
-  <p>要埋的分层（Handbook 列了五层：集群与容器、GPU、推理引擎、请求与延迟、应用与质量 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Fcomprehensive-observability.md">[源 Handbook · 分层指标]</a>），但如果只能埋一个，<b>埋客户端的端到端延迟</b> <a class="mk mk-judge">[判断]</a>——因为只有它是用户真正经历的那个数，其余都是解释它的工具。</p>
-
-  <h3>二、把扩缩容当成容量问题的解</h3>
-
-  <p>自动扩缩容缓解的是<b>可预测的、缓慢的</b>流量变化。它处理不了两类情况：</p>
-
   <ul>
-    <li><b>尖峰。</b>流量在三十秒内翻三倍，而冷启动要五分钟——扩容完全来不及。这类情况只能靠预留余量或限流，没有第三条路</li>
-    <li><b>要不到卡。</b>热门型号在高需求时段可能直接分配失败 <a class="mk mk-src" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Ffast-scaling.md">[源 Handbook · 冷启动问题]</a>。这时候扩缩容策略写得再好也没用，问题在容量来源上（图 13-6）</li>
+    <li><b>只有服务端埋点</b>：Handbook 列了五层可观测性<sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Fcomprehensive-observability.md" title="Handbook · 可观测性">[4]</a></sup>，但如果只能埋一个，<b>埋客户端的端到端延迟</b> <a class="mk mk-judge">[判断]</a>——只有它跟着用户的真实痛苦动。</li>
+    <li><b>把自动扩缩当成防尖峰解药</b>：30 秒翻三倍的突发尖峰绝不可能靠 5 分钟冷启动接住，必须配<b>限流与降级</b>（否则全员超时、全员付费换 0 <a class="concept" href="F-concepts.html#c-goodput">Goodput</a>）。</li>
+    <li><b>把前面各章优化当成互不耦合</b>：横向扩容会稀释会话私有前缀缓存；收紧 SLO 会压小批大小吃掉调度收益；投机解码在高并发扩容期反而压低总吞吐——单实例收益在线上会被重新定价。</li>
   </ul>
-
-  <p>所以<b>限流和降级不是"没做好扩容的补救"，是容量规划的一部分。</b>一个没有限流的服务，在尖峰下不是变慢，是<b>所有人一起变慢到谁都用不了</b>——而有限流的服务至少能保住一部分用户的体验。</p>
-
-  <h3>三、把前面各章的优化当成互相独立的</h3>
-
-  <p>本章出现了好几处"一个优化破坏了另一个优化"：</p>
-
-  <ul>
-    <li>横向扩容把第 10 章的前缀缓存收益削成 1/N，<b>但只对会话私有前缀</b>（全局系统提示词每个副本都会被预热，代价是存了 N 份）——除非路由感知前缀</li>
-    <li>SLO 收紧迫使批变小，吃掉第 9 章调度的大部分收益</li>
-    <li>第 11 章的投机解码在高并发下降低总吞吐，而扩容恰恰发生在高并发时</li>
-    <li>第 12 章的 PD 分离让扩缩容变成两个独立的决策，而两池的信号不同</li>
-  </ul>
-
-  <p><b>这是本章最该带走的一条：单实例的优化在服务层会被重新定价。</b>在单实例上测出来的收益，不等于线上的收益——有时候更大（比如前缀缓存在真实流量下的重合度往往高于压测），更多时候更小。</p>
-
-  <aside class="misconception">
-    <h3>常见误解</h3>
-    <p><b>很多人以为</b>成本优化就是把单卡吞吐做上去。<b>其实</b>峰谷比往往是更大的一项，<b>因为</b>它是个乘数：30% 的时间利用率直接把每 token 成本乘以 3.3 倍，而单卡吞吐的工程优化很少能一次拿到 3 倍。<b>先看那张有效成本表，再决定要不要去调引擎参数。</b></p>
-    <p><b>很多人以为</b>扩容阈值设得高一点能省钱。<b>其实</b>在冷启动很长的服务上这会反过来亏钱，<b>因为</b>缺口期的请求全部超时，而超时的请求既花了算力又没产生价值——第 12 章那个 goodput 的定义在这里同样适用：<b>没达标的请求不算产出，但照样付费。</b></p>
-  </aside>
 </section>
 
+<!-- ══ ⑥ 动手实验：CPU 仿真 + vLLM 并发阶梯黑盒压测 ══ -->
 <section class="s-lab" id="s-lab">
-  <h2>动手：写一份容量规划</h2>
+  <h2>动手：CPU 过载/路由仿真 + vLLM 并发阶梯黑盒压测</h2>
   <div class="lab-meta">
-    <span class="plat">纯算轨本地即可 · 有卡轨任意单卡（Colab T4 够用）</span><span>约 2 小时</span>
+    <span class="plat">纯 CPU 仿真（1 秒）+ 任意单卡 Colab T4 / RunPod（约 2 小时）</span>
   </div>
-  <p>动手前先过一遍 <a href="E-cloud-setup.html">附录 E · 云环境搭建</a>——选卡、建 pod、参数默认值的核对状态都在那里。</p>
-  <p>这一章的动手环节产出的是<b>一份文档</b>，不是一个数。它是整个教程最接近真实工作的一个环节。</p>
+  <p>上云前先看 <a href="E-cloud-setup.html">附录 E · 云环境搭建</a>。本章交付物是一份包含 6 项（负载分布、SLO、单副本容量、扩容阈值、峰/均两口径成本、降级方案）的真实容量规划。</p>
 
   <div class="track">
-    <h3>纯算轨 <em>先做这个</em></h3>
-    <p>给你自己的（或假想的）服务写一份容量规划，必须包含这六项：</p>
-    <ol>
-      <li><b>负载刻画</b>：峰值 QPS、输入输出 token 的长度分布（给均值和 p95，不要只给均值）、峰谷比</li>
-      <li><b>SLO</b>：p99 TTFT 和 p99 逐字间隔各定一个数，并写明<b>为什么是这个数</b></li>
-      <li><b>单副本容量</b>：在上述 SLO 下，一个副本能稳住多少并发、多少 token/s（这一项要么实测，要么说明是估的）</li>
-      <li><b>副本数与扩容阈值</b>：用本章那个式子算，把冷启动时长写进去</li>
-      <li><b>成本</b>：用 W8 算每百万 token 成本，<b>同时给峰值口径和日均口径两个数</b></li>
-      <li><b>降级方案</b>：容量不足时先牺牲什么（排队？限流？换小模型？缩短输出上限？）</li>
-    </ol>
-    <p>第六项最容易跳过，也最重要。<b>没写降级方案的容量规划，等于假设容量永远够。</b></p>
+    <h3>① 纯 CPU 仿真与改代码挑战 <em>立刻可跑</em></h3>
+    <pre><code class="lang-bash">python tutorial/labs/ch13_serving_ops_sim.py</code></pre>
+    <ul>
+      <li><b>挑战 1（加限流看 Goodput 止血）</b>：在实验 1 里给应用队列加一条硬上限 <code>max_queue_wait = 1.5s</code>（超限直接返回 429 快速失败），对比放任排队 vs 限流下达标请求数（Goodput）的变化！</li>
+      <li><b>挑战 2（加权前缀路由防热点）</b>：在实验 2 里假设 50% 请求来自同一个超级大户（热点会话），修改 <code>rep_aff</code> 逻辑：当目标副本在跑数超过阈值时自动溢出到次轻副本。</li>
+      <li><b>挑战 3（W8 峰谷比实验）</b>：拖动上方 <b>W8</b> 里的峰谷比滑块，给你的服务同时算出峰值与日均两口径的每百万 token 成本。</li>
+    </ul>
   </div>
 
   <div class="track">
-    <h3>有卡轨 <em>验证第 3 项</em></h3>
-    <p>上面唯一需要实测的是单副本容量。用并发阶梯测出它，并顺手验证本章第一节那个现象：</p>
-    <pre><code># Colab 的 T4 不支持 bfloat16，必须显式 --dtype half，否则起不来
-vllm serve &lt;模型&gt; --max-model-len 4096 --dtype half \
-  --gpu-memory-utilization 0.85 --port 8000
+    <h3>② 有卡轨（vLLM 生产并发阶梯压测 + <code>/metrics</code> 盯盘） <em>第 3 层生产实践</em></h3>
+    <pre><code class="lang-bash"># T4 必须加 --dtype half（不支持 bf16）
+vllm serve &lt;模型&gt; --max-model-len 4096 --dtype half --gpu-memory-utilization 0.85 --port 8000
 
-# 并发阶梯：一路加到 SLO 破掉为止
+# 并发阶梯：一路加到 SLO 崩盘，找 running 不再涨而 waiting 开始堆积的饱和点
 for c in 1 2 4 8 16 32 64 128; do
-  echo "=== concurrency $c ==="
-  vllm bench serve --model &lt;模型&gt; --port 8000 \
-    --max-concurrency $c --num-prompts $((c * 10)) \
+  vllm bench serve --model &lt;模型&gt; --port 8000 --max-concurrency $c --num-prompts $((c * 10)) \
     --dataset-name sharegpt --dataset-path ./ShareGPT_V3_unfiltered_cleaned_split.json \
     --percentile-metrics ttft,tpot,itl,e2el
 done
 
-# 同时另开一个窗口盯着引擎指标
+# 另开终端实时盯引擎队列深度与 KV 占用（指标名随版本变，先 grep vllm 核对）
 watch -n 2 'curl -s localhost:8000/metrics | grep -E "num_requests_waiting|num_requests_running|gpu_cache_usage"'</code></pre>
-    <p>第二条命令是本实验的关键。<b>一边加并发，一边看 <code>num_requests_waiting</code>（队列深度）和 <code>num_requests_running</code>（有效批大小，第 9 章）。</b>你要找的是那个拐点：running 不再增长、waiting 开始堆积的那一刻——<b>那就是这个副本的真实容量。</b></p>
-    <p>⚠️ 指标名在 vLLM 各版本间改过。先 <code>curl -s localhost:8000/metrics | grep vllm</code> 看一眼实际有哪些。</p>
   </div>
 
-  <p class="verify"><b>验证点：</b>把并发阶梯画成两条曲线：吞吐（token/s）和 p99 TTFT，横轴是并发。<b>三个预期现象</b>：一是吞吐先线性涨、然后饱和，而 p99 TTFT 在饱和点之后<b>陡升</b>——饱和点就是单副本容量，也是你扩容阈值的基准；二是过了饱和点，<b>队列深度开始堆积而有效批大小不再增长</b>（这是图 13-1 右边那个框的实证）；三是继续加并发，<b>吞吐几乎不再上升但延迟一直在涨</b>——这说明超过饱和点之后接更多请求是纯损失，这正是限流存在的理由。如果第三条没出现，你可能还没推到真正的饱和点，继续加并发。</p>
+  <p class="verify"><b>验证点：</b>画出吞吐与 p99 TTFT 随并发的曲线：一是吞吐饱和后 p99 TTFT 陡升（饱和点即单副本真实容量）；二是过饱和点后 <code>num_requests_running</code> 走平而 <code>num_requests_waiting</code> 开始暴涨；三是继续加并发吞吐不涨延迟狂飙——直接证明为什么超饱和后必须限流。</p>
 </section>
 
+<!-- ══ ⑦ 延伸资料 ══ -->
 <section class="s-source" id="s-source">
   <h2>想深入的话</h2>
-  <p>这一章的本地资料集中在 handbook 的 <code>infrastructure-and-operations/</code> 目录——<b>那是本地资料里唯一系统讲生产的一份</b>，建议整个目录读完：</p>
   <ul>
-    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Ffast-scaling.md">Handbook · 自动扩缩与冷启动</a>
-      <span class="why">本章第二、三节的来源。四阶段冷启动那张表给了每一段的具体缓解手段，比本章详细得多，要动手优化启动时间就看它</span></li>
-    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Fbuild-and-maintenance-cost.md">Handbook · 成本构成</a>
-      <span class="why">成本公式和那张有效成本表。更要紧的是它后半部分列的「隐性成本」——工程、维护、人力，这几项在自建与用 API 的对比里常常是决定性的</span></li>
-    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Fcomprehensive-observability.md">Handbook · 可观测性</a>
-      <span class="why">五层埋点清单，可以直接当检查表用。最后那节「常见问题怎么诊断」是从症状反查原因的索引</span></li>
-    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Finference-routing.md">Handbook · 推理路由</a>
-      <span class="why">六种策略的完整对比。它和第 10 章的前缀缓存是配套读物——那一章讲缓存怎么工作，这一章讲怎么让请求找到缓存</span></li>
-    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Fmulti-cloud-and-cross-region-inference.md">Handbook · 多云与跨区域</a>
-      <span class="why">图 13-6 那道取舍的细节。如果你正在为要不到卡发愁，这一篇比本章具体</span></li>
-    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Fdistributed-inference.md">Handbook · 分布式推理</a>
-      <span class="why">第 12 章的工程续篇：多卡多机的编排层面要处理什么</span></li>
-    <li><a href="../../books/free/Machine-Learning-Systems-Vol1.pdf#page=891">MLSysBook Vol I · MLOps（p.891 起）</a>
-      <span class="why">视角更宽的一份：不只是推理服务，而是整个机器学习系统的运维。想把这一章放进更大的背景里就读它</span></li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Ffast-scaling.md">Handbook · 自动扩缩与冷启动</a> &amp; <a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Fbuild-and-maintenance-cost.md">· 成本构成</a>
+      <span class="why">冷启动四阶段缓解方案、有效成本表与自建隐性人力维护成本</span></li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Fcomprehensive-observability.md">Handbook · 可观测性</a> &amp; <a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Finference-routing.md">· 推理路由</a>
+      <span class="why">五层埋点检查表与六种路由策略的完整边界</span></li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Fmulti-cloud-and-cross-region-inference.md">Handbook · 多云与跨区域</a> &amp; <a href="../../books/free/Machine-Learning-Systems-Vol1.pdf#page=891">MLSysBook Vol I · MLOps（p.891）</a></li>
   </ul>
 </section>
 
+<!-- ══ ⑧ 费曼检验 ══ -->
 <section class="s-feynman" id="s-feynman">
   <h2>讲给别人听</h2>
 
@@ -652,23 +457,18 @@ watch -n 2 'curl -s localhost:8000/metrics | grep -E "num_requests_waiting|num_r
     <textarea placeholder="两件事：为什么崩，以及为什么面板看不到。"></textarea>
     <div class="fey-bar"><span class="fey-count">0 / 120 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
     <div class="fey-ref" hidden>
-      <p><b>为什么崩</b>：一家餐厅把厨房效率调到了极致——每道菜做得又快又好。但中午十二点一下来了三倍的人，厨房再快也只有那么多灶。多出来的人只能在门外排队，而<b>加一个新厨房不是按个开关的事</b>：要租场地、装设备、把食材运过去、炉子还得烧热。等新厨房能出第一道菜，门外已经排了很长的队，而排在最后的那位的等待时间，已经不是"做一道菜要多久"能解释的了。</p>
-      <p><b>为什么面板看不到</b>：厨房的记录本上只记它做过的菜——每道菜几分钟上桌，数字一如既往地漂亮。<b>门外排队的人没有进过记录本。</b>而且越是忙不过来，能进门的人越是被门口拦下来筛过的——记录本上的数字<b>就稳在那儿不动了</b>，看着一切正常。</p>
-      <p>所以这个记录本在最需要它报警的时候，会给出最令人安心的数字。要看到真相，必须<b>从客人进门的那一刻开始计时</b>，而不是从菜下锅开始。</p>
+      <p><b>为什么崩</b>：厨房出菜再快也只有那么多灶，中午突来三倍客人只能排在门外；加开新厨房要租场、进货、生火，等开张门外早已大排长龙。</p>
+      <p><b>为什么面板看不到</b>：厨房记录本只记进门下锅的菜，门外排长队的客人不在记录本里，所以厨房出菜时间稳成一条绿线——必须从客人进门那一刻端到端计时。</p>
     </div>
   </div>
 
   <div class="fey" data-fey="13-2" data-min="80">
     <p class="fey-q"><b>L2 做预测</b>　先写预测再验算：单副本能稳住 40 条并发，冷启动 8 分钟，当前 5 个副本，高峰期流量每秒增加 0.15 条并发。(a) 每副本该留多少余量？(b) 扩容阈值该设在多少？(c) 如果把冷启动优化到 2 分钟，阈值能提到多少？(d) 从 (b) 到 (c)，等效于多出了几个副本的容量？</p>
-    <textarea placeholder="式子在正文 s-quant 里。(d) 需要你自己把节省折算成副本数。"></textarea>
+    <textarea placeholder="式子在正文 s-quant 里。"></textarea>
     <div class="fey-bar"><span class="fey-count">0 / 80 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
     <div class="fey-ref" hidden>
-      <p>(a) 缺口期的流量增量 = 0.15 × 480 秒 = 72 条并发，摊到 5 个副本 = 每副本 <b>14.4 条余量</b>。</p>
-      <p>(b) 阈值 ≤ 40 − 14.4 ≈ <b>25 条</b>。也就是说，一个能干 40 的副本，只能用到 25——<b>37% 的容量是买来当缓冲的。</b></p>
-      <p>(c) 冷启动降到 120 秒：增量 = 0.15 × 120 = 18，摊到 5 个副本 = 3.6，阈值 ≤ 40 − 3.6 ≈ <b>36 条</b>。</p>
-      <p>(d) 每副本从 25 用到 36，多出 11 条；5 个副本共多出 55 条可用并发，相当于 55/40 ≈ <b>1.4 个副本的容量</b>。</p>
-      <p>这题的要点：<b>优化冷启动不只是"启动快一点"，它直接变成可用容量。</b>把冷启动从 8 分钟压到 2 分钟，在这个配置下等于白送 1.4 台机器——而且是永久的，不用每月付费。</p>
-      <p>顺带一个反向的推论：<b>副本数越少，冷启动的伤害越大。</b>如果上面只有 2 个副本，每副本要留 36 条余量，而容量只有 40——阈值 ≤ 4，服务基本没法用。这就是为什么小规模部署不该依赖自动扩缩容，只能靠预留。</p>
+      <p>(a) 0.15 × 480 / 5 = <b>14.4 条余量</b>；(b) 阈值 ≤ 40 − 14.4 ≈ <b>25 条</b>。</p>
+      <p>(c) 冷启动 120 秒得每副本余量 3.6 → 阈值提至 <b>36 条</b>；(d) 5 × 11 / 40 ≈ <b>1.4 个副本</b>——压低冷启动等于永久白送 1.4 台机器。</p>
     </div>
   </div>
 
@@ -677,27 +477,36 @@ watch -n 2 'curl -s localhost:8000/metrics | grep -E "num_requests_waiting|num_r
     <textarea placeholder="三条线索各自对应成本公式里的哪一项？按量级排序。"></textarea>
     <div class="fey-bar"><span class="fey-count">0 / 80 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
     <div class="fey-ref" hidden>
-      <p><b>顺序和老板说的正好相反：引擎调优放最后。</b>三条线索按量级排：</p>
-      <p>一，<b>25% 的利用率。</b>按本章那张有效成本表，这一项直接把每 token 成本乘了大约 4 倍。能做的事很多且不难：缩容到零或低水位、把离线批处理任务安排到低谷填谷、如果有多区域就利用时区错峰。<b>这一项的改善空间是倍数级的，而且不碰业务逻辑。</b></p>
-      <p>二，<b>没有依据的 200 ms SLO。</b>按图 13-5，从 200 ms 放松到 1 秒可能让成本降一半以上，而用户未必分辨得出来。<b>这件事要和产品一起做</b>：先把 SLO–成本曲线画出来，让产品在知情的前提下选，而不是工程单方面改。顺便把"当初为什么定 200 ms"查清楚——如果真有依据，就该写在文档里。</p>
-      <p>三，<b>引擎还是默认参数。</b>这一项确实有收益，而且在 V1 引擎上默认配置已经不差（第 9 章），所以空间可能是百分之几十而不是倍数。<b>它是量级最小的一项，所以放最后。</b></p>
-      <p>四，还要先确认一件事：<b>这个"成本太高"是和什么比出来的？</b>如果是和 API 定价比，那要把自建的隐性成本（工程、维护、人力）一起算进去才公平——Handbook 的成本篇专门讲这个。有时候结论是"本来就该用 API"。<a class="mk mk-judge">[判断]</a></p>
-      <p>五，交付物应该是一张按量级排序的表：每一项的预估收益、工作量、风险。<b>老板要的是成本下降，不是引擎调优</b>——后者只是他能想到的手段。把选择权交回去，但要带着数字。</p>
+      <p><b>顺序正好相反：引擎调优放最后。</b>一，先治 25% 利用率（直接乘 4 倍成本：缩容/填谷/错峰）；二，和产品共商把没依据的 200 ms SLO 放宽到膝点（可降一半以上成本）；三，最后微调引擎默认参数。</p>
+      <p>四，若与外部 API 比价，把自建的人力维护隐性成本算进去，有时候结论是"本来就该用 API"。<a class="mk mk-judge">[判断]</a></p>
     </div>
   </div>
 </section>
 
 <section class="ch-next">
-  <h2>下一章</h2>
-  <p>到这里，文本模型的推理工程讲完了：从一次生成里发生了什么，到一整个集群该怎么配。</p>
-  <p>第 14 章换个方向问：<b>这一整套东西，换成语音和图像还剩多少能用？</b></p>
-  <p>答案比想象的多——prefill 和 decode 的区分、算术强度、批处理、缓存，这些概念大部分能迁移。但有两件事会变：一是输入的规模（一张图进来可能相当于上千个 token），二是<b>有一类模型根本不是自回归的</b>，前面那套"一步一个 token"的心智模型在它上面完全不成立。</p>
+  <h2>终章 · 检验第一性原理能否跨模态迁移</h2>
+  <p>纯文本模型的整套推理工程已全部打通。第 14 章换个考场：换成 <b>VLM 视觉、流式语音合成 TTS、扩散图像/视频生成</b>，前面十三章到底哪些依然成立、哪些瞬间失效，以及哪五步分析方法永远不会过时？</p>
 </section>
+
+<details class="ref-drawer">
+  <summary>本章学术依据与 5 处 [判断] 声明（点击展开核查）</summary>
+  <section class="s-basis" id="s-basis">
+    <h2>本章依据</h2>
+    <ul>
+      <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Ffast-scaling.md">Handbook · 自动扩缩与冷启动</a> —— 冷启动四阶段、扩缩指标与余量公式</li>
+      <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Fbuild-and-maintenance-cost.md">Handbook · 成本构成</a> —— 每百万 token 成本公式与有效利用率表（W8 出处）</li>
+      <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Finference-routing.md">Handbook · 推理路由</a>、<a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Fcomprehensive-observability.md">· 可观测性</a>、<a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Fmulti-cloud-and-cross-region-inference.md">· 多云与跨区域</a></li>
+      <li><a href="../../papers/03-serving-scheduling/distserve-pd-disaggregation.pdf#page=1">DistServe</a> —— Goodput 口径</li>
+    </ul>
+    <p class="basis-note">本章有 <b>5</b> 处 <code>[判断]</code>，均已标出。价格引用为 2026 年 10 月参考口径，切勿当成当前报价；<code>labs/ch13_serving_ops_sim.py</code> 为本机 CPU 实测输出。</p>
+  </section>
+</details>
 
 </main>
 
 <script src="../app/toc.js"></script>
 <script src="../app/tutorial.js"></script>
+<script src="../app/code-hl.js"></script>
 <script src="../app/md.js"></script>
 <script src="../app/excerpt.js"></script>
 <script src="../app/widgets/w8.js"></script>

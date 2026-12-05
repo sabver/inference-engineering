@@ -13,56 +13,51 @@
 <main class="chapter wrap" data-ch="14">
 
 <header class="ch-head">
-  <p class="ch-kicker">第 14 章</p>
+  <p class="ch-kicker">第 14 章 · 终章 · 多模态第一性原理验证</p>
   <h1>其他模态</h1>
-  <p class="ch-question">本章回答：换成语音和图像，前面学的还剩多少能用？</p>
+  <p class="ch-question">换成视觉、语音和扩散模型，前面十三章还剩多少能用？跑完三组定量校验：看清 VLM 高清 4× 显存坍塌、TTS 均值 <code>RTFx &gt; 1</code> 仍卡顿断音，以及扩散模型为什么从批 1 就撞上算力墙。</p>
 </header>
 
-<section class="s-basis" id="s-basis">
-  <h2>本章依据</h2>
-  <p><b>先说清这一章和前面十四章的区别。</b>本地资料库（<code>../books/</code> 和 <code>../papers/</code>）里<b>没有一份系统讲非文本模态推理工程的材料</b>——这是整份资料里唯一的缺口，<a href="../../map.html">阅读地图</a>里也标了。所以这一章不是在转述某几份一手文献，而是<b>把前面十三章的框架套到新的模型结构上重新推一遍</b>。</p>
-  <p>这意味着：</p>
-  <ul>
-    <li><b>带 <code>[算]</code> 的部分和前面一样可靠</b>——它们是从本教程已经建立的算式推出来的，你可以自己重算，而且前提条件我都写在旁边</li>
-    <li><b><code>[判断]</code> 比其他任何一章都多</b>，而且这是诚实的结果，不是偷懒。该查一手文献的地方我标出了该去查什么</li>
-    <li><b>具体数字一律是「设某配置为 X」的算例</b>，不是某个模型的实测值。换成你的模型要去查它的模型卡</li>
-  </ul>
-  <ul>
-    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fgetting-started%2Fchoosing-the-right-model.md">Handbook · 选模型</a> —— 本地资料里唯一提到 VLM / 图像生成 / TTS 的地方，但只到「有这些类别」的程度，没有工程内容</li>
-    <li>第 1–4 章（prefill/decode、屋顶线、显存、延迟指标）—— 本章全部推导的基础</li>
-    <li>第 9、10、12、13 章 —— 本章讨论「哪些工具还能用」时对照的就是这几章的结论</li>
-  </ul>
-  <p class="basis-note">本章有 <b>9</b> 处 <code>[判断]</code>，均已标出（第 5 轮新增一处：CFG 让每步翻倍这件事取决于实现有没有把两遍拼进同一个批）。<b>这是全教程最高的，请按此打折。</b>要做这个方向的工程决策，本章只够当地图，不够当依据。</p>
-</section>
+<div class="scoreboard">
+  <h3>本章验证目标 · 多模态第一性原理记分牌（CPU 定量实测）</h3>
+  <div class="sb-grid">
+    <div class="sb-cell"><span class="lbl">VLM 视觉 Token 膨胀</span><b>单图 576 tok (94.4 MB)</b> <span class="bad">高清 4 切块并发 ↓ 4×</span>（76 路 → 19 路）</div>
+    <div class="sb-cell"><span class="lbl">流式 TTS 硬实时断崖</span><b>预算 13.33 ms/帧 (75Hz)</b> <span class="bad">均值 RTFx=1.09× 仍断音!</span>（<code>RTF = 1/RTFx</code>）</div>
+    <div class="sb-cell"><span class="lbl">扩散 DiT 批 1 算术强度</span><b>AI ≈ 4,096 FLOP/B</b> <span class="delta">批 1 即算力受限</span>（30→12 步动态降质 ↑ <b>2.00×</b>）</div>
+    <div class="sb-cell"><span class="lbl">配套定量校验脚本</span><code>labs/ch14_multimodal_roofline.py</code> · 诚实标注 9 处 <code>[判断]</code></div>
+  </div>
+</div>
 
+<!-- ══ ① 撞墙（Run & Break / OSTEP Crux） ══ -->
 <section class="s-scene" id="s-scene">
-  <h2>你把那套参数照搬到图像模型上，全部失效</h2>
-  <p>你刚把一个文本服务调得很漂亮：批开满了、前缀缓存命中六成、分块预填充的块大小调到了甜区。</p>
-  <p>现在产品说要上图像生成。你起了服务，照着之前的经验配参数，然后发现：</p>
-  <ul>
-    <li><b>没有 KV cache 这个概念</b>，第 3 章那套显存预算算式套不上</li>
-    <li><b>没有首字延迟</b>——它要么什么都没有，要么一整张图</li>
-    <li><b>批处理的收益形态完全不同</b>，第 9 章那个「长请求拖垮短请求」的问题几乎不存在</li>
-    <li><b>量化省了显存，但一点没变快</b></li>
-  </ul>
-  <p>这不是你配错了。<b>这是一类结构不同的模型</b>，前面十三章里有相当一部分结论的前提在它上面不成立。</p>
-  <p>但也不是全部不成立。这一章就是把"哪些还能用、哪些要换、为什么"一条条分清楚。<b>弄清这件事的价值不只在于能部署多模态</b>——它会让你看清前面那些结论各自依赖什么前提，而那是比记住结论更有用的东西。</p>
+  <h2>先看它怎么撞墙：把文本最优参数照搬到图像模型上，全线失效</h2>
+  <p>你刚把文本服务调得如鱼得水，产品说要上图像生成与实时语音。你照着前十三章的经验配完参数，立刻撞上四堵墙：图像模型里<b>没有 KV cache</b>、<b>没有首字延迟</b>、<b>连续批几乎零收益</b>，而且开了 <b>W4A16 4-bit 量化居然一点都没变快</b>！</p>
+  <p>不是你配错了，而是模型底层结构换了原型。在项目根目录运行 <code>python tutorial/labs/ch14_multimodal_roofline.py</code>（纯 CPU 不到 1 秒），先看一眼扩散模型（原型二）和文本 Decode（原型一）在屋顶线上的天壤之别：</p>
+
+  <div class="term">=== [实验 3] 迭代去噪（扩散模型）：批 1 即算力受限 &amp; 步数—常数项账本 ===
+  [屋顶线对照] 文本 Decode (B=1): AI =    1 FLOP/B (极度带宽受限)
+               扩散 DiT    (B=1, 64×64 潜空间=4096 tokens): AI ≈ 4096 FLOP/B (远超 H100 拐点 295 -&gt; 批 1 即算力受限！)</div>
+
+  <p>看懂这一行就看懂了整章：前面大半文本优化（W4A16、投机解码、大批量拼批）都依赖“<b>单并发算力闲着</b>”这条前提；前提一翻面，所有交易立刻换号。</p>
+
+  <div class="crux">
+    <span class="k">核心难题（The Crux）</span>
+    <p>面对从未见过的新模态或新架构，怎样只靠前面学到的第一性原理——<b>算术强度、显存账本、尾部预算、步数谁定</b>——在写一行部署代码之前，就准确判断哪些老工具还能用、哪些必须立刻扔掉？</p>
+  </div>
 </section>
 
+<!-- ══ ② 机制拆解：两种生成原型 ══ -->
 <section class="s-mech" id="s-mech">
-  <h2>两种原型，不是很多种模型</h2>
-
-  <p>把模态先放一边。<b>从推理工程的角度看，生成模型只有两种原型</b>，它们的区别比"文本还是图像"重要得多。</p>
+  <h2>两种原型，比“什么模态”重要得多</h2>
+  <p>推理工程眼里的模型只有两大原型（配套总览图见 <a class="concept" href="F-concepts.html#c-diffusion-rtfx" title="点此看自回归 vs 迭代去噪及 RTFx 方向对比图">附录 F · 扩散与 RTFx</a>）：</p>
 
   <figure class="fig" id="fig-14-1">
   <div class="fig-scroll">
   <svg viewBox="0 0 740 420" role="img" aria-label="自回归生成与迭代去噪两种原型的结构对比，前者步数由数据决定且有增长的缓存，后者步数预先设定且无缓存">
     <text x="24" y="22" font-size="12.5" fill="var(--fig-muted)">两种原型的区别，决定了前面十三章哪些工具还能用。</text>
-
     <rect x="20" y="36" width="700" height="166" rx="9" fill="var(--fig-surface)" stroke="var(--fig-a)" stroke-width="1.4"/>
     <text x="40" y="58" font-size="13" fill="var(--fig-a)">原型一：自回归生成</text>
     <text x="40" y="76" font-size="11.5" fill="var(--fig-muted)">文本 · 语音识别的解码端 · 基于编解码 token 的语音合成 · 视觉语言模型的文字输出</text>
-
     <g font-size="11">
       <rect x="40" y="88" width="58" height="26" rx="3" fill="var(--fig-a)" opacity="0.4"/>
       <text x="69" y="106" text-anchor="middle" fill="var(--fig-ink)">步 1</text>
@@ -74,19 +69,16 @@
       <rect x="252" y="88" width="58" height="26" rx="3" fill="var(--fig-a)" opacity="0.4" stroke="var(--fig-warn)" stroke-width="1.3" stroke-dasharray="3 2"/>
       <text x="281" y="106" text-anchor="middle" fill="var(--fig-ink)">步 ?</text>
       <text x="320" y="106" fill="var(--fig-warn)">停在哪不知道</text>
-
       <rect x="40" y="122" width="58" height="12" fill="var(--fig-b)" opacity="0.45"/>
       <rect x="40" y="136" width="120" height="12" fill="var(--fig-b)" opacity="0.45"/>
       <rect x="40" y="150" width="182" height="12" fill="var(--fig-b)" opacity="0.45"/>
       <text x="236" y="160" fill="var(--fig-b)">缓存一直在长</text>
     </g>
-
     <text x="40" y="186" font-size="12" fill="var(--fig-ink)">步数由数据决定 · 每步只产出一点 · 有一份越来越大的缓存 · <tspan fill="var(--fig-warn)">每步搬运多算得少</tspan></text>
 
     <rect x="20" y="216" width="700" height="166" rx="9" fill="var(--fig-surface)" stroke="var(--fig-c)" stroke-width="1.4"/>
     <text x="40" y="238" font-size="13" fill="var(--fig-c)">原型二：迭代去噪</text>
-    <text x="40" y="256" font-size="11.5" fill="var(--fig-muted)">图像生成 · 视频生成 · 部分语音合成 · 一些新出的文本模型也走这条路</text>
-
+    <text x="40" y="256" font-size="11.5" fill="var(--fig-muted)">图像生成 · 视频生成 · 部分语音合成 · 一些新出的扩散文本模型</text>
     <g font-size="11">
       <rect x="40" y="268" width="100" height="40" rx="3" fill="var(--fig-c)" opacity="0.2" stroke="var(--fig-c)" stroke-width="1"/>
       <text x="90" y="292" text-anchor="middle" fill="var(--fig-muted)">全是噪声</text>
@@ -101,51 +93,37 @@
       <text x="468" y="292" text-anchor="middle" fill="var(--fig-ink)">成品</text>
       <text x="532" y="292" fill="var(--fig-good)">正好 N 步，N 是你设的</text>
     </g>
-
-    <text x="40" y="332" font-size="12" fill="var(--fig-muted)">注意每一步处理的是<tspan fill="var(--fig-ink)">整幅</tspan>内容，不是往后加一点——所以没有「缓存」可言。</text>
+    <text x="40" y="332" font-size="12" fill="var(--fig-muted)">每一步处理的是<tspan fill="var(--fig-ink)">整幅</tspan>内容——没有增长的缓存，批 1 就已经是计算受限。</text>
     <text x="40" y="354" font-size="12" fill="var(--fig-ink)">步数预先设定 · 每步都算整幅 · 无缓存增长 · <tspan fill="var(--fig-good)">每步搬得少算得多</tspan></text>
-    <text x="40" y="374" font-size="11.5" fill="var(--fig-muted)">最后那一条是全章里最有后果的一句：它意味着批 1 就已经是计算受限。</text>
-
-    <text x="24" y="406" font-size="12.5" fill="var(--fig-ink)">分类的依据不是「什么模态」，而是<tspan fill="var(--fig-ink)">这两条</tspan>：步数谁定，以及每步搬运与计算的比例。</text>
+    <text x="24" y="406" font-size="12.5" fill="var(--fig-ink)">分类依据不是「什么模态」，而是<tspan fill="var(--fig-ink)">步数谁定，以及每步搬运与计算的比例</tspan>。</text>
   </svg>
   </div>
   <figcaption>
     <b>图 14-1</b> 两种原型
-    <span class="fig-read">这张图在说：自回归的步数由数据决定、有增长的缓存、每步搬多算少；迭代去噪的步数由你设定、没有缓存、每步算多搬少——后者意味着它从批 1 开始就是计算受限，而前面大半优化手段的前提正是"搬运受限"。</span>
+    <span class="fig-read">这张图在说：原型二从批 1 就算力受限且步数固定，因此仅权重量化、投机解码与连续批在它身上几乎全失灵，静态批就已接近最优。</span>
   </figcaption>
   </figure>
 
-  <p>最后那一句值得单独说。第 2 章算过：文本 decode 的算术强度低，所以搬运受限，所以算力闲着。<b>而迭代去噪的每一步都是对整幅内容做一次完整前向</b>——批 1 的时候就已经有大量并行的工作可做，算术强度高，<b>工作点在屋顶线的右边。</b></p>
-
-  <p>于是第 8、11 章那些"反正算力闲着"的交易，在这里全部不成立 <a class="mk mk-calc">[算]</a>：</p>
-
-  <ul>
-    <li><b>量化：省显存，但基本不提速。</b>因为不是搬运受限（除非硬件原生支持低精度算，那是另一条收益）</li>
-    <li><b>投机解码：没有对应物。</b>它的全部价值来自把闲置算力换成 token，而这里没有闲置算力</li>
-    <li><b>批处理的收益也小得多。</b>批 1 已经把算力用满，加大批主要是改善吞吐的边角，而不是从根本上改变工作点</li>
-  </ul>
-
-  <p>但有一条反过来变好了。<b>步数固定，意味着同一批里所有请求走的步数一样</b>，于是第 9 章那个「一条长请求拖垮整批短请求」的问题<b>几乎消失</b>——静态批就已经接近最优，连续批处理那套机制失去了大部分用处 <a class="mk mk-calc">[算]</a>。</p>
-
-  <aside class="misconception">
-    <h3>常见误解</h3>
-    <p><b>很多人以为</b>推理优化的那套工具是通用的，换个模型就照搬。<b>其实</b>前面十三章里相当一部分结论都建立在"decode 是搬运受限"这一条上，<b>因为</b>那是所有"用闲置算力换时间"交易的前提。前提一变，连符号都要换。<b>所以判断一个优化能不能迁移，第一步是问它依赖哪个前提，而不是问它用在什么模型上。</b></p>
-    <p><b>很多人以为</b>自回归和扩散的区别就是"一个慢一个快"。<b>其实</b>更要紧的区别是<b>步数谁定</b>：自回归的步数由数据决定，所以延迟不可预测，所以才需要首字延迟和逐字间隔这两个指标分开看（第 4 章）；迭代去噪的步数是你设的，<b>延迟是可预测的，而且可以连续调</b>——这是文本模型根本做不到的事。</p>
-  </aside>
+  <p>由两类原型立刻推出三项零废话推论 <a class="mk mk-calc">[算]</a>：原型二上，<b>W4A16 仅省显存不提速</b>（要提速得用硬件原生 FP8/W8A8）、<b>投机解码无闲置算力可换</b>、<b>步数固定让静态批几乎无浪费</b>（第 9 章“长请求拖垮短请求”的问题自动消失）。</p>
 </section>
 
+<!-- ══ ③ 定量：VLM 输入膨胀与语音硬实时断崖 ══ -->
 <section class="s-quant" id="s-quant">
-  <h2>视觉语言模型：输入膨胀</h2>
+  <h2>VLM 视觉膨胀，与语音的物理硬实时断崖</h2>
 
-  <p>VLM 仍然是原型一（文字输出是自回归的），所以前面那套大体能用。<b>变的是输入的规模。</b></p>
+  <p>VLM 仍是原型一，但一张图经过视觉编码器会膨胀成几百上千个 token——实验 1 按第 3/12 章 GQA-8 口径一算，直接暴露「高清 4 切块」开关的 4 倍显存杀伤力 <a class="mk mk-calc">[算]</a>：</p>
 
-  <p>一张图进来，先过视觉编码器，变成一串 token 喂给语言模型。关键是这串有多长。</p>
+  <div class="term">=== [实验 1] VLM 视觉 Token 膨胀与 24 GB 卡并发悬崖（40L / GQA-8 / BF16 = 0.1638 MB/tok） ===
+  输入形态                         视觉 Token 数   单请求 KV(MB)   7.2GB KV 并发上界
+  纯文本短问 (64 tok)                        64          10.5             686 路
+  VLM 单图 336×336 (14px 块)                576          94.4              76 路
+  VLM 高清 4 切块 (4×576)                  2304         377.5              19 路  &lt;-- 并发立砍 4×!
+  VLM 多轮 10 张单图                       5760         943.7               7 路</div>
 
   <figure class="fig" id="fig-14-2">
   <div class="fig-scroll">
   <svg viewBox="0 0 740 380" role="img" aria-label="一张图像被切成图块后变成数百个 token，相当于一大段文字，以及它对缓存和预填充的影响">
     <text x="24" y="22" font-size="12.5" fill="var(--fig-muted)">设某配置：输入 336×336，图块 14×14。下面的数全由这两个数推出。</text>
-
     <g>
       <rect x="40" y="40" width="130" height="130" rx="4" fill="var(--fig-surface)" stroke="var(--fig-ink)" stroke-width="1.3"/>
       <g stroke="var(--fig-line)" stroke-width="0.6" fill="none">
@@ -153,75 +131,58 @@
         <path d="M62 40 V170 M84 40 V170 M106 40 V170 M128 40 V170 M150 40 V170"/>
       </g>
       <text x="105" y="190" text-anchor="middle" font-size="11.5" fill="var(--fig-muted)">336 ÷ 14 = 24，一边 24 块</text>
-
       <path d="M182 105 L218 105" stroke="var(--fig-a)" stroke-width="1.8" fill="none"/>
       <text x="200" y="98" text-anchor="middle" font-size="11" fill="var(--fig-a)">编码</text>
     </g>
-
     <g font-size="11.5">
       <rect x="232" y="60" width="300" height="90" rx="6" fill="var(--fig-a)" opacity="0.14" stroke="var(--fig-a)" stroke-width="1.3"/>
       <text x="382" y="92" text-anchor="middle" font-size="18" fill="var(--fig-a)">24 × 24 = 576 个 token</text>
       <text x="382" y="118" text-anchor="middle" font-size="12" fill="var(--fig-ink)">一张图 ≈ 一段四五百字的中文</text>
       <text x="382" y="138" text-anchor="middle" font-size="11" fill="var(--fig-muted)">高分辨率要切块处理，这个数再乘几倍</text>
     </g>
-
     <text x="556" y="86" font-size="11.5" fill="var(--fig-muted)">具体数随模型变，</text>
-    <text x="556" y="104" font-size="11.5" fill="var(--fig-muted)">去查模型卡里的</text>
-    <text x="556" y="122" font-size="11.5" fill="var(--fig-muted)">图块大小和分辨率</text>
-
+    <text x="556" y="104" font-size="11.5" fill="var(--fig-muted)">查模型卡的分辨率与图块</text>
     <line x1="24" y1="206" x2="716" y2="206" stroke="var(--fig-line)" stroke-width="1"/>
-
     <text x="24" y="230" font-size="13" fill="var(--fig-ink)">这个数一进来，前面三章的账全要重算：</text>
-
     <rect x="24" y="242" width="222" height="104" rx="8" fill="var(--fig-surface)" stroke="var(--fig-warn)" stroke-width="1.2"/>
     <text x="40" y="264" font-size="12" fill="var(--fig-warn)">第 3 章 · 显存</text>
     <text x="40" y="284" font-size="11.5" fill="var(--fig-muted)">每 token 0.16 MB 的缓存，</text>
     <text x="40" y="302" font-size="11.5" fill="var(--fig-ink)">一张图 = 94 MB</text>
     <text x="40" y="322" font-size="11.5" fill="var(--fig-ink)">十张图 = 0.9 GB</text>
-    <text x="40" y="340" font-size="11" fill="var(--fig-muted)">一条请求就吃掉一张卡的一小块</text>
-
     <rect x="258" y="242" width="222" height="104" rx="8" fill="var(--fig-surface)" stroke="var(--fig-warn)" stroke-width="1.2"/>
     <text x="274" y="264" font-size="12" fill="var(--fig-warn)">第 9 章 · 预填充</text>
-    <text x="274" y="284" font-size="11.5" fill="var(--fig-muted)">提示词从几十 token</text>
-    <text x="274" y="302" font-size="11.5" fill="var(--fig-ink)">变成几百上千</text>
-    <text x="274" y="322" font-size="11.5" fill="var(--fig-ink)">预填充从次要变主要</text>
-    <text x="274" y="340" font-size="11" fill="var(--fig-muted)">分块预填充从可选变必需</text>
-
+    <text x="274" y="284" font-size="11.5" fill="var(--fig-muted)">提示词变几百上千，</text>
+    <text x="274" y="302" font-size="11.5" fill="var(--fig-ink)">预填充从次要变主要</text>
+    <text x="274" y="322" font-size="11.5" fill="var(--fig-muted)">分块预填充成必需</text>
     <rect x="492" y="242" width="224" height="104" rx="8" fill="var(--fig-surface)" stroke="var(--fig-good)" stroke-width="1.2"/>
     <text x="508" y="264" font-size="12" fill="var(--fig-good)">第 10 章 · 前缀缓存</text>
-    <text x="508" y="284" font-size="11.5" fill="var(--fig-muted)">同一张图反复追问时，</text>
-    <text x="508" y="302" font-size="11.5" fill="var(--fig-good)">收益比纯文本大得多</text>
-    <text x="508" y="322" font-size="11.5" fill="var(--fig-bad)">但「逐字节一致」现在指的是</text>
-    <text x="508" y="340" font-size="11.5" fill="var(--fig-bad)">预处理之后的张量</text>
-
-    <text x="24" y="372" font-size="12" fill="var(--fig-muted)">最后那条是个很容易踩的坑：客户端重新压一次 JPEG、或者缩放参数差一点，命中率就归零——而监控上只看到「命中率是 0」。</text>
+    <text x="508" y="284" font-size="11.5" fill="var(--fig-muted)">同图多轮追问收益巨大</text>
+    <text x="508" y="310" font-size="11.5" fill="var(--fig-bad)">但「一致」指预处理张量</text>
+    <text x="24" y="372" font-size="12" fill="var(--fig-muted)">客户端重新压缩一次 JPEG 或微调缩放参数，前缀缓存命中率就会瞬间归零。</text>
   </svg>
   </div>
   <figcaption>
     <b>图 14-2</b> VLM 的输入膨胀
-    <span class="fig-read">这张图在说：一张图经过编码变成几百个 token，于是第 3 章的显存账、第 9 章的预填充占比、第 10 章的缓存价值全要重算——而缓存命中的"逐字节一致"现在指的是预处理后的张量，不是原图文件。</span>
+    <span class="fig-read">这张图在说：一张图等价几百上千个 token，缓存一致看预处理后张量；且因 prefill 极重，PD 分离在 VLM 上更有吸引力。</span>
   </figcaption>
   </figure>
 
-  <p>那个 94 MB 可以自己验 <a class="mk mk-calc">[算]</a>。用第 12 章算过的那个配置（40 层、8 个 KV 头、头维 128、bf16）：</p>
+  <p>由于视觉输入大幅推高了预填充比重，第 12 章的 <b>PD 分离在 VLM 上比纯文本更有吸引力</b>，且在图 12-7 横轴上工作点明显右移、固定开销被摊薄 <a class="mk mk-judge">[判断]</a>。</p>
 
-  <pre><code>每 token 的 KV = 2 × 40 × 8 × 128 × 2 字节 = 163,840 字节 ≈ 0.16 MB
-一张图 576 token = 0.16 MB × 576 ≈ 94 MB
-一轮对话十张图   ≈ 0.9 GB      ← 仅这一条请求的缓存</code></pre>
+  <h3>流式语音合成（TTS）：延迟预算由物理定，均值达标照样断音</h3>
+  <p>设 75 帧/秒音频编码器，物理硬预算精确锁死在 <code>1000 / 75 = 13.33 ms/帧</code>（比文本 50 ms/字紧近 4 倍） <a class="mk mk-calc">[算]</a>。跑一遍实验 2 立刻看到最残酷的真相——<b>并发拉到 12–14 路时，均值 <code>RTFx = 1.09× / 1.01×</code> 看着还“够快”，但单次尾部抖动已经烧穿缓冲导致听得见的断音</b>：</p>
 
-  <p>对照第 3 章：一张 24 GB 的卡装完权重可能只剩几个 GB 给缓存。<b>按这个算，纯图像对话的并发上限可能只有个位数。</b>这是 VLM 部署和纯文本部署在容量规划上最大的差别，而且它完全可以在部署之前算出来——<b>这正是第 3 章那套方法的用处。</b></p>
-
-  <p>还有一条推论：既然预填充的占比大幅上升，<b>第 12 章的 PD 分离在 VLM 上比在纯文本上更有吸引力</b>（prefill 侧的活变重了，更值得给它配专门的卡）。同时你在图 12-7 横轴上的工作点也往右移——提示词更长了，跨过盈亏点后固定开销被摊薄 <a class="mk mk-judge">[判断]</a>。</p>
-
-  <h2>语音：延迟预算由物理定，不由产品定</h2>
-
-  <p>语音的两端——识别和合成——在推理结构上都还是原型一，但<b>指标体系要重做</b>，因为约束的性质变了。</p>
+  <div class="term">=== [实验 2] 流式语音合成（TTS）硬实时断崖（75 帧/秒 -&gt; 硬预算 13.33 ms/帧） ===
+      并发流数 | 均帧耗时(ms) | 均值 RTFx | 均值 RTF | p99 帧耗时(ms) | 播放断音次数(4秒)
+         1     |     6.91     |   1.93×   |  0.518   |     25.03      |    ✓ 流畅
+         8     |    10.33     |   1.29×   |  0.775   |     32.78      |    ✓ 流畅
+        12     |    12.26     |   1.09×   |  0.920   |     36.93      |  ✕ 卡顿 3 次! (均值 &gt; 1 照样断!)
+        16     |    14.22     |   0.94×   |  1.066   |     41.29      |  ✕ 卡顿 268 次! (全面不可用)</div>
 
   <figure class="fig" id="fig-14-3">
   <div class="fig-scroll">
   <svg viewBox="0 0 740 446" role="img" aria-label="文本流式输出与音频流式输出在延迟约束上的性质差异，文本是平滑退化音频是断崖">
     <text x="24" y="22" font-size="12.5" fill="var(--fig-muted)">同样是「流式输出」，跟不上的后果完全不同。</text>
-
     <rect x="20" y="36" width="700" height="130" rx="9" fill="var(--fig-surface)" stroke="var(--fig-a)" stroke-width="1.3"/>
     <text x="40" y="58" font-size="12.5" fill="var(--fig-a)">文本：慢了就是慢了</text>
     <g font-size="11">
@@ -230,7 +191,6 @@
       <rect x="132" y="70" width="40" height="18" rx="2" fill="var(--fig-a)" opacity="0.45"/>
       <rect x="178" y="70" width="40" height="18" rx="2" fill="var(--fig-a)" opacity="0.45"/>
       <text x="230" y="84" fill="var(--fig-muted)">间隔 50 ms：读起来很顺</text>
-
       <rect x="40" y="96" width="40" height="18" rx="2" fill="var(--fig-warn)" opacity="0.45"/>
       <rect x="110" y="96" width="40" height="18" rx="2" fill="var(--fig-warn)" opacity="0.45"/>
       <rect x="180" y="96" width="40" height="18" rx="2" fill="var(--fig-warn)" opacity="0.45"/>
@@ -246,56 +206,39 @@
       <rect x="136" y="214" width="46" height="18" rx="2" fill="var(--fig-good)" opacity="0.5"/>
       <rect x="184" y="214" width="46" height="18" rx="2" fill="var(--fig-good)" opacity="0.5"/>
       <text x="246" y="228" fill="var(--fig-good)">生成速度 &gt; 播放速度：声音连续</text>
-
       <rect x="40" y="246" width="46" height="18" rx="2" fill="var(--fig-bad)" opacity="0.45"/>
       <rect x="96" y="246" width="46" height="18" rx="2" fill="var(--fig-bad)" opacity="0.45"/>
       <rect x="86" y="246" width="10" height="18" fill="var(--fig-bad)" opacity="0.15" stroke="var(--fig-bad)" stroke-width="0.8" stroke-dasharray="2 2"/>
       <rect x="152" y="246" width="46" height="18" rx="2" fill="var(--fig-bad)" opacity="0.45"/>
       <rect x="142" y="246" width="10" height="18" fill="var(--fig-bad)" opacity="0.15" stroke="var(--fig-bad)" stroke-width="0.8" stroke-dasharray="2 2"/>
-      <text x="246" y="260" fill="var(--fig-bad)">慢一点点：中间出现空洞 —— 听起来是卡顿、断续</text>
+      <text x="246" y="260" fill="var(--fig-bad)">慢一点点：中间出现空洞 —— 卡顿断音</text>
     </g>
-    <text x="40" y="294" font-size="12" fill="var(--fig-ink)">体验是<tspan fill="var(--fig-bad)">断崖式</tspan>的。慢 10% 不是「体验差 10%」，是直接不可用。</text>
-    <text x="40" y="316" font-size="12" fill="var(--fig-muted)">所以这里的逐帧预算<tspan fill="var(--fig-ink)">不是目标，是硬约束</tspan>——它由音频的帧率决定，和产品偏好无关。</text>
-
+    <text x="40" y="294" font-size="12" fill="var(--fig-ink)">体验是<tspan fill="var(--fig-bad)">断崖式</tspan>的。慢 10% 直接不可用，没有膝点可谈。</text>
+    <text x="40" y="316" font-size="12" fill="var(--fig-muted)">逐帧预算是物理硬约束，必须按尾部留足余量。</text>
     <line x1="24" y1="352" x2="716" y2="352" stroke="var(--fig-line)" stroke-width="1"/>
-    <text x="24" y="374" font-size="12.5" fill="var(--fig-ink)">这就是语音服务的指标要重做的原因：它需要一个「生成速度 ÷ 播放速度」的比值指标，业内叫 <tspan fill="var(--fig-good)">RTFx</tspan>，要求 <tspan fill="var(--fig-good)">&gt; 1</tspan>。</text>
-    <text x="24" y="394" font-size="12" fill="var(--fig-c)">当心：模型卡上写的 RTF 是它的倒数（处理耗时 ÷ 音频时长），要求 &lt; 1。</text>
-    <text x="24" y="412" font-size="12" fill="var(--fig-c)">RTF = 0.15 就是 RTFx ≈ 6.7× —— 是快 6.7 倍，不是慢。</text>
-    <text x="24" y="434" font-size="12" fill="var(--fig-muted)">而这个比值必须留足余量——只盯均值一定会在尾部出事，因为尾部的每一次掉队都直接听得见。</text>
+    <text x="24" y="374" font-size="12.5" fill="var(--fig-ink)">比值指标 <tspan fill="var(--fig-good)">RTFx = 生成时长 ÷ 耗时 &gt; 1</tspan>；模型卡上的 <tspan fill="var(--fig-c)">RTF = 1 / RTFx &lt; 1</tspan>（方向相反！）。</text>
+    <text x="24" y="400" font-size="12" fill="var(--fig-c)">例：RTF = 0.15 即 RTFx ≈ 6.7×（快 6.7 倍，不是慢）。</text>
   </svg>
   </div>
   <figcaption>
     <b>图 14-3</b> 文本与音频的延迟约束性质不同
-    <span class="fig-read">这张图在说：文本流式慢了是连续退化，所以 SLO 可以谈；音频流式慢了是断崖——出现空洞就直接不可用，所以逐帧预算是物理硬约束，而且必须按尾部而不是均值来留余量。</span>
+    <span class="fig-read">这张图在说：文本是平滑退化，音频是断崖——且语音识别（ASR）因流式不断修正已出字，真正该量的是「首个稳定结果的延迟」而非首字延迟。</span>
   </figcaption>
   </figure>
 
-  <p>把这件事变成数字。设某编解码器以每秒 75 帧表示音频（每帧一个 token），那么<b>每生成一秒的声音需要 75 个 token</b>。要让播放不断，就必须持续满足 <a class="mk mk-calc">[算]</a>：</p>
-
-  <pre><code>每 token 间隔 &lt; 1000 ms / 75 ≈ 13.3 ms       ← 持续满足，不是平均满足
-
-对照纯文本聊天：50 ms 的逐字间隔已经相当顺畅。
-所以音频的逐帧预算紧了约 4 倍，而且是硬下限。</code></pre>
-
-  <p>这条约束一路传导下去，后果都在前面章节里 <a class="mk mk-calc">[算]</a>：</p>
-
-  <ul>
-    <li>逐帧预算紧 → 按第 9 章，批不能开太大 → 单卡能同时服务的流数少</li>
-    <li>单卡流数少 → 按第 13 章的成本式子，<b>每分钟音频的成本显著高于同等算力下的文本</b></li>
-    <li>而且因为是硬约束，<b>第 13 章那条 SLO–成本曲线在语音上没有「膝点可谈」</b>——左边那一段是悬崖，你只能站在悬崖右边</li>
-  </ul>
-
-  <p>识别端还多一个专属的取舍：<b>等多久才出结果。</b>等的音频越长，上下文越完整、准确率越高，但延迟也越大；而且流式识别会不断修正已经吐出的字，<b>于是"首字延迟"这个指标变得含义模糊</b>——第一个字出来得早，但它可能过两秒就被改掉了。所以识别端需要的是「首个<b>稳定</b>结果的延迟」，而不是首字延迟 <a class="mk mk-judge">[判断]</a>。</p>
-
-  <p class="basis-note">上面这几条都是从前面章节推的，推导过程写在旁边。但<b>具体的帧率、可接受的修正窗口、实际能跑多少路并发，都要查你用的那个模型和实测</b>——我没有一手数据可引。</p>
+  <p>语音识别（ASR）流式解码还会不断改写刚吐出的字，因此识别端真正该量的是「首个<b>稳定</b>结果的延迟」，而不是传统首字延迟 <a class="mk mk-judge">[判断]</a>。</p>
 </section>
 
+<!-- ══ ④ 扩散模型步数旋钮与全模态总表 ══ -->
 <section class="s-tradeoff" id="s-tradeoff">
-  <h2>扩散模型：唯一能线性买延迟的地方</h2>
+  <h2>扩散模型：唯一能连续线性买延迟的旋钮（但不过原点）</h2>
 
-  <p>回到原型二。它有一个前面十三章都没出现过的性质：<b>步数是一个可以连续调的旋钮。</b></p>
+  <p>文本模型不能“今天只走一半步数”，但迭代去噪可以。只是别掉进直线陷阱：<code>总时间 = 文本编码 + 步数 × 每步时间 + VAE 解码</code> <a class="mk mk-calc">[算]</a>，实验 3 算清了非过原点常数项与动态降质的真实回报：</p>
 
-  <p>文本模型里你没有这个旋钮。要生成 200 个 token 就得走 200 步，<b>你不能决定"今天只走 120 步"</b>——那会得到一个截断的答案。而迭代去噪的步数少了只是质量低一点，内容还是完整的。</p>
+  <div class="term">  [非过原点延迟模型] T = 常数项(文本编码+VAE 300ms) + Steps × 50ms
+    50 步 -&gt; 2800 ms (0.64×, 过度采样浪费区)  |  30 步 -&gt; 1800 ms (1.00× 基线)
+    15 步 -&gt; 1050 ms (省 41.7%，不到 50%!)    |  12 步 -&gt;  900 ms (高峰降质吞吐 ↑ 2.00×)
+     4 步 -&gt;  500 ms (常数项已反客为主占 60.0%!)</div>
 
   <figure class="fig" id="fig-14-4">
   <div class="fig-scroll">
@@ -305,7 +248,6 @@
       <line x1="90" y1="276" x2="90" y2="34" stroke="var(--fig-ink)" stroke-width="1.4"/>
       <text x="370" y="308" text-anchor="middle" font-size="12.5" fill="var(--fig-ink)">去噪步数</text>
       <text x="26" y="150" font-size="12.5" fill="var(--fig-ink)">质量</text>
-
       <text x="90" y="294" text-anchor="middle" font-size="12" fill="var(--fig-muted)">1</text>
       <text x="160" y="294" text-anchor="middle" font-size="12" fill="var(--fig-muted)">4</text>
       <text x="230" y="294" text-anchor="middle" font-size="12" fill="var(--fig-muted)">8</text>
@@ -313,76 +255,43 @@
       <text x="440" y="294" text-anchor="middle" font-size="12" fill="var(--fig-muted)">30</text>
       <text x="580" y="294" text-anchor="middle" font-size="12" fill="var(--fig-muted)">50</text>
     </g>
-
-    <path d="M90 258 L160 196 L230 130 L300 86 L370 66 L440 56 L510 50 L580 48 L640 47"
-          fill="none" stroke="var(--fig-a)" stroke-width="2.4"/>
+    <path d="M90 258 L160 196 L230 130 L300 86 L370 66 L440 56 L510 50 L580 48 L640 47" fill="none" stroke="var(--fig-a)" stroke-width="2.4"/>
     <text x="455" y="40" font-size="12" fill="var(--fig-a)">基础模型：质量很快饱和</text>
-
-    <path d="M90 140 L160 72 L230 56 L300 50 L370 48 L440 47 L510 46 L580 46 L640 46"
-          fill="none" stroke="var(--fig-good)" stroke-width="2.4" stroke-dasharray="7 4"/>
+    <path d="M90 140 L160 72 L230 56 L300 50 L370 48 L440 47 L510 46 L580 46 L640 46" fill="none" stroke="var(--fig-good)" stroke-width="2.4" stroke-dasharray="7 4"/>
     <text x="200" y="44" font-size="12" fill="var(--fig-good)">蒸馏 / 少步模型：整条曲线左移</text>
-
-    <path d="M90 272 L160 258 L230 240 L300 204 L370 168 L440 132 L510 96 L580 60 L640 32"
-          fill="none" stroke="var(--fig-bad)" stroke-width="1.8" stroke-dasharray="3 3"/>
+    <path d="M90 272 L160 258 L230 240 L300 204 L370 168 L440 132 L510 96 L580 60 L640 32" fill="none" stroke="var(--fig-bad)" stroke-width="1.8" stroke-dasharray="3 3"/>
     <text x="660" y="26" font-size="12" fill="var(--fig-bad)">延迟</text>
     <text x="660" y="42" font-size="12" fill="var(--fig-muted)">线性 + 常数项</text>
-
     <circle cx="300" cy="86" r="6" fill="var(--fig-warn)" stroke="var(--fig-surface)" stroke-width="1.4"/>
-    <text x="312" y="92" font-size="12" fill="var(--fig-warn)">甜区：质量已到九成，延迟只付三成</text>
-
+    <text x="312" y="92" font-size="12" fill="var(--fig-warn)">甜区：质量九成，延迟三成</text>
     <rect x="440" y="34" width="210" height="130" fill="var(--fig-line)" opacity="0.07"/>
     <text x="450" y="196" font-size="12" fill="var(--fig-muted)">这一带：质量几乎不涨，</text>
-    <text x="450" y="214" font-size="12" fill="var(--fig-muted)">延迟一直在涨 ——</text>
-    <text x="450" y="232" font-size="12" fill="var(--fig-bad)">默认配置常常就在这里</text>
-
+    <text x="450" y="214" font-size="12" fill="var(--fig-bad)">默认配置常常就在这里</text>
     <line x1="24" y1="330" x2="716" y2="330" stroke="var(--fig-line)" stroke-width="1"/>
-    <text x="24" y="352" font-size="12" fill="var(--fig-muted)">两轴的形状（质量先陡后平、延迟随步数线性增长）是结构决定的；但延迟那条<tspan fill="var(--fig-ink)">不过原点</tspan>——文本编码和 VAE 解码是与步数无关的常数项。</text>
+    <text x="24" y="352" font-size="12" fill="var(--fig-muted)">延迟直线不过原点：步数越少，文本编码与 VAE 解码的常数项占比越大。</text>
   </svg>
   </div>
   <figcaption>
     <b>图 14-4</b> 步数 → 质量，与线性增长的延迟
-    <span class="fig-read">这张图在说：质量随步数快速饱和而延迟随步数线性增长，所以甜区在膝点左侧——而默认配置常常落在右边那片"质量不涨延迟照涨"的区域，这是扩散服务里最容易拿到的一笔收益。<b>注意延迟那条线不过原点</b>：步数降到很低时，VAE 解码那段常数项会成为主导，收益开始打折。</span>
+    <span class="fig-read">这张图在说：降步数是最容易拿的收益，但降到 4–8 步时常数项成主导；且高峰期可动态降步数换吞吐。</span>
   </figcaption>
   </figure>
 
-  <p>延迟随步数线性增长这一点是结构决定的，可以放心用 <a class="mk mk-calc">[算]</a>：每步时间与步数无关（每步做的事完全一样）。<b>但完整的式子不过原点</b>：</p>
-
-  <div class="calc">
-    总时间 = <b>文本编码</b> ＋ 步数 × 每步时间 ＋ <b>VAE 解码</b> <a class="mk mk-calc">[算]</a><br>
-    <span>首尾两项<b>与步数无关</b>，各跑一次</span>
-  </div>
-
-  <p><b>所以「砍一半步数就是砍一半延迟」只在常数项可忽略时才成立。</b>
-  设每步 50 ms、常数项合计 300 ms：30 步是 1.8 s，15 步是 1.05 s——<b>省下的是 42%，不是 50%</b>；
-  再砍到 8 步是 0.7 s，相对 15 步只省了 33%。<b>步数越少，常数项占比越大</b>，
-  而那恰恰是你最想降步数的那一头。<b>降步数之前先把这两段单独计时</b>，否则你会按一条过原点的直线去估收益，然后发现差了一截。</p>
-
-  <p>还有一个常被漏掉的因子：<b>无分类器引导（CFG）</b>。开了 CFG 的话，每一步要跑两遍去噪网络（有条件 + 无条件），
-  <b>每步时间直接翻倍</b>——除非实现把这两遍拼进同一个批。它不改变「随步数线性」这个形状，但会把斜率乘 2 <a class="mk mk-judge">[判断]</a>。</p>
-
-  <p>即便如此，这个旋钮在整份教程里仍是独一份——文本那边任何优化都要先问一句「它在屋顶线哪一边」。</p>
-
-  <p>这给了扩散服务一个文本服务做梦都想要的能力：<b>按负载动态降质。</b>流量高峰时把步数从 30 降到 12，<b>吞吐涨不到 2.5 倍</b>（去噪那部分确实少了 60%，但文本编码和 VAE 解码这两段常数项一点没少）——按前面那组数算大约 <b>1.9 倍</b>，用户看到的是略差一点的图而不是排队十秒 <a class="mk mk-judge">[判断]</a>。对照第 13 章——那一章的降级方案选项都很痛（限流、换小模型、砍输出长度），而这里有一个连续、细粒度、随时可调的旋钮。</p>
+  <p>另有两个工程要点：一是开了<b>无分类器引导（CFG）</b>每步要跑有条件+无条件两遍，除非实现把两遍拼进同一批，否则每步斜率直接乘 2 <a class="mk mk-judge">[判断]</a>；二是高峰期把步数从 30 动态降到 12，让用户拿到略差一点的图而非排队十秒，是扩散服务独有的连续降级武器 <a class="mk mk-judge">[判断]</a>。</p>
 
   <aside class="decision">
     <h3>迭代去噪服务的检查顺序</h3>
     <ol>
-      <li><b>先测步数—质量曲线，用你自己的评价标准。</b>默认步数常常远在饱和区右侧，这往往是最大的一笔收益，而且不需要改任何代码 <a class="mk mk-judge">[判断]</a></li>
-      <li><b>看有没有少步/蒸馏版本。</b>它把整条曲线左移，收益比调参大得多</li>
-      <li><b>别指望<em>仅权重</em>量化提速。</b>这是计算受限的工作点，W4A16 这类只压权重的做法省的是显存（于是能开更大批、能上更大模型），<b>算力一点没变，所以不换速度</b>。<b>但 FP8 / W8A8 是另一回事</b>：激活也降到 8 位、走低精度矩阵单元，<b>算力本身大约翻倍</b>，在计算受限的工作点上这是真提速。<b>看清楚是哪一种再下结论</b>（同一个区分见第 8 章和附录 B 第 7 条）</li>
-      <li><b>静态批就够。</b>步数固定意味着同批请求同时完成，连续批处理那套机制在这里价值很低</li>
-      <li><b>把步数做成可按负载调整的运行时参数</b>，而不是启动配置——这是这类服务独有的降级手段，不用白不用</li>
-      <li><b>分辨率是第二个旋钮</b>，而且它对每步时间的影响通常是超线性的（注意力在空间维度上）。先调步数，再调分辨率 <a class="mk mk-judge">[判断]</a></li>
+      <li>先测步数—质量曲线：默认步数常落在饱和区右侧，零改代码拿最大收益 <a class="mk mk-judge">[判断]</a>；再查蒸馏/少步模型。</li>
+      <li>别指望 <b>W4A16 仅权重量化</b>提速（只省显存），要加速算力受限区请用原生 <b>FP8 / W8A8</b>。</li>
+      <li>静态批就够；把步数做成可随负载调整的运行时参数；分辨率对每步是超线性影响，先调步数再调分辨率 <a class="mk mk-judge">[判断]</a>。</li>
     </ol>
   </aside>
-
-  <h2>一张总表</h2>
 
   <figure class="fig" id="fig-14-5">
   <div class="fig-scroll">
   <svg viewBox="0 0 740 340" role="img" aria-label="各模态在各阶段的瓶颈类型，以及前面各章的优化手段分别还适用于哪些">
     <text x="24" y="22" font-size="12.5" fill="var(--fig-muted)">竖着看：这个模态的瓶颈在哪。横着看：前面哪些章的工具还能用。</text>
-
     <g font-size="11">
       <text x="28" y="52" fill="var(--fig-muted)">模态 / 阶段</text>
       <text x="168" y="52" fill="var(--fig-muted)">瓶颈</text>
@@ -393,192 +302,90 @@
       <text x="598" y="52" fill="var(--fig-muted)">PD分离(12)</text>
     </g>
     <line x1="24" y1="60" x2="716" y2="60" stroke="var(--fig-line)" stroke-width="1"/>
-
     <g font-size="11">
       <rect x="24" y="66" width="692" height="30" fill="var(--fig-a)" opacity="0.07"/>
-      <text x="28" y="86" fill="var(--fig-ink)">文本 · prefill</text>
-      <text x="168" y="86" fill="var(--fig-c)">算力</text>
-      <text x="282" y="86" fill="var(--fig-warn)">部分</text>
-      <text x="358" y="86" fill="var(--fig-good)">有用</text>
-      <text x="442" y="86" fill="var(--fig-good)">有用</text>
-      <text x="522" y="86" fill="var(--fig-muted)">不适用</text>
-      <text x="598" y="86" fill="var(--fig-good)">有用</text>
-
+      <text x="28" y="86" fill="var(--fig-ink)">文本 · prefill</text><text x="168" y="86" fill="var(--fig-c)">算力</text><text x="282" y="86" fill="var(--fig-warn)">部分</text><text x="358" y="86" fill="var(--fig-good)">有用</text><text x="442" y="86" fill="var(--fig-good)">有用</text><text x="522" y="86" fill="var(--fig-muted)">不适用</text><text x="598" y="86" fill="var(--fig-good)">有用</text>
       <rect x="24" y="100" width="692" height="30" fill="var(--fig-a)" opacity="0.07"/>
-      <text x="28" y="120" fill="var(--fig-ink)">文本 · decode</text>
-      <text x="168" y="120" fill="var(--fig-b)">带宽</text>
-      <text x="282" y="120" fill="var(--fig-good)">有用</text>
-      <text x="358" y="120" fill="var(--fig-good)">有用</text>
-      <text x="442" y="120" fill="var(--fig-good)">有用</text>
-      <text x="522" y="120" fill="var(--fig-good)">有用</text>
-      <text x="598" y="120" fill="var(--fig-good)">有用</text>
-
+      <text x="28" y="120" fill="var(--fig-ink)">文本 · decode</text><text x="168" y="120" fill="var(--fig-b)">带宽</text><text x="282" y="120" fill="var(--fig-good)">有用</text><text x="358" y="120" fill="var(--fig-good)">有用</text><text x="442" y="120" fill="var(--fig-good)">有用</text><text x="522" y="120" fill="var(--fig-good)">有用</text><text x="598" y="120" fill="var(--fig-good)">有用</text>
       <rect x="24" y="134" width="692" height="30" fill="var(--fig-c)" opacity="0.07"/>
-      <text x="28" y="154" fill="var(--fig-ink)">VLM · 图像编码</text>
-      <text x="168" y="154" fill="var(--fig-c)">算力</text>
-      <text x="282" y="154" fill="var(--fig-warn)">部分</text>
-      <text x="358" y="154" fill="var(--fig-warn)">部分</text>
-      <text x="442" y="154" fill="var(--fig-good)">很有用</text>
-      <text x="522" y="154" fill="var(--fig-muted)">不适用</text>
-      <text x="598" y="154" fill="var(--fig-good)">更有用</text>
-
+      <text x="28" y="154" fill="var(--fig-ink)">VLM · 图像编码</text><text x="168" y="154" fill="var(--fig-c)">算力</text><text x="282" y="154" fill="var(--fig-warn)">部分</text><text x="358" y="154" fill="var(--fig-warn)">部分</text><text x="442" y="154" fill="var(--fig-good)">很有用</text><text x="522" y="154" fill="var(--fig-muted)">不适用</text><text x="598" y="154" fill="var(--fig-good)">更有用</text>
       <rect x="24" y="168" width="692" height="30" fill="var(--fig-c)" opacity="0.07"/>
-      <text x="28" y="188" fill="var(--fig-ink)">VLM · 文字输出</text>
-      <text x="168" y="188" fill="var(--fig-b)">带宽 + 容量</text>
-      <text x="282" y="188" fill="var(--fig-good)">有用</text>
-      <text x="358" y="188" fill="var(--fig-good)">有用</text>
-      <text x="442" y="188" fill="var(--fig-good)">有用</text>
-      <text x="522" y="188" fill="var(--fig-good)">有用</text>
-      <text x="598" y="188" fill="var(--fig-good)">有用</text>
-
+      <text x="28" y="188" fill="var(--fig-ink)">VLM · 文字输出</text><text x="168" y="188" fill="var(--fig-b)">带宽 + 容量</text><text x="282" y="188" fill="var(--fig-good)">有用</text><text x="358" y="188" fill="var(--fig-good)">有用</text><text x="442" y="188" fill="var(--fig-good)">有用</text><text x="522" y="188" fill="var(--fig-good)">有用</text><text x="598" y="188" fill="var(--fig-good)">有用</text>
       <rect x="24" y="202" width="692" height="30" fill="var(--fig-good)" opacity="0.07"/>
-      <text x="28" y="222" fill="var(--fig-ink)">语音识别</text>
-      <text x="168" y="222" fill="var(--fig-c)">算力（编码端）</text>
-      <text x="282" y="222" fill="var(--fig-warn)">部分</text>
-      <text x="358" y="222" fill="var(--fig-good)">有用</text>
-      <text x="442" y="222" fill="var(--fig-muted)">弱</text>
-      <text x="522" y="222" fill="var(--fig-warn)">看结构</text>
-      <text x="598" y="222" fill="var(--fig-warn)">看结构</text>
-
+      <text x="28" y="222" fill="var(--fig-ink)">语音识别</text><text x="168" y="222" fill="var(--fig-c)">算力（编码端）</text><text x="282" y="222" fill="var(--fig-warn)">部分</text><text x="358" y="222" fill="var(--fig-good)">有用</text><text x="442" y="222" fill="var(--fig-muted)">弱</text><text x="522" y="222" fill="var(--fig-warn)">看结构</text><text x="598" y="222" fill="var(--fig-warn)">看结构</text>
       <rect x="24" y="236" width="692" height="30" fill="var(--fig-good)" opacity="0.07"/>
-      <text x="28" y="256" fill="var(--fig-ink)">语音合成</text>
-      <text x="168" y="256" fill="var(--fig-b)">带宽 + 硬延迟</text>
-      <text x="282" y="256" fill="var(--fig-good)">有用</text>
-      <text x="358" y="256" fill="var(--fig-warn)">受限于预算</text>
-      <text x="442" y="256" fill="var(--fig-muted)">弱</text>
-      <text x="522" y="256" fill="var(--fig-good)">有用</text>
-      <text x="598" y="256" fill="var(--fig-muted)">弱</text>
-
+      <text x="28" y="256" fill="var(--fig-ink)">语音合成</text><text x="168" y="256" fill="var(--fig-b)">带宽 + 硬延迟</text><text x="282" y="256" fill="var(--fig-good)">有用</text><text x="358" y="256" fill="var(--fig-warn)">受限于预算</text><text x="442" y="256" fill="var(--fig-muted)">弱</text><text x="522" y="256" fill="var(--fig-good)">有用</text><text x="598" y="256" fill="var(--fig-muted)">弱</text>
       <rect x="24" y="270" width="692" height="30" fill="var(--fig-bad)" opacity="0.07"/>
-      <text x="28" y="290" fill="var(--fig-ink)">图像 / 视频生成</text>
-      <text x="168" y="290" fill="var(--fig-c)">算力（批 1 起）</text>
-      <text x="282" y="290" fill="var(--fig-muted)">只省显存</text>
-      <text x="358" y="290" fill="var(--fig-muted)">价值很低</text>
-      <text x="442" y="290" fill="var(--fig-muted)">不适用</text>
-      <text x="522" y="290" fill="var(--fig-muted)">不适用</text>
-      <text x="598" y="290" fill="var(--fig-muted)">不适用</text>
+      <text x="28" y="290" fill="var(--fig-ink)">图像 / 视频生成</text><text x="168" y="290" fill="var(--fig-c)">算力（批 1 起）</text><text x="282" y="290" fill="var(--fig-muted)">只省显存</text><text x="358" y="290" fill="var(--fig-muted)">价值很低</text><text x="442" y="290" fill="var(--fig-muted)">不适用</text><text x="522" y="290" fill="var(--fig-muted)">不适用</text><text x="598" y="290" fill="var(--fig-muted)">不适用</text>
     </g>
-
     <line x1="24" y1="306" x2="716" y2="306" stroke="var(--fig-line)" stroke-width="1"/>
-    <text x="24" y="328" font-size="12" fill="var(--fig-muted)">最后一行几乎全灰——它换一套工具（步数、蒸馏、分辨率）。<tspan fill="var(--fig-ink)">但它和前面各行用的是同一个判断方法</tspan>：先定瓶颈，再看哪些交易成立。</text>
+    <text x="24" y="328" font-size="12" fill="var(--fig-muted)">最后一行换了工具，但判断方法完全相同：先定瓶颈，再看哪些交易成立。</text>
   </svg>
   </div>
   <figcaption>
     <b>图 14-5</b> 各模态的瓶颈与工具适用性
-    <span class="fig-read">这张图在说：工具能不能用，取决于那一格的瓶颈是算力还是带宽——所以图像生成那一行几乎全灰（它从批 1 就是计算受限），但判断方法和文本完全一样：先定瓶颈，再看交易成立不成立。</span>
+    <span class="fig-read">这张图在说：按结构而非模态标签判断瓶颈，决定老工具能否迁移。</span>
   </figcaption>
   </figure>
 
-  <p class="basis-note">这张表的每一格都是按本章和前面各章的机制推的，推理链条写在正文里。<b>但它没有实测背书</b>，而且各模态的模型结构差异很大（比如有些语音识别模型根本不是自回归的）。<b>把它当作「该去验证什么」的清单，不要当作结论。</b><a class="mk mk-judge">[判断]</a></p>
+  <p class="basis-note">图 14-5 由机制推导而成、无一手实测背书——请把它当作「该去验证什么」的检查清单，不要当成绝对结论 <a class="mk mk-judge">[判断]</a>。</p>
 </section>
 
+<!-- ══ ⑤ 边界：永远不会过时的五步法 ══ -->
 <section class="s-limits" id="s-limits">
-  <h2>这一章本身的边界</h2>
-
-  <p>按本教程的规矩，这一节该讲"本章的技术什么时候是错的"。但这一章的情况特殊，<b>所以这一节讲的是「本章本身在哪些地方不可靠」</b>。</p>
-
-  <h3>一、模型结构的差异比模态的差异大</h3>
-
-  <p>本章按"模态"组织，这是为了好讲，但<b>它不是正确的分类方式</b>。真正决定工程性质的是结构：</p>
-
+  <h2>本章边界，以及全书最想留给你的五步法</h2>
   <ul>
-    <li>有些语音识别模型是自回归的，有些不是（非自回归的那些整条推理路径都不一样）</li>
-    <li>有些语音合成走离散 token（原型一），有些走连续波形的迭代生成（原型二）</li>
-    <li>有些新出的文本模型走迭代去噪路线——<b>那么它该用原型二的那套结论，哪怕它输出的是文字</b></li>
+    <li><b>结构差异大于模态差异</b>：扩散文本模型走原型二，非自回归 ASR 路径全变——拿到新模型先问「每步搬多少、算多少，步数谁定」。</li>
+    <li><b>本章无一手实测数据</b>：具体视觉 token 数、音频帧率、蒸馏步数饱和点一律以目标模型的模型卡和本机实测为准。</li>
+    <li><b>前面十三章的方法论纹丝不动</b>：① 算清搬运与计算定出算术强度 → ② 对照硬件拐点判瓶颈 → ③ 算清显存账定并发上限 → ④ 按用户体感定指标与硬约束 → ⑤ 每个优化先问前提成不成立。技术年年换代，这五步永远不会过时。</li>
   </ul>
-
-  <p>所以拿到一个新模型，<b>不要问「它是什么模态」，要问「它每一步在搬多少、算多少，步数谁定」</b>。这两个问题的答案决定一切，而它们和模态标签只是弱相关。</p>
-
-  <h3>二、本章没有一手实测，也没有一手文献</h3>
-
-  <p>本章开头的依据块已经写明了。具体说，下面这些我<b>给不出可核查的来源</b>：</p>
-
-  <ul>
-    <li>各类模型的实际 token 膨胀倍数（图 14-2 那个 576 是从给定的分辨率和图块大小算出来的，但<b>真实模型的配置和后处理可能完全不同</b>）</li>
-    <li>音频编解码器的典型帧率（13.3 ms 那个数依赖我假设的 75 帧/秒）</li>
-    <li>扩散模型的质量饱和点在哪、蒸馏能左移多少</li>
-    <li>图 14-5 整张表</li>
-  </ul>
-
-  <p><b>这些都该去查一手资料。</b>要做这个方向的工程决策，正确的做法是：用本章的框架确定<b>该量什么</b>，然后去模型卡、官方文档和你自己的机器上把那些数量出来。本章提供的是问题清单，不是答案。</p>
-
-  <h3>三、前面十三章的方法仍然成立</h3>
-
-  <p>这一条是好消息，也是本章最想留下的东西。虽然具体结论要换，<b>方法完全没变</b>：</p>
-
-  <ol>
-    <li>算清这一步搬多少字节、做多少次运算 → 定出算术强度（第 2 章）</li>
-    <li>和硬件的 ops:byte 比一下 → 知道是算力受限还是带宽受限（第 2 章）</li>
-    <li>算显存账 → 知道并发上限（第 3 章）</li>
-    <li>按用户真正感受到的东西定指标 → 知道该优化哪一头（第 4 章）</li>
-    <li>每个优化手段先问「它依赖哪个前提」→ 知道它能不能迁移（本章）</li>
-  </ol>
-
-  <p>整个教程真正想教的是这五步，<b>而不是任何一个具体技术的结论</b>。技术每年都在换，这五步不会。</p>
 </section>
 
+<!-- ══ ⑥ 动手实验：语音助手全链路设计 + RTFx 验证 ══ -->
 <section class="s-lab" id="s-lab">
-  <h2>动手：给一个语音服务设计指标体系</h2>
+  <h2>动手：CPU 多模态定量校验 + 语音助手指标设计</h2>
   <div class="lab-meta">
-    <span class="plat">纯算轨本地即可 · 有卡轨任意单卡</span><span>约 1.5 小时</span>
+    <span class="plat">纯 CPU 校验与指标设计（主轨）+ 任意单卡 TTS 验证（约 1.5 小时）</span>
   </div>
-  <p>动手前先过一遍 <a href="E-cloud-setup.html">附录 E · 云环境搭建</a>——如果你要做下面的「有卡轨」，选卡和参数核对状态都在那里。</p>
-
-  <p>这一章的动手环节<b>主轨是设计，不是调参</b>——因为按上一节说的，本章的数字不够硬，但它的<b>框架</b>是可用的，而设计指标体系正好只用框架。</p>
+  <p>上卡前先看 <a href="E-cloud-setup.html">附录 E · 云环境搭建</a>。</p>
 
   <div class="track">
-    <h3>纯算轨 <em>主轨</em></h3>
-    <p>场景：一个实时语音助手。用户说话 → 识别 → 大模型回答 → 合成语音播出。<b>给这条链路设计一套指标。</b>要求：</p>
+    <h3>① 纯 CPU 定量实验与设计主轨 <em>立刻可跑</em></h3>
+    <pre><code class="lang-bash">python tutorial/labs/ch14_multimodal_roofline.py</code></pre>
+    <p>接着完成全书收官设计题——给一条「用户说话 → ASR → LLM → 流式 TTS」语音助手设计完整指标体系：</p>
     <ol>
-      <li><b>列出用户真正感受到的那几个量</b>，最多三个。提示：用户感受不到「识别准确率」和「TPOT」，他感受到的是别的东西</li>
-      <li><b>把每个用户量分解到链路的各段上</b>（参考第 13 章图 13-1 的做法）。哪一段吃掉多少预算？</li>
-      <li><b>标出哪些是硬约束、哪些可以谈。</b>按本章图 14-3——合成端的逐帧预算是硬的，别的呢？</li>
-      <li><b>给出每一段的埋点清单</b>，并指出哪些段在默认监控里是看不到的</li>
-      <li><b>设计降级路径。</b>预算吃紧时先牺牲哪一段？提示：三段模型里有一段可以换小模型而用户最不容易察觉 <a class="mk mk-judge">[判断]</a></li>
-      <li><b>算一笔账</b>：按第 13 章的式子，这个服务的成本单位该是什么？（「每百万 token」在这里合适吗？）</li>
+      <li>列出最多三个用户真正感知的端到端指标，并拆解各段耗时预算与隐藏排队埋点。</li>
+      <li>标清哪些是物理硬约束（如 TTS 逐帧 <code>RTFx &gt; 1</code>）、哪些可与产品谈判；设计预算吃紧时的降级路径（三段模型里有一段换小模型用户最不易察觉 <a class="mk mk-judge">[判断]</a>）。</li>
+      <li>重选成本计价单位：每百万 token 在语音助手里还合适吗？（换算成“每分钟有效通话成本”！）</li>
     </ol>
-    <p>第 6 项值得多想一会儿。<b>成本单位选错，后面所有优化都在优化错的东西。</b></p>
   </div>
 
   <div class="track">
-    <h3>有卡轨 <em>验证第 3 项</em></h3>
-    <p>如果你能跑一个语音合成模型，验证那条硬约束是真的硬：</p>
-    <ol>
-      <li>测出单路流式合成时，每秒能产出多少帧音频（或多少秒的声音）。<b>没有现成命令可抄</b>，因为不同 TTS 栈的接口差别很大；下面这段是最小骨架，把 <code>synth_stream</code> 换成你那套的流式接口即可：
-        <pre><code>import time
+    <h3>② 有卡轨（流式 TTS <code>RTFx</code> 实测骨架） <em>用耳朵验收断音</em></h3>
+    <pre><code class="lang-python">import time
 t0 = time.perf_counter(); audio_s = 0.0
-for chunk in synth_stream(text):          # ← 换成你的流式合成接口
+for chunk in synth_stream(text):          # ← 换成你的流式 TTS 接口
     audio_s += len(chunk) / sample_rate   # 这一块代表多少秒的声音
     el = time.perf_counter() - t0
     print(f"已合成 {audio_s:.2f}s 音频，耗时 {el:.2f}s，RTFx={audio_s/el:.2f}")
-# RTFx &gt; 1 才跟得上播放；注意看的是**全程最小值**，不是最后那个平均值</code></pre></li>
-      <li>算出"生成速度 ÷ 播放速度"的比值，也就是 <b>RTFx</b>。<b>它必须大于 1，而且要有余量</b></li>
-      <li>逐步增加并发路数，找到这个比值跌到 1 的那个点</li>
-      <li>在那个点之前和之后各录一段输出<b>听一听</b>——这是整个教程里唯一一个用耳朵做的验证点</li>
-    </ol>
+# RTFx &gt; 1 才跟得上播放；务必盯全程最小值而非均值！</code></pre>
   </div>
 
-  <p class="verify"><b>验证点：</b>第三步那个「比值跌到 1」的并发数，就是单卡能服务的流数上限，<b>而且它应该明显小于同一张卡能服务的文本流数</b>。把两个数都量出来，比一下倍数。<b>预期现象</b>：倍数差距应该和"逐帧预算的紧度差距"同一个量级——如果音频的预算紧 4 倍，流数上限小 3–5 倍是合理的。<b>如果实测差距远大于这个</b>，说明瓶颈不在你以为的地方（可能是声码器那一段在 CPU 上，或者批处理根本没生效），值得去查。<b>如果你没有卡</b>：第 1–2 步可以用模型卡上公布的实时率做纯算，结论一样成立——<b>但先把口径换过来</b>。模型卡上的 <b>RTF</b>（Real-Time Factor）是「处理耗时 ÷ 音频时长」，<b>越小越快，要求 &lt; 1</b>；本章第 2 步要的 <b>RTFx</b> 是它的倒数，<b>越大越快，要求 &gt; 1</b>。看到 <code>RTF = 0.15</code> 要换成 <code>RTFx = 1 / 0.15 ≈ 6.7×</code> 再往下算——<b>直接把 0.15 当成第 2 步那个比值，会得出「慢 6.7 倍、根本不可用」，而它其实是快 6.7 倍。</b>这两个名字只差一个字母、方向相反，是这一节最容易栽的地方。</p>
+  <p class="verify"><b>验证点：</b>逐步加并发直到 <code>RTFx</code> 跌破 1（或缓冲击穿断音），对比单卡文本流数上限与语音流数上限（逐帧预算紧 4 倍，流数上限缩小 3–5 倍属合理量级）。无卡时用模型卡 <code>RTF</code> 换算 <b><code>RTFx = 1 / RTF</code></b>（务必别把 <code>RTF = 0.15</code> 方向搞反！）。</p>
 </section>
 
+<!-- ══ ⑦ 延伸资料 ══ -->
 <section class="s-source" id="s-source">
   <h2>想深入的话</h2>
-  <p><b>先说清楚：这一章的本地资料是空的。</b>下面前两条是本地能找到的全部，剩下的是「该去哪里找」而不是「这里有」。</p>
   <ul>
-    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fgetting-started%2Fchoosing-the-right-model.md">Handbook · 选模型</a>
-      <span class="why">本地资料里唯一列出 VLM、图像生成、语音合成这些类别的地方。只到分类层面，没有工程内容——但可以用来对齐术语</span></li>
-    <li><a href="../../books/free/Machine-Learning-Systems-Vol2.pdf">MLSysBook Vol II</a>
-      <span class="why">视角更宽的系统教材。它不专门讲多模态推理，但第 2 章那套「搬运 vs 计算」的分析框架在它那里讲得更一般化，有助于把本章的推导放回更大的背景</span></li>
-    <li><b>你要用的那个模型的模型卡和官方推理文档</b>
-      <span class="why">这是本章最该强调的一条。图块大小、token 膨胀倍数、采样器默认步数、音频帧率——这些全是模型相关的，而且官方文档通常直接写了。本章给的全是「设某配置」的算例</span></li>
-    <li><b>各家推理框架的多模态文档</b>
-      <span class="why">vLLM 等框架对 VLM 的支持细节（图像预处理在哪做、缓存怎么算、并发怎么限）直接决定你能做什么。这部分变化很快，只能看当前版本的文档</span></li>
-    <li><b>arXiv 上这几个方向的综述</b>
-      <span class="why">扩散模型加速（少步采样、蒸馏）、流式语音识别的延迟—准确率取舍、VLM 的视觉 token 压缩——每个方向都有专门的工作，而且都在快速演进。本教程的 <a href="../read.html?src=papers%2FREADME.md">papers 目录</a>里没有收录这些，要自己找</span></li>
+    <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fgetting-started%2Fchoosing-the-right-model.md">Handbook · 选模型</a> 与 <a href="../../books/free/Machine-Learning-Systems-Vol2.pdf">MLSysBook Vol II</a>
+      <span class="why">本地资料里的多模态术语入口与更广义的系统分析框架</span></li>
+    <li><b>目标模型卡 + 推理框架多模态文档 + arXiv 专题综述</b>
+      <span class="why">按图 14-5 的行分别查阅 VLM 视觉 token 压缩、流式 ASR 延迟—准确率权衡、扩散少步蒸馏（本地 <code><a href="../read.html?src=papers%2FREADME.md">papers/</a></code> 未收录）</span></li>
   </ul>
-  <p>如果你打算补齐这个缺口，<b>建议按本章图 14-5 那张表的行去找</b>：一行一个方向，先找综述定位，再找具体方法。那张表虽然没有实测背书，但作为检索的骨架是够用的。</p>
 </section>
 
+<!-- ══ ⑧ 费曼检验 ══ -->
 <section class="s-feynman" id="s-feynman">
   <h2>讲给别人听</h2>
 
@@ -587,10 +394,7 @@ for chunk in synth_stream(text):          # ← 换成你的流式合成接口
     <textarea placeholder="关键是讲清「哪个前提变了」，而不是罗列差异。"></textarea>
     <div class="fey-bar"><span class="fey-count">0 / 120 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
     <div class="fey-ref" hidden>
-      <p><b>文字模型的那套优化，全都建立在一个前提上</b>：每吐一个字，都要把整套工具从仓库搬到工作台，而真正动手的那一下很快。所以工作台大半时间闲着，于是"顺手多做点"几乎不要钱——压缩货物、提前猜、一次多验几个，都是在利用这份闲置。</p>
-      <p><b>图像生成不是这样。</b>它每一步都在同时处理整幅画面，一上手就把工作台占满了。工作台不闲，"顺手多做点"就不再免费，那些交易全部作废。它换一套旋钮：要刷多少遍、刷多精细——这些是它独有的，而且刷的遍数少一半，<b>刷的那部分时间就少一半</b>——不过前后还各有一道固定工序（把要求读进来、把成品裱出来），那两道不随遍数变，所以总时间省下的<b>不到一半</b>。</p>
-      <p><b>语音的前提没变，变的是交付方式。</b>它仍然是一个字一个字地出，所以那套优化照样管用。但声音必须连着放——文字慢了只是读起来慢，声音慢了会中间断开，听起来直接坏掉。所以每一下的时间不是"希望多快"，而是"不能慢于多少"，这个数由声音本身的节奏定死，和你希望多快没关系。</p>
-      <p>一句话：<b>判断一个经验能不能搬，先问它当初是靠哪个前提成立的。</b></p>
+      <p>文字优化靠的是“搬货慢、工作台闲”，所以顺手多算免费；图像生成每步都刷整张画，上手就占满工作台，只能换调刷多少遍（且前后各有固定工序常数项）；语音依然逐块出，但必须跟上播放节奏，慢一点就断音而非“慢一点能用”。</p>
     </div>
   </div>
 
@@ -599,12 +403,7 @@ for chunk in synth_stream(text):          # ← 换成你的流式合成接口
     <textarea placeholder="全部用第 3 章的算式，参数都给齐了。"></textarea>
     <div class="fey-bar"><span class="fey-count">0 / 80 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
     <div class="fey-ref" hidden>
-      <p>(a) 336/14 = 24，24 × 24 = <b>576 个 token</b>。</p>
-      <p>(b) 每 token KV = 2 × 40 × 8 × 128 × 2 = 163,840 字节 ≈ 0.16 MB。576 × 0.16 ≈ <b>94 MB</b>。</p>
-      <p>(c) 剩余显存 24 − 16 = 8 GB。但不能全给缓存（还有激活和碎片），按第 3 章留一成，约 7.2 GB 可用。7200 / 94 ≈ <b>76 路</b>。<b>注意这只算了图像那部分</b>——还要加上文字提示词和输出的 KV，实际会低不少。</p>
-      <p>(d) 四块 = 2304 token ≈ 376 MB/条。7200 / 376 ≈ <b>19 路</b>。</p>
-      <p>这题的要点有两个。<b>一是「高分辨率」这个产品选项，在容量上的代价是四倍</b>——而它在产品讨论里听起来只是个开关。<b>二是这笔账在部署之前就能算出来</b>，不需要任何实测。第 3 章那套方法在新模态上一字不改地成立，这就是为什么它排在教程最前面。</p>
-      <p>顺带一个容易漏的点：(c) 那个 76 是<b>上界</b>。真实并发还受第 9 章的调度、第 13 章的 SLO 约束，通常只能用到上界的一部分。拿上界当容量规划的结论，是会出事的。</p>
+      <p>(a) <b>576 个 token</b>；(b) 约 <b>94.4 MB</b>；(c) 留一成激活余量剩 ~7.2 GB → 约 <b>76 路</b>（仅计图像上界）；(d) 高清 4 切块变 377.5 MB → <b>19 路</b>（整整砍掉 4 倍，与实验 1 逐位一致）。</p>
     </div>
   </div>
 
@@ -613,29 +412,36 @@ for chunk in synth_stream(text):          # ← 换成你的流式合成接口
     <textarea placeholder="这句话有一半是对的。要分清哪一半。"></textarea>
     <div class="fey-bar"><span class="fey-count">0 / 80 字</span><button class="fey-reveal" type="button" disabled>对照参考解释</button></div>
     <div class="fey-ref" hidden>
-      <p><b>对的那半</b>：步数确实是一个自回归模型没有的旋钮，而且它的性质很好——延迟随步数线性（注意有常数项，不过原点）、质量连续退化、可以做运行时降级。第 13 章那些痛苦的降级选项（限流、换模型、砍长度）在这里换成了一个细粒度的连续旋钮。这是真实的优势。</p>
-      <p><b>不对的那半</b>：「好优化」这个说法混淆了两件事。扩散模型<b>少了一个旋钮也少了一整类收益</b>：它从批 1 就是计算受限，所以仅权重量化换不到速度、投机解码没有对应物、连续批处理价值很低。自回归那边之所以有那么多优化手段，恰恰是因为它<b>浪费得厉害</b>——有浪费才有优化空间。<b>把"可优化的空间大"说成"好优化"，是把病说成了优点。</b></p>
-      <p><b>漏掉的部分</b>：</p>
-      <p>一，<b>它漏了比较的基准。</b>生成一张图和生成一段文字的绝对成本、绝对延迟量级完全不同，"谁更好优化"这个问题在没定基准之前是空的。</p>
-      <p>二，<b>它漏了质量这一维。</b>砍步数是在花质量买延迟，而质量损失难以度量也难以向用户解释。自回归那边的多数优化（投机解码、分页缓存、连续批处理）是<b>不损失质量</b>的——这是完全不同性质的收益，不该和降质提速放在一起比。</p>
-      <p>三，<b>它漏了本章自己的可靠性。</b>按 s-limits，这一章没有一手实测也没有一手文献，<code>[判断]</code> 有九处。从这样一章里提炼出一句普适的比较结论，本身就超出了材料能支撑的范围。<a class="mk mk-judge">[判断]</a></p>
-      <p>更稳的说法是：<b>两类模型的优化空间形状不同，各自的旋钮也不同，而判断哪个旋钮有用的方法是一样的。</b>这正是本章想留下的东西。</p>
+      <p><b>对的一半</b>：步数旋钮确实支持细粒度运行时降质，是自回归没有的优势。</p>
+      <p><b>不对的一半</b>：扩散从批 1 就吃满算力，失去了无损搬运红利（W4A16/投机/连续批），而砍步数是用质量换延迟；此外本章无一手实测与文献，从这样一章里提炼出一句普适的比较结论，本身就超出了材料能支撑的范围。<a class="mk mk-judge">[判断]</a></p>
     </div>
   </div>
 </section>
 
 <section class="ch-next">
-  <h2>正文到这里</h2>
-  <p>十五章走完了。回头看，整条线其实只有一句话：<b>先算清楚搬多少、算多少，再决定做什么。</b></p>
-  <p>第 1–4 章建了坐标系，第 5–7 章把坐标系接到硬件上，第 8–12 章是这个坐标系里的各种交易，第 13 章把它放进真实流量，第 14 章检验这套坐标系换个模型还成不成立——<b>它成立。</b></p>
-  <p>接下来是附录，它们是工具而不是课程：<a href="E-cloud-setup.html">附录 E 云环境搭建</a>（做任何动手环节之前的第一站）、<b>附录 B 估算工具箱</b>（全教程的公式集中一页，每条带出处和算例）、<b>附录 A 双语术语表</b>、<b>附录 C 本地资料索引</b>、<b>附录 D 费曼练习总表</b>。</p>
-  <p>另外两个入口随时可以回来：<a href="../review.html">复习台</a>按概念和图检索，<a href="../english.html">英译训练</a>按章做表达练习。<a href="../../map.html">阅读地图</a>则是另一条路——如果你想直接读原始材料而不是看教程，它告诉你每周该读哪本书的哪一节。</p>
+  <h2>🎉 全书 15 章 v2 之旅已全部走完！</h2>
+  <p>回头看，十五章（加 14 个可实跑实验与 21 个可视化微教程）只反复锤炼一句话：<b>先算清楚搬多少、算多少，再决定做什么。</b></p>
+  <p>接下来随时把六大附录当成常备工程工具箱：<a href="F-concepts.html">附录 F · 21 个可视化核心概念</a>、<a href="E-cloud-setup.html">附录 E · 云环境搭建</a>、<a href="B-formulas.html">附录 B · 估算公式速查</a>、<a href="A-glossary.html">附录 A · 双语术语表</a>、<a href="C-sources.html">附录 C · 本地资料索引</a>、<a href="D-feynman.html">附录 D · 45 道费曼总表</a>，以及 <a href="../review.html">复习台</a> / <a href="../english.html">英译训练</a> / <a href="../../map.html">阅读地图</a>。</p>
 </section>
+
+<details class="ref-drawer">
+  <summary>本章学术依据与 9 处 [判断] 声明（全书最高，请按此打折核查）</summary>
+  <section class="s-basis" id="s-basis">
+    <h2>本章依据</h2>
+    <p>本地资料库里<b>没有系统讲非文本模态推理工程的一手文献</b>，因此本章是用前十三章建好的定量框架推演新结构，<code>[算]</code> 部分严格可复核，具体数值均为设参算例。</p>
+    <ul>
+      <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fgetting-started%2Fchoosing-the-right-model.md">Handbook · 选模型</a> —— VLM / 图像生成 / TTS 分类入口</li>
+      <li>第 1–4 章与第 9、10、12、13 章 —— 本章跨模态推演的定量地基</li>
+    </ul>
+    <p class="basis-note">本章有 <b>9</b> 处 <code>[判断]</code>，均已标出（含 CFG 翻倍前提等）。<b>这是全教程最高的，请按此打折</b>，做真实工程选型请配合目标模型卡实测；<code>labs/ch14_multimodal_roofline.py</code> 为本机 CPU 实测输出。</p>
+  </section>
+</details>
 
 </main>
 
 <script src="../app/toc.js"></script>
 <script src="../app/tutorial.js"></script>
+<script src="../app/code-hl.js"></script>
 <script src="../app/md.js"></script>
 <script src="../app/excerpt.js"></script>
 </body>
