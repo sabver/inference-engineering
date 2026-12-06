@@ -24,7 +24,7 @@
     <div class="sb-cell"><span class="lbl">v0 静态批处理</span><b>短请求等 2000 步</b> <span class="bad">槽位浪费 87.8%</span>（40 条客流 1.23 tok/步）</div>
     <div class="sb-cell"><span class="lbl">v1 Nano-vLLM 连续批</span><b>短请求 50 步完成</b> <span class="delta">快 40× · 吞吐 ↑ 3.64×</span>（含 <code>preempt()</code> 保活）</div>
     <div class="sb-cell"><span class="lbl">v2 + Chunked Prefill</span><b>峰值 ITL 39.2 ms</b> <span class="delta">停顿 ↓ 9.2×</span>（360 ms 停顿压进 B=256 混合批）</div>
-    <div class="sb-cell"><span class="lbl">配套拆解脚本</span><code>labs/ch09_nano_scheduler.py</code> · 真实还原 <code>scheduler.py</code></div>
+    <div class="sb-cell"><span class="lbl">v3 打包 + 重叠调度</span><b>CSR 零填充 · GPU 气泡 0%</b> <span class="delta">ITL ↓ 28.1%</span>（新客 TTFT +1.9 ms 权衡）</div>
   </div>
 </div>
 
@@ -447,6 +447,116 @@ def schedule(self) -&gt; tuple[list[Sequence], bool]:
     <span class="fig-read">这张图在说：调度优化的价值由你的负载形状决定，等长压测看不出它好在哪。</span>
   </figcaption>
   </figure>
+
+  <h3>从逻辑调度到真实引擎落地：Ragged Tensor (CSR) 打包与 Overlap 重叠调度</h3>
+  <p>前面在逻辑上把 32 条 Decode（每条 1 个 token）和 1 条 Prefill 块（224 个 token）凑进了同一个混合批。但在写进真实引擎（vLLM v1 / SGLang / <code>GuyOnWifi/scheduler</code>）时，立刻会撞上两道非常具体的工程墙：</p>
+  <ol>
+    <li><b>怎么把长度 1 和长度 224 塞进同一个张量？—— <a class="concept" href="F-concepts.html#c-ragged-csr" title="点此交互对比矩形零填充 vs CSR 紧凑打包">Ragged Tensor（CSR 紧凑打包）</a>。</b>如果硬凑传统 <code>[B, max_len]</code> 矩形张量，32 条 1-token Decode 陪 1 条 224-token Prefill 会拉出 <code>33 × 224 = 7,392</code> 个槽位，<b>96.5% 全是无意义零填充</b>！现代引擎（FlashAttention varlen / FlashInfer）一律把所有真实 token 压成一根 1D 紧凑长条（仅 256 个 token，零浪费），旁边附带一个仅 34 个整数的边界下标数组 <code>cu_seqlens</code>（CSR <code>indptr</code>，例如 <code>[0, 1, 2, 5, 9]</code>）标明每条请求的起止边界。</li>
+    <li><b>GPU 算太快，CPU 调度器成了新瓶颈？—— <a class="concept" href="F-concepts.html#c-overlap-graph" title="点此亲手切换 Eager / CUDA Graph / 重叠调度时间线">Overlap Scheduling（重叠调度）</a>。</b>承接第 6 章的第三堵墙：加上 FlashInfer 和 CUDA Graphs 后，单步 GPU 执行可能缩到 4–5 ms，此时 Python 调度器做一次 <code>schedule()</code> + <code>postprocess()</code> 哪怕只花 1.8 ms，也会让 GPU <b>28% 的时间在等 CPU</b>！解法是让 CPU <b>提前一步异步规划</b>：在 GPU 跑第 <code>N</code> 步的同时，CPU 立刻组装第 <code>N+1</code> 步的元数据（<code>pin_memory().to(device, non_blocking=True)</code>）并发射进流，尚未出炉的第 <code>N</code> 步输出 token 在 GPU 侧留占位符、等第 <code>N</code> 步的 <code>argmax</code> 算完直接就地回填（vLLM v1 / SGLang Zero-Overhead Scheduler / <code>GuyOnWifi/scheduler</code> <code>rung-09-overlap</code> 均用此机制）<sup><a class="fn" href="https://easonhuang.dev/blog/llm_inference_engine" target="_blank" rel="noopener" title="GuyOnWifi/scheduler · rung-05 Ragged CSR & rung-09 Overlap Scheduling">[7]</a></sup>。</li>
+  </ol>
+
+  <div class="term">=== [实验 4] Ragged Tensor (CSR) 混批打包：消灭 96.5% 矩形零填充浪费 ===
+  [迷你混批: 2 条 Decode(1) + 2 条 Prefill(3, 4)]
+    传统矩形 Padded [4, 4] = 16 槽位 (零填充浪费 43.8%)
+    Ragged 1D packed       = [101, 202, 301, 302, 303, 401, 402, 403, 404] (共 9 tok, 0.0% 浪费)
+    CSR indptr (cu_seqlens)= [0, 1, 2, 5, 9]  -&gt; 无损还原校验通过 (assert OK)
+  [真实 Sarathi 混合批 B=256: 32 条 Decode(1) + 1 条 Prefill(224)]
+    传统矩形 Padded [33, 224] = 7,392 槽位 | 真实仅 256 tok -&gt; 浪费 96.5%!
+    Ragged 1D packed          = 256 槽位 | CSR 仅 34 个整数 -&gt; 浪费 0.0%
+
+=== [实验 5] Overlap Scheduling（重叠调度）：消除 CPU 气泡，以及 TTFT 的 +1 步代价 ===
+  工况设定: CPU 调度/发射=1.8 ms | GPU 单步执行=4.6 ms（模拟 CUDA Graph 之后）
+  无重叠 (串行等 CPU) : 单步周期 6.40 ms | GPU 忙碌 71.9% | 156.2 步/s | 新客均 TTFT  9.60 ms
+  1-Step 重叠调度 ★  : 单步周期 4.60 ms | GPU 忙碌 100.0% | 217.4 步/s | 新客均 TTFT 11.50 ms
+  -&gt; 收益: GPU 气泡 28.1% -&gt; 0.0% | ITL 降 28.1% | 稳态吞吐 +39.1%
+  -&gt; 代价: 因第 N+1 步已提前发射(in-flight)，新请求均 TTFT 略增 +1.90 ms</div>
+
+  <p>留意实验 5 暴露出的<b>反直觉权衡</b>：重叠调度并不是完全免费的午餐！因为第 <code>N</code> 步刚一发射，CPU 就已经把第 <code>N+1</code> 步锁进了 GPU 队列（in-flight），所以此刻刚抵达的新请求来不及搭上第 <code>N+1</code> 步、必须多等一个步长进第 <code>N+2</code> 步——这在 <code>GuyOnWifi/scheduler</code> 的 8 req/s 共享前缀实测里也有明确印证：开启重叠后 <b>ITL p99 从 16.2 ms 降到 12.3 ms（−24%）</b>，而 <b>TTFT p50 反而从 17.0 ms 略涨到 22.4 ms</b><sup><a class="fn" href="https://easonhuang.dev/blog/llm_inference_engine" target="_blank" rel="noopener" title="GuyOnWifi/scheduler · Shared Prefix Benchmark Table">[7]</a></sup>。</p>
+
+  <figure class="fig" id="fig-09-8">
+  <div class="fig-scroll">
+  <svg viewBox="0 0 720 318" role="img" aria-label="上半部分对比矩形零填充与 Ragged CSR 一维紧凑打包，下半部分对比无重叠串行调度与 CPU 提前一步的重叠调度时间线">
+    <!-- 上半：Ragged CSR -->
+    <text x="18" y="22" font-size="12" font-weight="600" fill="var(--fig-ink)">① 混合批打包：传统矩形零填充（浪费 43.8%–96.5%） vs Ragged Tensor + CSR（0% 浪费）</text>
+
+    <rect x="18" y="34" width="236" height="96" rx="7" fill="var(--fig-surface)" stroke="var(--fig-bad)" stroke-width="1.2"/>
+    <text x="30" y="52" font-size="10.5" fill="var(--fig-bad)">传统 Padded [4, 4] = 16 槽</text>
+    <!-- 4 rows x 4 cols -->
+    <rect x="30" y="60" width="44" height="14" rx="2" fill="var(--fig-good)" opacity="0.55"/>
+    <rect x="78" y="60" width="160" height="14" rx="2" fill="var(--fig-bad)" opacity="0.16" stroke="var(--fig-bad)" stroke-dasharray="2 2"/>
+    <rect x="30" y="77" width="44" height="14" rx="2" fill="var(--fig-good)" opacity="0.55"/>
+    <rect x="78" y="77" width="160" height="14" rx="2" fill="var(--fig-bad)" opacity="0.16" stroke="var(--fig-bad)" stroke-dasharray="2 2"/>
+    <rect x="30" y="94" width="140" height="14" rx="2" fill="var(--fig-c)" opacity="0.5"/>
+    <rect x="174" y="94" width="64" height="14" rx="2" fill="var(--fig-bad)" opacity="0.16" stroke="var(--fig-bad)" stroke-dasharray="2 2"/>
+    <rect x="30" y="111" width="208" height="14" rx="2" fill="var(--fig-c)" opacity="0.5"/>
+    <text x="158" y="71" text-anchor="middle" font-size="10.5" fill="var(--fig-bad)">PAD 浪费</text>
+
+    <text x="274" y="88" text-anchor="middle" font-size="16" fill="var(--fig-muted)">→</text>
+
+    <rect x="294" y="34" width="408" height="96" rx="7" fill="var(--fig-surface)" stroke="var(--fig-good)" stroke-width="1.3"/>
+    <text x="308" y="52" font-size="10.5" font-weight="600" fill="var(--fig-good)">Ragged 1D Packed（仅 9 个真实 token，零填充 = 0）</text>
+    <rect x="308" y="62" width="38" height="24" rx="3" fill="var(--fig-good)" opacity="0.55" stroke="var(--fig-good)"/>
+    <text x="327" y="78" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">d0</text>
+    <rect x="348" y="62" width="38" height="24" rx="3" fill="var(--fig-good)" opacity="0.55" stroke="var(--fig-good)"/>
+    <text x="367" y="78" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">d1</text>
+    <rect x="388" y="62" width="124" height="24" rx="3" fill="var(--fig-c)" opacity="0.45" stroke="var(--fig-c)"/>
+    <text x="450" y="78" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">prefill A（3 tok）</text>
+    <rect x="514" y="62" width="174" height="24" rx="3" fill="var(--fig-c)" opacity="0.6" stroke="var(--fig-c)"/>
+    <text x="601" y="78" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">prefill B（4 tok）</text>
+    <text x="308" y="106" font-size="10.5" font-weight="600" fill="var(--fig-a)">CSR cu_seqlens = [ 0,  1,  2,  5,  9 ]</text>
+    <text x="308" y="122" font-size="10.5" fill="var(--fig-muted)">FlashInfer / FA 变长核凭下标隔离相邻序列，杜绝互相串台</text>
+
+    <line x1="18" y1="146" x2="702" y2="146" stroke="var(--fig-line)" stroke-width="1"/>
+
+    <!-- 下半：Overlap Scheduling -->
+    <text x="18" y="168" font-size="12" font-weight="600" fill="var(--fig-ink)">② 重叠调度（Overlap Scheduling）：把 CPU 调度藏进 GPU 的上一步执行里</text>
+
+    <!-- 左：无重叠 -->
+    <rect x="18" y="180" width="330" height="124" rx="7" fill="var(--fig-surface)" stroke="var(--fig-bad)" stroke-width="1.2"/>
+    <text x="30" y="198" font-size="10.5" font-weight="600" fill="var(--fig-bad)">无重叠（串行等 CPU · GPU 仅忙 71.9%）</text>
+    <text x="30" y="222" font-size="10.5" fill="var(--fig-muted)">CPU</text>
+    <rect x="64" y="208" width="44" height="18" rx="3" fill="var(--fig-warn)" opacity="0.5"/>
+    <text x="86" y="221" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">排#1</text>
+    <rect x="192" y="208" width="44" height="18" rx="3" fill="var(--fig-warn)" opacity="0.5"/>
+    <text x="214" y="221" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">排#2</text>
+
+    <text x="30" y="252" font-size="10.5" fill="var(--fig-muted)">GPU</text>
+    <rect x="64" y="238" width="44" height="20" rx="3" fill="var(--fig-bad)" opacity="0.16" stroke="var(--fig-bad)" stroke-dasharray="2 2"/>
+    <rect x="108" y="238" width="84" height="20" rx="3" fill="var(--fig-a)" opacity="0.5"/>
+    <text x="150" y="252" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">跑 #1</text>
+    <rect x="192" y="238" width="44" height="20" rx="3" fill="var(--fig-bad)" opacity="0.16" stroke="var(--fig-bad)" stroke-dasharray="2 2"/>
+    <rect x="236" y="238" width="84" height="20" rx="3" fill="var(--fig-a)" opacity="0.5"/>
+    <text x="278" y="252" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">跑 #2</text>
+    <text x="30" y="280" font-size="10.5" fill="var(--fig-bad)">每步周期 = 1.8 + 4.6 = 6.4 ms（气泡 28%）</text>
+    <text x="30" y="296" font-size="10.5" fill="var(--fig-muted)">新客均 TTFT = 9.60 ms</text>
+
+    <!-- 右：1-Step 重叠 -->
+    <rect x="364" y="180" width="338" height="124" rx="7" fill="var(--fig-surface)" stroke="var(--fig-good)" stroke-width="1.4"/>
+    <text x="376" y="198" font-size="10.5" font-weight="600" fill="var(--fig-good)">1-Step 重叠（CPU 提前一步 · GPU 满载 100%）</text>
+    <text x="376" y="222" font-size="10.5" fill="var(--fig-muted)">CPU</text>
+    <rect x="410" y="208" width="44" height="18" rx="3" fill="var(--fig-warn)" opacity="0.5"/>
+    <text x="432" y="221" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">排#2</text>
+    <rect x="496" y="208" width="44" height="18" rx="3" fill="var(--fig-warn)" opacity="0.5"/>
+    <text x="518" y="221" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">排#3</text>
+    <rect x="582" y="208" width="44" height="18" rx="3" fill="var(--fig-warn)" opacity="0.5"/>
+    <text x="604" y="221" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">排#4</text>
+
+    <text x="376" y="252" font-size="10.5" fill="var(--fig-muted)">GPU</text>
+    <rect x="410" y="238" width="84" height="20" rx="3" fill="var(--fig-good)" opacity="0.55" stroke="var(--fig-good)"/>
+    <text x="452" y="252" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">跑 #1</text>
+    <rect x="496" y="238" width="84" height="20" rx="3" fill="var(--fig-good)" opacity="0.55" stroke="var(--fig-good)"/>
+    <text x="538" y="252" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">跑 #2</text>
+    <rect x="582" y="238" width="84" height="20" rx="3" fill="var(--fig-good)" opacity="0.55" stroke="var(--fig-good)"/>
+    <text x="624" y="252" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">跑 #3</text>
+    <text x="376" y="280" font-size="10.5" fill="var(--fig-good)">每步周期 = max(1.8, 4.6) = 4.6 ms（ITL −28%）</text>
+    <text x="376" y="296" font-size="10.5" fill="var(--fig-warn)">代价：新客错失 in-flight #2，TTFT 略增至 11.5 ms</text>
+  </svg>
+  </div>
+  <figcaption>
+    <b>图 9-8</b> Ragged Tensor (CSR) 混批打包与 CPU/GPU 重叠调度时间线
+    <span class="fig-read">这张图在说：CSR 打包让「长短混批」真正零填充喂进算子，而重叠调度把最后残存的 CPU 调度等待藏进 GPU 执行周期——换取稳态 ITL 大降、仅付新请求多等 1 个 in-flight step 的小代价。</span>
+  </figcaption>
+  </figure>
 </section>
 
 <!-- ══ ⑤ 边界 ══ -->
@@ -480,6 +590,7 @@ def schedule(self) -&gt; tuple[list[Sequence], bool]:
       <li><b>挑战 1（给 Nano-vLLM 加上 Chunked Prefill）</b>：改造脚本里的 <code>NanoScheduler.schedule()</code>，不再 <code>if scheduled: return scheduled, True</code>，而是先给所有 <code>running</code> 每条留 1 个 decode 预算，再用剩余 <code>B - D</code> 给 <code>waiting[0]</code> 切块推进 <code>seq.prefilled</code>。</li>
       <li><b>挑战 2（改变抢占受害者）</b>：把实验 3 里 <code>self.running.pop()</code>（踢最年轻请求 LIFO）改成 <code>popleft()</code>（踢最老请求 FIFO），统计总重算 token 数涨了多少！</li>
       <li><b>挑战 3（饥饿陷阱）</b>：把实验 2 里并发 <code>D</code> 拉升到 <code>256</code>（顶满 <code>B=256</code>），观察新请求为何彻底饿死。</li>
+      <li><b>挑战 4（撞穿重叠调度上限）</b>：在实验 5 里把 <code>cpu_ms</code> 从 <code>1.8</code> 逐步调大到 <code>5.5</code>，找到系统退化成 CPU-bound 的精确临界点，并思考为什么超过 <code>gpu_ms</code> 后连重叠调度也救不了 GPU 空转。</li>
     </ul>
   </div>
 
@@ -509,6 +620,8 @@ vllm bench serve --model &lt;模型&gt; --max-concurrency 16 \
       <span class="why">分块预填充、无停顿混合批以及 token 预算定法（§2.5 p.4 综述既有调度器）</span></li>
     <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fstatic-dynamic-continuous-batching.md">Handbook · 三种批处理</a>
       <span class="why">工程视角的对照，读完论文再看会很快</span></li>
+    <li><a href="https://easonhuang.dev/blog/llm_inference_engine" target="_blank" rel="noopener">GuyOnWifi/scheduler · rung-05 Ragged CSR &amp; rung-09 Overlap Scheduling</a>
+      <span class="why">从零手写 Ragged 混批打包与 CPU 提前一步异步调度的极简源码与实测对比</span></li>
   </ul>
 </section>
 
@@ -566,6 +679,7 @@ vllm bench serve --model &lt;模型&gt; --max-concurrency 16 \
       <li><a href="../../papers/03-serving-scheduling/sarathi-serve-chunked-prefill.pdf#page=2">Sarathi-Serve §1（p.2）、图 7（p.6）、§4.1（p.7）、图 9（p.8）</a> —— 分块预填充搭车机制与 token 预算</li>
       <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finference-optimization%2Fstatic-dynamic-continuous-batching.md">Handbook · 三种批处理</a> 与 <a href="https://docs.vllm.ai/en/stable/configuration/optimization/" target="_blank" rel="noopener">vLLM 优化文档</a></li>
       <li><code>GeeeekExplorer/nano-vllm</code> <code>nanovllm/engine/scheduler.py</code> —— 双队列与抢占逻辑蓝本</li>
+      <li><a href="https://github.com/GuyOnWifi/scheduler" target="_blank" rel="noopener">GuyOnWifi/scheduler</a>（<code>rung-05-flash-attn</code>、<code>rung-09-overlap</code>）—— Ragged CSR 打包与重叠调度实测权衡参考</li>
     </ul>
     <p class="basis-note">本章有 <b>2</b> 处 <code>[判断]</code>，均已标出。<b>注意：真机对照实验方向与直觉相反</b>（关掉默认优化看退化）；<code>labs/ch09_nano_scheduler.py</code> 为本机 CPU 实测输出。</p>
   </section>

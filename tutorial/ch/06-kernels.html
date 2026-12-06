@@ -259,6 +259,80 @@
     <li><b>第 3 层：手写 Triton / CUDA。</b>只有前两层都不够、且 Profiler 铁证瓶颈就卡在某个自定义算子上时才动手。</li>
   </ul>
   <p>更要记住这条工程分界线：<b>kernel 优化管「单个算子在 GPU 上跑多快」，系统优化（第 9–13 章）管「请求在整套服务里流得多顺」</b><sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fkernel-optimization%2Fkernel-optimization-for-llm-inference.md&amp;sec=What%20kernel%20optimization%20is%20not" title="Handbook · kernel 优化不是什么">[8]</a></sup>——把排队和显存碎片的问题拿去靠手写 kernel 治，是最昂贵的南辕北辙。</p>
+
+  <h3>跨过显存墙与算力墙后，你会撞上第三堵墙：CPU 发射开销</h3>
+  <p>当你用 FlashAttention 和 Paged KV 把 GPU 算子优化到毫秒级以后，Decode 单步里会出现一个反直觉瓶颈：<b>GPU 算得太快，反而是 Python / CPU 逐个发射几百个小 kernel 的固定开销（每次约 5–15 μs）把 GPU 拖空转了</b>！真实引擎里用两把武器联手拆掉这堵墙：</p>
+  <ul>
+    <li><b>武器 1：<a class="concept" href="F-concepts.html#c-overlap-graph" title="点此亲手切换 Eager / CUDA Graph / 重叠调度时间线">CUDA Graphs（整步录制、单次重放）</a>。</b>按常用批大小分桶（如 <code>[1, 2, 4, 8, 16, 32, 64, 128]</code>）提前把一整步 Decode 的所有 kernel 录成静态命令图，输入不够桶大小时用 dummy 行填进保留的第 <code>0</code> 号物理页；线上推理时 CPU 只需发 <b>1 次 <code>graph.replay()</code></b>（Nano-vLLM <code>model_runner.py</code> 与 <code>GuyOnWifi/scheduler</code> <code>rung-08-graphs</code> 均采用此法；新版 vLLM v1 视后端还支持对 Prefill/混合批录图）。在 RTX 3060 · Qwen3-0.6B 上，仅加 Decode CUDA Graph 就把 TPOT p50 从 <b>9.6 ms 压到 6.7 ms（−30%）</b><sup><a class="fn" href="https://easonhuang.dev/blog/llm_inference_engine" target="_blank" rel="noopener" title="GuyOnWifi/scheduler · rung-08 CUDA Graphs & rung-10 torch.compile">[9]</a></sup>。</li>
+    <li><b>武器 2：<code>torch.compile</code> 遇到 KV Cache 时的工程红线（<code>@torch.compiler.disable</code>）。</b>直接对带分页 KV Cache 就地写入的完整 <code>forward()</code> 调 <code>torch.compile(..., dynamic=True)</code>，编译器常会对大块 KV 张量做额外的拷贝与写回，反而拖慢甚至报错。标准解法是把「写入 KV + 调用 FlashInfer/Attention」独立成一个小函数并显式标出编译边界——其余所有 RMSNorm / RoPE / QKV / SwiGLU 尽情融合成少数几个 Triton kernel：</li>
+  </ul>
+
+  <div class="code-file"><span>推理引擎接入 torch.compile 的标准边界写法（对齐 GuyOnWifi/scheduler rung-10）</span><span>Python</span></div>
+  <pre><code class="lang-python"># 1. 仅对「就地写 Paged KV + 自定义 Attention 核」禁用编译，避免整块 KV 拷贝回写
+<span class="code-add">@torch.compiler.disable
+def _write_kv_and_attend(q, k, v, meta, kv_cache, layer_idx):
+    kv_cache.write(k, v, meta.slot_mapping, layer_idx)   # 就地写入分页物理块
+    return flashinfer_attend(q, kv_cache, meta, layer_idx)</span>
+
+# 2. 其余 28 层 RMSNorm / RoPE / 投影 / SwiGLU 全部交给动态图融合 + CUDA Graph 重放
+model.forward = torch.compile(model.forward, dynamic=True)</code></pre>
+
+  <p>在 <code>GuyOnWifi/scheduler</code> 实测中，这一步把 TPOT p50 再压一档（<b>6.1 → 4.6 ms</b>），最大吞吐从 <b>1,451 → 1,911 tok/s</b>，再把 <code>token_budget</code>（512→2048）与 CUDA Graph 桶上限（64→128）调宽后直冲 <b>2,143 tok/s（+48%）</b><sup><a class="fn" href="https://easonhuang.dev/blog/llm_inference_engine" target="_blank" rel="noopener" title="GuyOnWifi/scheduler · rung-10 torch.compile + tuning">[9]</a></sup>。</p>
+
+  <figure class="fig" id="fig-06-5">
+  <div class="fig-scroll">
+  <svg viewBox="0 0 720 278" role="img" aria-label="对比 Eager 逐算子发射导致的 GPU 空等气泡与 CUDA Graph 加 torch.compile 单次重放的紧凑执行">
+    <!-- 上轨：Eager CPU Launch Bound -->
+    <text x="18" y="24" font-size="12" font-weight="600" fill="var(--fig-bad)">Eager 逐算子发射（CPU Launch Bound · TPOT 9.6 ms）</text>
+    <text x="18" y="54" font-size="11" fill="var(--fig-muted)">CPU 发射</text>
+    <rect x="86" y="38" width="66" height="22" rx="4" fill="var(--fig-warn)" opacity="0.45" stroke="var(--fig-warn)" stroke-width="1.2"/>
+    <text x="119" y="53" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">op 1</text>
+    <rect x="160" y="38" width="66" height="22" rx="4" fill="var(--fig-warn)" opacity="0.45" stroke="var(--fig-warn)" stroke-width="1.2"/>
+    <text x="193" y="53" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">op 2</text>
+    <rect x="234" y="38" width="66" height="22" rx="4" fill="var(--fig-warn)" opacity="0.45" stroke="var(--fig-warn)" stroke-width="1.2"/>
+    <text x="267" y="53" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">op 3</text>
+    <rect x="308" y="38" width="66" height="22" rx="4" fill="var(--fig-warn)" opacity="0.45" stroke="var(--fig-warn)" stroke-width="1.2"/>
+    <text x="341" y="53" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">op 4</text>
+    <rect x="382" y="38" width="66" height="22" rx="4" fill="var(--fig-warn)" opacity="0.45" stroke="var(--fig-warn)" stroke-width="1.2"/>
+    <text x="415" y="53" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">…</text>
+    <text x="462" y="53" font-size="10.5" fill="var(--fig-bad)">数百次 Python/CUDA 启动逐个排队</text>
+
+    <text x="18" y="88" font-size="11" fill="var(--fig-muted)">GPU 执行</text>
+    <rect x="118" y="72" width="32" height="22" rx="3" fill="var(--fig-a)" opacity="0.55"/>
+    <rect x="150" y="72" width="42" height="22" rx="3" fill="var(--fig-bad)" opacity="0.16" stroke="var(--fig-bad)" stroke-dasharray="3 2"/>
+    <rect x="192" y="72" width="30" height="22" rx="3" fill="var(--fig-a)" opacity="0.55"/>
+    <rect x="222" y="72" width="44" height="22" rx="3" fill="var(--fig-bad)" opacity="0.16" stroke="var(--fig-bad)" stroke-dasharray="3 2"/>
+    <rect x="266" y="72" width="34" height="22" rx="3" fill="var(--fig-a)" opacity="0.55"/>
+    <rect x="300" y="72" width="40" height="22" rx="3" fill="var(--fig-bad)" opacity="0.16" stroke="var(--fig-bad)" stroke-dasharray="3 2"/>
+    <rect x="340" y="72" width="32" height="22" rx="3" fill="var(--fig-a)" opacity="0.55"/>
+    <text x="386" y="87" font-size="10.5" fill="var(--fig-bad)">虚线框 = GPU 算完干等下一条指令（空转气泡）</text>
+
+    <line x1="18" y1="112" x2="702" y2="112" stroke="var(--fig-line)" stroke-width="1" stroke-dasharray="5 4"/>
+
+    <!-- 下轨：CUDA Graph + torch.compile -->
+    <text x="18" y="136" font-size="12" font-weight="600" fill="var(--fig-good)">CUDA Graph 单次重放 + torch.compile 融合（TPOT 6.7 → 4.6 ms）</text>
+    <text x="18" y="166" font-size="11" fill="var(--fig-muted)">CPU 发射</text>
+    <rect x="86" y="150" width="96" height="22" rx="4" fill="var(--fig-good)" opacity="0.35" stroke="var(--fig-good)" stroke-width="1.4"/>
+    <text x="134" y="165" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--fig-good)">1× replay()</text>
+    <text x="196" y="165" font-size="10.5" fill="var(--fig-muted)">单次发起整步命令图，CPU 立刻解放（可去规划第 N+1 步 → 见第 9 章）</text>
+
+    <text x="18" y="200" font-size="11" fill="var(--fig-muted)">GPU 执行</text>
+    <rect x="118" y="184" width="136" height="24" rx="4" fill="var(--fig-good)" opacity="0.55" stroke="var(--fig-good)"/>
+    <text x="186" y="200" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">compile 融合算子链</text>
+    <rect x="256" y="184" width="166" height="24" rx="4" fill="var(--fig-c)" opacity="0.32" stroke="var(--fig-c)" stroke-dasharray="4 2"/>
+    <text x="339" y="200" text-anchor="middle" font-size="10.5" fill="var(--fig-c)">@disable: 写 KV + FlashAttn</text>
+    <rect x="424" y="184" width="118" height="24" rx="4" fill="var(--fig-good)" opacity="0.55" stroke="var(--fig-good)"/>
+    <text x="483" y="200" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">融合 SwiGLU + 残差</text>
+
+    <rect x="18" y="226" width="684" height="38" rx="7" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1.2"/>
+    <text x="32" y="249" font-size="11" fill="var(--fig-ink)">关键收口：融合省 HBM 搬运，CUDA Graph 灭 CPU 气泡；如果连调度本身也占了 1–2 ms，第 9 章的「重叠调度」会藏掉最后这点空隙。</text>
+  </svg>
+  </div>
+  <figcaption>
+    <b>图 6-5</b> 第三堵墙：CPU 发射气泡 vs CUDA Graph 重放与 <code>torch.compile</code> 编译边界
+    <span class="fig-read">这张图在说：算子融合治显存搬运、CUDA Graph 治 CPU 发射气泡、<code>@torch.compiler.disable</code> 护住分页 KV 就地写入——三者分工互补。</span>
+  </figcaption>
+  </figure>
 </section>
 
 <!-- ══ ⑤ 失效边界 ══ -->
@@ -267,7 +341,7 @@
   <ul>
     <li><b>瓶颈在显存容量（第 3 章）或调度（第 9 章）。</b>批都没凑满，单算子再快也拉不起吞吐。</li>
     <li><b>算子已受算力限制。</b>融合省搬运不省 FLOPs，对屋顶线右边的算子收益趋近于零。</li>
-    <li><b>张量极小、启动开销主导。</b>不如用 CUDA Graph（Nano-vLLM <code>model_runner.py</code>）消除 CPU 发射延迟。</li>
+    <li><b>张量极小、启动开销主导。</b>不如用 <a class="concept" href="F-concepts.html#c-overlap-graph" title="点此看 CUDA Graph 与重叠调度互动图解">CUDA Graph</a>（Nano-vLLM <code>model_runner.py</code>）消除 CPU 发射延迟。</li>
     <li><b>团队维护带宽有限。</b>手写底层 kernel 往往紧绑硬件代际，换卡就要重写<sup><a class="fn" href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fkernel-optimization%2Fkernel-optimization-for-llm-inference.md&amp;sec=Why%20most%20teams%20never%20touch" title="Handbook · 为什么大多数团队不碰这一层">[7]</a></sup>。</li>
   </ul>
 </section>
@@ -324,6 +398,8 @@ for name, t, mult in (("eager", te, 5), ("fused", tf, 3)):
       <span class="why">从线程索引到最小 kernel 的最简入门</span></li>
     <li><a href="https://github.com/gpu-mode/lectures" target="_blank" rel="noopener">GPU MODE 讲座仓库</a>
       <span class="why">想系统深挖 Triton / CUDA kernel 的最佳免费社区课程</span></li>
+    <li><a href="https://easonhuang.dev/blog/llm_inference_engine" target="_blank" rel="noopener">GuyOnWifi/scheduler · rung-08 CUDA Graphs &amp; rung-10 torch.compile</a>
+      <span class="why">完整展示如何按桶录 Decode CUDA Graph 以及为何必须对分页 KV 写入加 <code>@torch.compiler.disable</code></span></li>
   </ul>
 </section>
 
@@ -381,6 +457,7 @@ for name, t, mult in (("eager", te, 5), ("fused", tf, 3)):
         <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fkernel-optimization%2Fgpu-architecture-fundamentals%2Fthreads-warps-blocks.md&amp;sec=Threads">Handbook · 线程、warp、block、grid</a></li>
         <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Fkernel-optimization%2Fgpu-architecture-fundamentals%2Fstreaming-multiprocessors.md&amp;sec=Occupancy">Handbook · SM 与占用率</a></li>
         <li><a href="../../books/free/NVIDIA-CUDA-C-Programming-Guide.pdf">NVIDIA CUDA C++ Programming Guide</a> &amp; <a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Fgpus.md&amp;sec=Memory">Scaling Book · 显存层级</a></li>
+        <li><a href="https://github.com/GuyOnWifi/scheduler" target="_blank" rel="noopener">GuyOnWifi/scheduler</a>（<code>rung-08-graphs</code>、<code>rung-10-compile</code>）—— 第三堵墙 CPU 发射开销、CUDA Graph 与 <code>@torch.compiler.disable</code> 实测案例出处</li>
       </ul>
       <p class="basis-note">本章有 <b>1</b> 处 <code>[判断]</code>，已在正文标出（<code>torch.compile</code> 收益/成本比最高）；跨步拷贝与占用率阶梯来自 <code>labs/ch06_fusion_coalescing.py</code> 实测。</p>
     </section>

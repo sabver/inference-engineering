@@ -41,7 +41,15 @@ IE.addChapterData({
     { en: "load heterogeneity", zh: "负载不均匀度",
       def: "请求长度的离散程度。",
       why: "它决定调度优化值不值——等长压测会系统性低估收益。",
-      fig: "fig-09-7", sec: "s-tradeoff" }
+      fig: "fig-09-7", sec: "s-tradeoff" },
+    { en: "ragged tensor / CSR", zh: "变长紧凑打包与 CSR 下标",
+      def: "把变长序列无零填充压成一维，靠边界数组切分各请求。",
+      why: "在混合批里可直接消灭 96.5% 的矩形填充浪费。",
+      fig: "fig-09-8", sec: "s-tradeoff" },
+    { en: "overlap scheduling", zh: "重叠调度",
+      def: "GPU 跑第 N 步时，CPU 异步规划并发射第 N+1 步。",
+      why: "把 CPU 调度耗时藏进 GPU 执行周期，以新请求略增 1 步 TTFT 换取 ITL 大降。",
+      fig: "fig-09-8", sec: "s-tradeoff" }
   ],
   english: [
     { zh: "按迭代调度在每生成一步之后重新编队。",

@@ -86,7 +86,7 @@
 <header class="ch-head">
   <p class="ch-kicker">附录 F · 核心概念微教程</p>
   <h1>读教程卡住的专业概念，60 秒看穿</h1>
-  <p class="ch-question">附录 A 给你 1 句话查词典；这一页用「3–4 个具体数字 + 一张图 + 摸得着的小实验」，把推理工程里最容易劝退的 21 个硬核概念真正讲透。</p>
+  <p class="ch-question">附录 A 给你 1 句话查词典；这一页用「3–4 个具体数字 + 一张图 + 摸得着的小实验」，把推理工程里最容易劝退的 23 个硬核概念真正讲透。</p>
 </header>
 
 <div class="mm-banner">
@@ -100,11 +100,11 @@
 </div>
 
 <div class="c-bar">
-  <input type="search" id="cq" placeholder="搜概念名或关键词（如 mask、SmoothQuant、chunked、投机、冷启动、RTFx…）" autocomplete="off">
-  <button type="button" class="c-pill on" data-g="all">全部 21 个</button>
+  <input type="search" id="cq" placeholder="搜概念名或关键词（如 mask、SmoothQuant、Ragged、CUDA Graph、重叠调度、RTFx…）" autocomplete="off">
+  <button type="button" class="c-pill on" data-g="all">全部 23 个</button>
   <button type="button" class="c-pill" data-g="ch1">Ch01 入门必通 (5)</button>
-  <button type="button" class="c-pill" data-g="hw">硬件与算法 (9)</button>
-  <button type="button" class="c-pill" data-g="sys">系统与生产 (7)</button>
+  <button type="button" class="c-pill" data-g="hw">硬件与算法 (10)</button>
+  <button type="button" class="c-pill" data-g="sys">系统与生产 (8)</button>
   <a id="back-link" class="c-pill" style="display:none;text-decoration:none" href="01-decode-loop.html">← 返回刚才读的章</a>
 </div>
 
@@ -1247,11 +1247,88 @@
   </div>
 </article>
 
+<!-- ══════════ 22. Ragged Tensor 与 CSR 变长打包 ══════════ -->
+<article class="c-card" id="c-ragged-csr" data-g="sys" data-kw="ragged tensor csr indptr cu_seqlens padding 零填充 混批 变长打包 flashinfer">
+  <div class="c-top">
+    <h2>22. 变长紧凑打包与 CSR 下标 <span class="en">Ragged Tensor / cu_seqlens</span></h2>
+    <span class="c-badge">Ch07 / Ch09 核心</span>
+  </div>
+
+  <div class="c-step">
+    <span class="c-step-k">① 一句大白话</span>
+    <p class="c-intuition">混合批里既有 1 字的 Decode、又有 224 字的 Prefill，硬塞进矩形矩阵会把 <b>96.5% 的算力和显存烧在零填充上</b>；把所有真实 token 压成一根 1D 长条，再配一串整数边界下标 <code>cu_seqlens</code>（CSR <code>indptr</code>），就能零浪费喂进 FlashInfer / FlashAttention 变长核。</p>
+  </div>
+
+  <div class="c-step">
+    <span class="c-step-k">② 亲手切换矩形填充 vs Ragged CSR 打包（同步 Ch09 实验 4）</span>
+    <div class="mini-play">
+      <div class="mp-h">对比迷你混批 [1, 1, 3, 4] 与真实 Sarathi 混合批 B=256（32 条 Decode + 1 条 224 Prefill）</div>
+      <div class="mask-btns" id="rag-btns">
+        <button type="button" class="mask-btn" data-i="0">迷你混批 · 矩形 Padded</button>
+        <button type="button" class="mask-btn on" data-i="1">迷你混批 · Ragged CSR ★</button>
+        <button type="button" class="mask-btn" data-i="2">Sarathi B=256 · 矩形 Padded</button>
+        <button type="button" class="mask-btn" data-i="3">Sarathi B=256 · Ragged CSR ★</button>
+      </div>
+      <div class="c-svg" style="margin:.35rem 0">
+        <svg id="rag-svg" viewBox="0 0 640 166" role="img" aria-label="对比传统矩形零填充张量高达 96.5% 的浪费与 Ragged CSR 一维紧凑打包的零填充效果"></svg>
+      </div>
+      <p class="mask-note" id="rag-note"></p>
+    </div>
+  </div>
+
+  <div class="c-pitfall">
+    <b>新人最常搞混：</b>把几条请求压进一根 1D 向量后忘了把 <code>cu_seqlens</code> 传给注意力核——矩阵乘（QKV / MLP）逐 token 独立不会出错，但注意力层如果不知道边界下标，就会让相邻两个用户的上下文互相「串台」！
+  </div>
+
+  <div class="c-foot">
+    <span>深入阅读：<a href="09-batching.html">第 09 章 · 批处理与调度</a> · <code>labs/ch09_nano_scheduler.py</code></span>
+    <a href="09-batching.html#fig-09-8">回到 Ch09 →</a>
+  </div>
+</article>
+
+<!-- ══════════ 23. CUDA Graphs 与重叠调度 ══════════ -->
+<article class="c-card" id="c-overlap-graph" data-g="hw" data-kw="cuda graph overlap scheduling 重叠调度 cpu launch bound 发射开销 torch.compile disable in-flight">
+  <div class="c-top">
+    <h2>23. CUDA Graphs 与重叠调度 <span class="en">CUDA Graphs &amp; Overlap Scheduling</span></h2>
+    <span class="c-badge">Ch06 / Ch09 核心</span>
+  </div>
+
+  <div class="c-step">
+    <span class="c-step-k">① 一句大白话</span>
+    <p class="c-intuition">当 FlashAttention 和分页 KV 把 GPU 算到只剩四五毫秒时，<b>Python / CPU 发射算子和跑调度反而成了最慢的瓶颈</b>：先用 <b>CUDA Graph</b> 把几百次算子发射压成 1 次重放，再用 <b>Overlap Scheduling</b> 让 CPU 趁 GPU 跑第 N 步时提前准备好第 N+1 步，才能把显卡时间轴彻底填满。</p>
+  </div>
+
+  <div class="c-step">
+    <span class="c-step-k">② 亲手切换三档 CPU/GPU 时间线（同步 Ch06 图 6-5 与 Ch09 实验 5）</span>
+    <div class="mini-play">
+      <div class="mp-h">观察连续 3 步 Decode 中 GPU 红色空闲气泡如何从 51% → 28% → 0% 归零</div>
+      <div class="mask-btns" id="ov-btns">
+        <button type="button" class="mask-btn" data-i="0">① Eager 逐算子发射</button>
+        <button type="button" class="mask-btn" data-i="1">② + CUDA Graphs 重放</button>
+        <button type="button" class="mask-btn on" data-i="2">③ + Overlap 重叠调度 ★</button>
+      </div>
+      <div class="c-svg" style="margin:.35rem 0">
+        <svg id="ov-svg" viewBox="0 0 640 176" role="img" aria-label="交互式 CPU 与 GPU 双轨时间线，对比 Eager 发射、CUDA Graph 重放与 Overlap 重叠调度下的 GPU 空闲气泡与 TTFT 权衡"></svg>
+      </div>
+      <p class="mask-note" id="ov-note"></p>
+    </div>
+  </div>
+
+  <div class="c-pitfall">
+    <b>新人最常搞混：</b>① 以为 Overlap Scheduling 零代价——因为第 N+1 步已提前锁进发射队列（in-flight），此刻刚到的新请求会错过第 N+1 步，<b>TTFT 往往略涨 1 个步长</b>；② 录 CUDA Graph 要求形状固定（须按桶填充至保留页 <code>0</code>），且叠用 <code>torch.compile</code> 时要给 KV 就地写入加 <code>@torch.compiler.disable</code>。
+  </div>
+
+  <div class="c-foot">
+    <span>深入阅读：<a href="06-kernels.html">第 06 章 · 第三堵墙</a> · <a href="09-batching.html">第 09 章 · 重叠调度</a></span>
+    <a href="06-kernels.html#fig-06-5">回到 Ch06 →</a>
+  </div>
+</article>
+
 </div><!-- /#cards -->
 
 <section class="ch-next">
   <h2>想要查全书 342 个完整词条？</h2>
-  <p>本页覆盖全书 15 章最容易卡住新人的 21 个核心概念可视化微教程；如果需要按字母检索全书与原书所有术语的一句话速查，请前往 <a href="A-glossary.html">附录 A · 双语术语表</a>。</p>
+  <p>本页覆盖全书 15 章最容易卡住新人的 23 个核心概念可视化微教程；如果需要按字母检索全书与原书所有术语的一句话速查，请前往 <a href="A-glossary.html">附录 A · 双语术语表</a>。</p>
 </section>
 
 </main>
@@ -1864,6 +1941,185 @@
     });
   });
   renderUc(2);
+
+  /* 2j. 迷你互动：Ragged Tensor + CSR 打包 */
+  var RAG_DATA = [
+    {
+      title: "迷你混批 [1, 1, 3, 4] · 传统矩形 Padded [4, 4]",
+      real: 9, total: 16, waste: "43.8%", ragged: false, big: false,
+      csr: "无（每行补 0 到 max_len=4）",
+      msg: "即使在 4 条迷你混批里，2 条 Decode 陪着 4 字 Prefill 也白白浪费了 7 个 PAD 槽（43.8%）。"
+    },
+    {
+      title: "迷你混批 [1, 1, 3, 4] · Ragged 1D + CSR ★",
+      real: 9, total: 9, waste: "0.0%", ragged: true, big: false,
+      csr: "cu_seqlens = [0, 1, 2, 5, 9]",
+      msg: "★ 零填充压成 1 根 9-token 长条，靠 5 个整数下标切分各序列——QKV/MLP 零浪费，FlashInfer 按下标隔离注意力。"
+    },
+    {
+      title: "Sarathi B=256（32×1 + 1×224）· 传统矩形 [33, 224]",
+      real: 256, total: 7392, waste: "96.5%!", ragged: false, big: true,
+      csr: "无（32 条 Decode 各补 223 个 0！）",
+      msg: "✕ 灾难级浪费！真实只有 256 个 token，矩形张量却膨胀成 7,392 槽，96.5% 的显存带宽与 FLOPs 全砸在 0 上。"
+    },
+    {
+      title: "Sarathi B=256（32×1 + 1×224）· Ragged 1D + CSR ★",
+      real: 256, total: 256, waste: "0.0%", ragged: true, big: true,
+      csr: "cu_seqlens 仅 34 个整数（[0, 1, 2, …, 32, 256]）",
+      msg: "★ 瞬间收回 96.5% 浪费！32 条 Decode 与 224 字 Prefill 块严丝合缝塞进 256 槽 1D 向量，是 Chunked Prefill 落地的前提。"
+    }
+  ];
+  var ragSvg = document.getElementById("rag-svg");
+  var ragNote = document.getElementById("rag-note");
+  var ragBtns = document.querySelectorAll("#rag-btns .mask-btn");
+  function renderRag(idx) {
+    var d = RAG_DATA[idx];
+    var bad = !d.ragged;
+    var p = [];
+    p.push('<rect x="12" y="10" width="374" height="146" rx="8" fill="var(--fig-surface)" stroke="' + (bad ? 'var(--fig-bad)' : 'var(--fig-good)') + '" stroke-width="1.3"/>');
+    p.push('<text x="24" y="30" font-size="11" font-weight="600" fill="var(--fig-ink)">' + d.title + '</text>');
+    if (!d.ragged && !d.big) {
+      var rows = [1, 1, 3, 4];
+      rows.forEach(function (len, r) {
+        var ry = 42 + r * 24;
+        for (var c = 0; c < 4; c++) {
+          var isTok = c < len;
+          var col = isTok ? (len === 1 ? "var(--fig-good)" : "var(--fig-c)") : "var(--fig-bad)";
+          var op = isTok ? "0.48" : "0.14";
+          p.push('<rect x="' + (28 + c * 78) + '" y="' + ry + '" width="70" height="18" rx="3" fill="' + col + '" opacity="' + op + '" stroke="' + col + '"' + (isTok ? '' : ' stroke-dasharray="2 2"') + '/>');
+          p.push('<text x="' + (63 + c * 78) + '" y="' + (ry + 13) + '" text-anchor="middle" font-size="10" fill="' + (isTok ? 'var(--fig-ink)' : 'var(--fig-bad)') + '">' + (isTok ? (len === 1 ? 'D' + r : 'P' + (r - 1) + '[' + c + ']') : 'PAD') + '</text>');
+        }
+      });
+    } else if (d.ragged && !d.big) {
+      var segs = [
+        { x: 26, w: 36, lbl: "d0", col: "var(--fig-good)" },
+        { x: 64, w: 36, lbl: "d1", col: "var(--fig-good)" },
+        { x: 102, w: 112, lbl: "prefill A (3)", col: "var(--fig-c)" },
+        { x: 216, w: 152, lbl: "prefill B (4)", col: "var(--fig-c)" }
+      ];
+      segs.forEach(function (s) {
+        p.push('<rect x="' + s.x + '" y="48" width="' + s.w + '" height="34" rx="4" fill="' + s.col + '" opacity="0.48" stroke="' + s.col + '"/>');
+        p.push('<text x="' + (s.x + s.w / 2) + '" y="69" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">' + s.lbl + '</text>');
+      });
+      var ticks = [[26, "0"], [63, "1"], [101, "2"], [215, "5"], [368, "9"]];
+      ticks.forEach(function (t) {
+        p.push('<line x1="' + t[0] + '" y1="84" x2="' + t[0] + '" y2="96" stroke="var(--fig-a)" stroke-width="1.6"/>');
+        p.push('<text x="' + t[0] + '" y="110" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--fig-a)">' + t[1] + '</text>');
+      });
+      p.push('<text x="26" y="136" font-size="10.5" fill="var(--fig-muted)">CSR indptr 精准标定 4 条请求边界，无任何填充槽</text>');
+    } else if (!d.ragged && d.big) {
+      p.push('<rect x="26" y="44" width="344" height="72" rx="5" fill="var(--fig-bad)" opacity="0.16" stroke="var(--fig-bad)" stroke-dasharray="3 2"/>');
+      p.push('<rect x="26" y="44" width="12" height="58" rx="2" fill="var(--fig-good)" opacity="0.7"/>');
+      p.push('<rect x="26" y="102" width="344" height="14" rx="2" fill="var(--fig-c)" opacity="0.65"/>');
+      p.push('<text x="206" y="78" text-anchor="middle" font-size="12" font-weight="600" fill="var(--fig-bad)">7,136 个 PAD 零填充槽（96.5% 白算!）</text>');
+      p.push('<text x="26" y="136" font-size="10.5" fill="var(--fig-muted)">左缘细绿条 = 32 条 Decode(1 tok) · 底蓝条 = 1 条 Prefill(224 tok)</text>');
+    } else {
+      p.push('<rect x="26" y="50" width="44" height="34" rx="4" fill="var(--fig-good)" opacity="0.55" stroke="var(--fig-good)"/>');
+      p.push('<text x="48" y="71" text-anchor="middle" font-size="10" fill="var(--fig-ink)">32 D</text>');
+      p.push('<rect x="72" y="50" width="298" height="34" rx="4" fill="var(--fig-c)" opacity="0.5" stroke="var(--fig-c)"/>');
+      p.push('<text x="221" y="71" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">1 条 Prefill 块（224 tok）紧凑直拼</text>');
+      p.push('<text x="26" y="108" font-size="10.5" font-weight="600" fill="var(--fig-a)">总张量仅 [256, d] + 34 个 CSR 边界整数</text>');
+      p.push('<text x="26" y="132" font-size="10.5" fill="var(--fig-good)">✓ 相对矩形 [33, 224] 省掉 96.5% 显存与矩阵乘计算</text>');
+    }
+
+    // 右侧读数卡
+    p.push('<rect x="398" y="10" width="230" height="146" rx="8" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1.3"/>');
+    p.push('<text x="412" y="34" font-size="11" fill="var(--fig-muted)">本步真实有效 Token</text>');
+    p.push('<text x="412" y="56" font-size="13" font-weight="600" fill="var(--fig-ink)">' + d.real + ' / ' + d.total.toLocaleString() + ' 槽位</text>');
+    p.push('<text x="412" y="84" font-size="12.5" font-weight="600" fill="' + (bad ? 'var(--fig-bad)' : 'var(--fig-good)') + '">填充浪费：' + d.waste + '</text>');
+    p.push('<text x="412" y="110" font-size="10.5" fill="var(--fig-muted)">边界索引：</text>');
+    p.push('<text x="412" y="128" font-size="10" fill="var(--fig-a)">' + d.csr + '</text>');
+
+    ragSvg.innerHTML = p.join("");
+    ragNote.textContent = d.msg;
+  }
+  Array.prototype.forEach.call(ragBtns, function (b) {
+    b.addEventListener("click", function () {
+      Array.prototype.forEach.call(ragBtns, function (x) { x.classList.toggle("on", x === b); });
+      renderRag(+b.getAttribute("data-i"));
+    });
+  });
+  renderRag(1);
+
+  /* 2k. 迷你互动：CUDA Graphs & Overlap Scheduling 时间线 */
+  var OV_DATA = [
+    {
+      mode: 0, cpu: 4.9, gpu: 4.7, period: 9.6, util: "49.0%", ttft: "不增加", bad: true,
+      title: "① Eager 逐算子发射：GPU 一半时间在干等 Python",
+      msg: "GPU 实际只算 4.7 ms，但几百次逐算子 CPU 发射吃掉 4.9 ms——单步拉长到 9.6 ms，显卡一半时间都在发呆！"
+    },
+    {
+      mode: 1, cpu: 1.8, gpu: 4.6, period: 6.4, util: "71.9%", ttft: "9.6 ms 基准", bad: false,
+      title: "② + CUDA Graphs：整步 1 次重放，只剩调度气泡",
+      msg: "CUDA Graph 把几百次算子发射压成 1 次 replay()，TPOT 立刻降 33%（9.6→6.4 ms）；但 GPU 跑完仍要停下来等 1.8 ms CPU 调度。"
+    },
+    {
+      mode: 2, cpu: 1.8, gpu: 4.6, period: 4.6, util: "100.0%", ttft: "11.5 ms (+1.9ms)", bad: false,
+      title: "③ + Overlap Scheduling ★：CPU 跑在前头，GPU 零气泡",
+      msg: "★ GPU 跑第 N 步时，CPU 提前排好并发射第 N+1 步（GPU 侧占位符衔接 argmax），ITL 再降 28%（6.4→4.6 ms）；代价是新客错失 in-flight 步、TTFT 略涨 +1.9 ms。"
+    }
+  ];
+  var ovSvg = document.getElementById("ov-svg");
+  var ovNote = document.getElementById("ov-note");
+  var ovBtns = document.querySelectorAll("#ov-btns .mask-btn");
+  function renderOv(idx) {
+    var d = OV_DATA[idx];
+    var p = [];
+    p.push('<rect x="12" y="10" width="404" height="156" rx="8" fill="var(--fig-surface)" stroke="' + (d.bad ? 'var(--fig-bad)' : 'var(--fig-good)') + '" stroke-width="1.3"/>');
+    p.push('<text x="24" y="30" font-size="11" font-weight="600" fill="var(--fig-ink)">' + d.title + '</text>');
+    p.push('<text x="24" y="68" font-size="10.5" fill="var(--fig-muted)">CPU</text>');
+    p.push('<text x="24" y="108" font-size="10.5" fill="var(--fig-muted)">GPU</text>');
+
+    var sx = 58;
+    var scale = 11.4; // px per ms
+    for (var k = 0; k < 3; k++) {
+      var cpuW = Math.max(28, Math.round(d.cpu * scale));
+      var gpuW = Math.round(d.gpu * scale);
+      if (d.mode < 2) {
+        var bx = sx + k * (cpuW + gpuW + 2);
+        p.push('<rect x="' + bx + '" y="52" width="' + cpuW + '" height="22" rx="3" fill="var(--fig-warn)" opacity="0.52" stroke="var(--fig-warn)"/>');
+        p.push('<text x="' + (bx + cpuW / 2) + '" y="67" text-anchor="middle" font-size="9.5" fill="var(--fig-ink)">' + (d.mode === 0 ? '发#' : '排#') + (k + 1) + '</text>');
+        // GPU 空转气泡
+        p.push('<rect x="' + bx + '" y="92" width="' + cpuW + '" height="24" rx="3" fill="var(--fig-bad)" opacity="0.16" stroke="var(--fig-bad)" stroke-dasharray="2 2"/>');
+        if (cpuW >= 36) p.push('<text x="' + (bx + cpuW / 2) + '" y="108" text-anchor="middle" font-size="9" fill="var(--fig-bad)">空等</text>');
+        // GPU 执行
+        p.push('<rect x="' + (bx + cpuW) + '" y="92" width="' + gpuW + '" height="24" rx="3" fill="var(--fig-a)" opacity="0.55" stroke="var(--fig-a)"/>');
+        p.push('<text x="' + (bx + cpuW + gpuW / 2) + '" y="108" text-anchor="middle" font-size="10" fill="var(--fig-ink)">GPU #' + (k + 1) + '</text>');
+      } else {
+        var gx = sx + k * (gpuW + 2);
+        // CPU runs plan #(k+2) during GPU #(k+1)
+        p.push('<rect x="' + gx + '" y="52" width="' + cpuW + '" height="22" rx="3" fill="var(--fig-warn)" opacity="0.52" stroke="var(--fig-warn)"/>');
+        p.push('<text x="' + (gx + cpuW / 2) + '" y="67" text-anchor="middle" font-size="9" fill="var(--fig-ink)">排#' + (k + 2) + '</text>');
+        // GPU runs back-to-back with ZERO bubble!
+        p.push('<rect x="' + gx + '" y="92" width="' + gpuW + '" height="24" rx="3" fill="var(--fig-good)" opacity="0.58" stroke="var(--fig-good)"/>');
+        p.push('<text x="' + (gx + gpuW / 2) + '" y="108" text-anchor="middle" font-size="10" fill="var(--fig-ink)">GPU #' + (k + 1) + '</text>');
+      }
+    }
+    var footTxt = d.mode === 0
+      ? "3 步总耗时 = 28.8 ms（红色虚线 = GPU 等 CPU 的纯浪费）"
+      : d.mode === 1
+        ? "3 步总耗时 = 19.2 ms（省掉发射气泡，但仍串行等 1.8 ms 调度）"
+        : "3 步总耗时 = 13.8 ms（GPU 无缝贴合！CPU 调度时间被完全隐藏）";
+    p.push('<text x="24" y="144" font-size="10.5" fill="' + (d.mode === 2 ? 'var(--fig-good)' : 'var(--fig-muted)') + '">' + footTxt + '</text>');
+
+    // 右侧读数卡
+    p.push('<rect x="428" y="10" width="200" height="156" rx="8" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1.3"/>');
+    p.push('<text x="442" y="34" font-size="11" fill="var(--fig-muted)">单步周期（ITL / TPOT）</text>');
+    p.push('<text x="442" y="58" font-size="14" font-weight="600" fill="' + (d.bad ? 'var(--fig-bad)' : 'var(--fig-good)') + '">' + d.period.toFixed(1) + ' ms</text>');
+    p.push('<text x="442" y="86" font-size="11.5" fill="var(--fig-ink)">GPU 忙碌率：<tspan font-weight="600">' + d.util + '</tspan></text>');
+    p.push('<text x="442" y="110" font-size="11" fill="var(--fig-muted)">CPU 耗时：' + d.cpu.toFixed(1) + ' ms</text>');
+    p.push('<text x="442" y="136" font-size="10.5" fill="' + (d.mode === 2 ? 'var(--fig-warn)' : 'var(--fig-muted)') + '">新客 TTFT：' + d.ttft + '</text>');
+
+    ovSvg.innerHTML = p.join("");
+    ovNote.textContent = d.msg;
+  }
+  Array.prototype.forEach.call(ovBtns, function (b) {
+    b.addEventListener("click", function () {
+      Array.prototype.forEach.call(ovBtns, function (x) { x.classList.toggle("on", x === b); });
+      renderOv(+b.getAttribute("data-i"));
+    });
+  });
+  renderOv(2);
 
   /* 3. 搜索与分组筛选 */
   var cq = document.getElementById("cq");

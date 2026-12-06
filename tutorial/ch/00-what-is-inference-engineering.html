@@ -23,7 +23,7 @@
   <div class="sb-grid">
     <div class="sb-cell"><span class="lbl">开篇反常现象</span><b>本地 2 s → 线上 40 s</b> <span class="bad">GPU 利用率仅 30%</span></div>
     <div class="sb-cell"><span class="lbl">第 1 层（Ch01–Ch08）</span><b>手写单文件微实验</b>（CPU 秒跑机制）</div>
-    <div class="sb-cell"><span class="lbl">第 2 层（Ch09–Ch12）</span><b>拆解 &amp; 魔改 Nano-vLLM</b>（~1,200 行引擎）</div>
+    <div class="sb-cell"><span class="lbl">第 2 层（Ch09–Ch12）</span><b>双轨引擎源码</b>：Nano-vLLM（横向多卡）+ <code>scheduler</code>（纵向 10 阶）</div>
     <div class="sb-cell"><span class="lbl">第 3 层（Ch13–Ch14）</span><b>生产 vLLM / SGLang 压测与 SLO 规划</b></div>
   </div>
 </div>
@@ -227,6 +227,80 @@
     <li><b>多卡并行 / PD 分离</b> → 装下超大模型或切开两阶段干扰，换通信复杂度 → 第 12、13 章</li>
   </ul>
   <p><b>推理工程的日常工作，本质上就是在这些轴上帮业务找到既扛得住流量、又不亏钱的那个工作点。</b> <a class="mk mk-judge">[判断]</a></p>
+
+  <h3>一张全景图看懂：全书每一章到底贡献了多少真实提速？</h3>
+  <p>光看单章很容易「只见树木不见森林」。社区开源教学引擎 <a href="https://github.com/GuyOnWifi/scheduler" target="_blank" rel="noopener"><code>GuyOnWifi/scheduler</code></a><sup><a class="fn" href="https://easonhuang.dev/blog/llm_inference_engine" target="_blank" rel="noopener" title="Eason Huang · Building an LLM Inference Engine from Scratch">[9]</a></sup> 在一张消费级 <b>RTX 3060 12GB</b>（Qwen3-0.6B BF16）上，把每一步优化单独打成一个 <code>git tag</code>（<code>rung-00</code> → <code>rung-10</code>），从零跑出了 <b>150 → 2,143 tok/s（14.3×）</b> 的完整实测阶梯——正好把本教程的核心章节串成一根纵向脊椎：</p>
+
+  <figure class="fig" id="fig-00-4">
+  <div class="fig-scroll">
+  <svg viewBox="0 0 720 382" role="img" aria-label="从 KV Cache 到 torch.compile 的十阶推理引擎吞吐演化柱状图，展示每一步实测吞吐与对应教程章节">
+    <text x="16" y="24" font-size="11.5" font-weight="600" fill="var(--fig-ink)">优化阶梯（git tag）</text>
+    <text x="350" y="24" text-anchor="middle" font-size="11.5" font-weight="600" fill="var(--fig-muted)">最大吞吐（RTX 3060 · Qwen3-0.6B）</text>
+    <text x="566" y="24" text-anchor="end" font-size="11" fill="var(--fig-muted)">tok/s</text>
+    <text x="578" y="24" font-size="11.5" font-weight="600" fill="var(--fig-c)">对应章节与主效</text>
+
+    <!-- vLLM / SGLang 基线参考虚线 (2180 / 2300 * 330 + 196 = 509) -->
+    <line x1="509" y1="36" x2="509" y2="322" stroke="var(--fig-muted)" stroke-width="1.4" stroke-dasharray="4 3"/>
+    <text x="505" y="45" text-anchor="end" font-size="10.5" fill="var(--fig-muted)">vLLM 2176 / SGLang 2187</text>
+
+    <!-- 9 阶水平条（步距 30px，起点 y=56） -->
+    <text x="16" y="70" font-size="11" fill="var(--fig-ink)">02 KV Cache</text>
+    <rect x="196" y="56" width="22" height="19" rx="3" fill="var(--fig-a)" opacity="0.45"/>
+    <text x="566" y="70" text-anchor="end" font-size="11" fill="var(--fig-ink)">150</text>
+    <text x="578" y="70" font-size="10.5" fill="var(--fig-muted)">Ch01 · 步时 84→11ms</text>
+
+    <text x="16" y="100" font-size="11" fill="var(--fig-ink)">03 Continuous Batch</text>
+    <rect x="196" y="86" width="32" height="19" rx="3" fill="var(--fig-a)" opacity="0.55"/>
+    <text x="566" y="100" text-anchor="end" font-size="11" fill="var(--fig-ink)">224</text>
+    <text x="578" y="100" font-size="10.5" fill="var(--fig-muted)">Ch09 · TTFT 2241→57ms</text>
+
+    <text x="16" y="130" font-size="11" fill="var(--fig-ink)">04 Chunked Prefill</text>
+    <rect x="196" y="116" width="32" height="19" rx="3" fill="var(--fig-warn)" opacity="0.55"/>
+    <text x="566" y="130" text-anchor="end" font-size="11" fill="var(--fig-ink)">222</text>
+    <text x="578" y="130" font-size="10.5" fill="var(--fig-warn)">Ch09 · 压平 ITL p99</text>
+
+    <text x="16" y="160" font-size="11" fill="var(--fig-ink)">05 FlashAttn + Ragged</text>
+    <rect x="196" y="146" width="83" height="19" rx="3" fill="var(--fig-c)" opacity="0.65"/>
+    <text x="566" y="160" text-anchor="end" font-size="11" font-weight="600" fill="var(--fig-c)">577</text>
+    <text x="578" y="160" font-size="10.5" fill="var(--fig-c)">Ch07/09 · 2.6× 算子提速</text>
+
+    <text x="16" y="190" font-size="11" font-weight="600" fill="var(--fig-good)">06 Paged KV Cache</text>
+    <rect x="196" y="176" width="189" height="19" rx="3" fill="var(--fig-good)" opacity="0.72"/>
+    <text x="566" y="190" text-anchor="end" font-size="11" font-weight="600" fill="var(--fig-good)">1,315</text>
+    <text x="578" y="190" font-size="10.5" font-weight="600" fill="var(--fig-good)">Ch10 · ★2.28× 显存破壁</text>
+
+    <text x="16" y="220" font-size="11" fill="var(--fig-ink)">07 Prefix Caching</text>
+    <rect x="196" y="206" width="186" height="19" rx="3" fill="var(--fig-good)" opacity="0.5"/>
+    <text x="566" y="220" text-anchor="end" font-size="11" fill="var(--fig-ink)">1,296</text>
+    <text x="578" y="220" font-size="10.5" fill="var(--fig-muted)">Ch10 · 共享 TTFT 47→18</text>
+
+    <text x="16" y="250" font-size="11" fill="var(--fig-ink)">08 CUDA Graphs</text>
+    <rect x="196" y="236" width="198" height="19" rx="3" fill="var(--fig-a)" opacity="0.65"/>
+    <text x="566" y="250" text-anchor="end" font-size="11" fill="var(--fig-ink)">1,380</text>
+    <text x="578" y="250" font-size="10.5" fill="var(--fig-a)">Ch06 · TPOT 9.6→6.7ms</text>
+
+    <text x="16" y="280" font-size="11" fill="var(--fig-ink)">09 Overlap Schedule</text>
+    <rect x="196" y="266" width="208" height="19" rx="3" fill="var(--fig-a)" opacity="0.75"/>
+    <text x="566" y="280" text-anchor="end" font-size="11" fill="var(--fig-ink)">1,451</text>
+    <text x="578" y="280" font-size="10.5" fill="var(--fig-a)">Ch09 · ITL p99 ↓24%</text>
+
+    <text x="16" y="310" font-size="11" font-weight="600" fill="var(--fig-good)">10 torch.compile+调参</text>
+    <rect x="196" y="296" width="307" height="19" rx="3" fill="var(--fig-good)" opacity="0.88"/>
+    <text x="566" y="310" text-anchor="end" font-size="11" font-weight="600" fill="var(--fig-good)">2,143</text>
+    <text x="578" y="310" font-size="10.5" font-weight="600" fill="var(--fig-good)">Ch06 · +48% 逼近 98%</text>
+
+    <line x1="16" y1="330" x2="704" y2="330" stroke="var(--fig-line)" stroke-width="1"/>
+    <text x="16" y="350" font-size="10.5" fill="var(--fig-ink)">三条反直觉规律：① 最大单步跃升是显存管理（06 Paged KV 2.28×），反超算子；② 04/09 都会略伤 TTFT 换尾延迟稳定；</text>
+    <text x="16" y="369" font-size="10.5" fill="var(--fig-muted)">③ 口径诚实声明：该库为进程内直调 engine.step()，而 vLLM/SGLang 含 HTTP 流式与分词开销（~4–5 ms/tok），切忌直接划等号。</text>
+  </svg>
+  </div>
+  <figcaption>
+    <b>图 0-4</b> 从 150 到 2,143 tok/s：推理引擎 10 阶优化全景与章节映射（数据来自 <code>GuyOnWifi/scheduler</code> RTX 3060 实测）
+    <span class="fig-read">这张图在说：推理加速不是靠某一个神奇技巧，而是算子（Ch06/07）、显存管理（Ch03/10）、调度与重叠（Ch09）三层接力；此外量化（Ch08）、投机解码（Ch11）、多卡与 PD 分离（Ch12）、运维与多模态（Ch13/14）则在单卡 BF16 之外打开更大的空间。</span>
+  </figcaption>
+  </figure>
+
+  <p>因此本教程第 2 层源码拆解采用<b>双轨伴读</b>：用 <b><code>Nano-vLLM</code></b> 看横向整机架构与多卡张量并行（第 9–12 章），同时对照 <b><code>GuyOnWifi/scheduler</code></b> 的 <code>git checkout rung-XX</code> 纵向看清每一步改动在单张消费级卡上究竟换来了多少吞吐和尾延迟变化。</p>
 </section>
 
 <!-- ══ ⑤ 失效边界 ══ -->
@@ -269,8 +343,10 @@ python tutorial/labs/ch03_memory_ledger.py</code></pre>
 <section class="s-source" id="s-source">
   <h2>想深入的话</h2>
   <ul>
-    <li><a href="F-concepts.html">附录 F · 核心概念微教程（15 个全可视化概念）</a>
+    <li><a href="F-concepts.html">附录 F · 核心概念微教程（23 个全可视化概念）</a>
       <span class="why">全书随时可点进来的急救箱，读到虚线下划线术语直接点</span></li>
+    <li><a href="https://github.com/GuyOnWifi/scheduler" target="_blank" rel="noopener">GuyOnWifi/scheduler</a> &amp; <a href="https://easonhuang.dev/blog/llm_inference_engine" target="_blank" rel="noopener">Building an LLM Inference Engine from Scratch</a>
+      <span class="why">单张 RTX 3060 从零 10 阶提速 150 → 2,143 tok/s 的逐 tag 开源蓝本，与 Nano-vLLM 形成纵向/横向双轨伴读</span></li>
     <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Fcomprehensive-observability.md&amp;sec=How%20to%20diagnose">Handbook · 可观测性 §诊断表</a>
       <span class="why">「症状 → 查什么指标 → 根因 → 怎么办」四列实战排查表</span></li>
     <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=What%20about%20memory">Scaling Book · inference §What about memory?</a>
@@ -337,6 +413,7 @@ python tutorial/labs/ch03_memory_ledger.py</code></pre>
         <li><a href="../read.html?src=books%2Fweb-books%2Fscaling-book%2Finference.md&amp;sec=What%20about%20memory">Scaling Book · inference §What about memory?</a> —— 逐 token KV 公式</li>
         <li><a href="../../books/free/Machine-Learning-Systems-Vol1.pdf#page=762">Machine Learning Systems Vol I · 模型服务（p.762 起）</a></li>
         <li><a href="../read.html?src=books%2Fweb-books%2Fllm-inference-handbook%2Fdocs%2Finfrastructure-and-operations%2Fcomprehensive-observability.md&amp;sec=Why%20LLM%20inference%20needs">Handbook · 可观测性</a> —— 分层监控与诊断表</li>
+        <li><a href="https://easonhuang.dev/blog/llm_inference_engine" target="_blank" rel="noopener">Eason Huang · Building an LLM Inference Engine from Scratch</a> &amp; <a href="https://github.com/GuyOnWifi/scheduler" target="_blank" rel="noopener">GuyOnWifi/scheduler</a> —— 图 0-4 十阶实测吞吐与延迟演化数据源（RTX 3060 12GB · Qwen3-0.6B BF16）</li>
       </ul>
       <p class="basis-note">本章有 <b>3</b> 处 <code>[判断]</code>，均已在正文标出（三层章节归并、权衡轴总结、小模型优化收益边界）。</p>
     </section>

@@ -3,10 +3,12 @@ Ch09 Lab: 拆解 Nano-vLLM `scheduler.py` —— 静态批撞墙、连续批处�
 运行方式（纯 CPU，不到 1 秒完成）：
     python tutorial/labs/ch09_nano_scheduler.py
 
-本脚本浓缩还原 GeeeekExplorer/nano-vllm `nanovllm/engine/scheduler.py` 核心逻辑，并对比三代调度器：
+本脚本浓缩还原 GeeeekExplorer/nano-vllm `nanovllm/engine/scheduler.py` 核心逻辑，并对比现代调度五步演化：
   1. 实验 1：9 条短请求 (50 tok) + 1 条长请求 (2000 tok) —— 静态批 87.8% 槽位空转 vs Nano-vLLM 连续批短请求提速 40×
   2. 实验 2：Prefill 停顿 vs Sarathi-Serve 分块预填充（B=256, D=32, P=4000）—— 消除生成停顿并画出 TTFT / ITL 权衡
   3. 实验 3：实时运行 NanoScheduler + BlockManager，亲眼看 KV 显存吃紧时 `preempt()` 把队尾请求踢回 waiting 的全过程
+  4. 实验 4：Ragged Tensor + CSR (`cu_seqlens`) 混批打包 —— 对比矩形零填充 96.5% 浪费 vs 1D 紧凑打包 0% 浪费
+  5. 实验 5：Overlap Scheduling（重叠调度）离散事件仿真 —— 亲眼看 GPU 空转气泡归零、ITL 降 28%，以及新请求多等 1 个 in-flight step 的 TTFT 代价
 """
 
 from collections import deque
@@ -284,10 +286,100 @@ def exp3_nano_preemption_trace():
                 tag = f"  <-- Seq {done_ids} 完成并归还全部物理块（空块={free_n}）"
             print(f"  Step {step:3d} [{mode}] batch={str(ids):<10} running={[s.seq_id for s in sched.running]} waiting={[s.seq_id for s in sched.waiting]} free_blocks={free_n:2d}{tag}")
 
-    print(f"  -> 全程 {step} 步完成全部 3 条请求，无一 OOM！共发生 {preempt_events} 次 preempt() 抢占与重入。")
+    print(f"  -> 全程 {step} 步完成全部 3 条请求，无一 OOM！共发生 {preempt_events} 次 preempt() 抢占与重入。\n")
+
+
+# ==============================================================================
+# 实验 4：Ragged Tensor + CSR (cu_seqlens / indptr) 混批紧凑打包
+# ==============================================================================
+
+def pack_ragged_csr(seqs_tokens: list[list[int]]) -> tuple[list[int], list[int]]:
+    """把变长序列无填充压进一根 1D 向量，并返回 CSR 边界下标 cu_seqlens (indptr)。"""
+    packed: list[int] = []
+    cu_seqlens = [0]
+    for toks in seqs_tokens:
+        packed.extend(toks)
+        cu_seqlens.append(len(packed))
+    return packed, cu_seqlens
+
+
+def exp4_ragged_csr_packing():
+    print("=== [实验 4] Ragged Tensor (CSR) 混批打包：消灭 96.5% 矩形零填充浪费 ===")
+    # 场景 A：4 条迷你混批（2 条 decode 1 tok + 2 条 prefill chunk 3 tok / 4 tok）
+    mini_batch = [[101], [202], [301, 302, 303], [401, 402, 403, 404]]
+    packed, cu = pack_ragged_csr(mini_batch)
+    # 校验无损还原
+    unpacked = [packed[cu[i]:cu[i + 1]] for i in range(len(mini_batch))]
+    assert unpacked == mini_batch, "CSR unpack mismatch!"
+
+    padded_a = len(mini_batch) * max(len(s) for s in mini_batch)
+    waste_a = (1.0 - len(packed) / padded_a) * 100
+    print(f"  [迷你混批: 2 条 Decode(1) + 2 条 Prefill(3, 4)]")
+    print(f"    传统矩形 Padded [4, 4] = {padded_a:2d} 槽位 (零填充浪费 {waste_a:.1f}%)")
+    print(f"    Ragged 1D packed       = {packed} (共 {len(packed)} tok, 0.0% 浪费)")
+    print(f"    CSR indptr (cu_seqlens)= {cu}  -> 无损还原校验通过 (assert OK)")
+
+    # 场景 B：真实 Sarathi-Serve 混合批（32 条 Decode × 1 tok + 1 条 Prefill chunk × 224 tok = B=256）
+    hybrid_lens = [1] * 32 + [224]
+    real_toks = sum(hybrid_lens)
+    padded_b = len(hybrid_lens) * max(hybrid_lens)
+    waste_b = (1.0 - real_toks / padded_b) * 100
+    print(f"  [真实 Sarathi 混合批 B=256: 32 条 Decode(1) + 1 条 Prefill(224)]")
+    print(f"    传统矩形 Padded [33, 224] = {padded_b:,d} 槽位 | 真实仅 {real_toks} tok -> 浪费 {waste_b:.1f}%!")
+    print(f"    Ragged 1D packed          = {real_toks:,d} 槽位 | CSR 仅 34 个整数 -> 浪费 0.0% (FlashInfer/FA 变长核直食)\n")
+
+
+# ==============================================================================
+# 实验 5：Overlap Scheduling（重叠调度）离散事件时间线仿真
+# ==============================================================================
+
+def exp5_overlap_scheduling():
+    print("=== [实验 5] Overlap Scheduling（重叠调度）：消除 CPU 气泡，以及 TTFT 的 +1 步代价 ===")
+    # 参数贴近快 GPU 场景（FlashInfer + CUDA Graphs 后：单步 GPU 4.6 ms，CPU 调度+准备 1.8 ms）
+    cpu_ms = 1.8
+    gpu_ms = 4.6
+    n_steps = 100
+    n_probe = 1000  # 均匀采样 1000 个新请求到达时刻，测严格期望 TTFT
+
+    # 1. 无重叠（串行：每步先 CPU 调度 1.8ms，再 GPU 执行 4.6ms -> 周期 6.4ms）
+    no_ov_period = cpu_ms + gpu_ms
+    no_ov_gpu_util = gpu_ms / no_ov_period * 100
+    no_ov_tps = 1000.0 / no_ov_period
+    # 在周期 [0, no_ov_period) 内到达的新请求错过本步调度，等至下周期开始并跑完该步：
+    no_ov_ttfts = [(no_ov_period - (i + 0.5) / n_probe * no_ov_period) + no_ov_period for i in range(n_probe)]
+    no_ov_ttft_avg = sum(no_ov_ttfts) / n_probe
+
+    # 2. 1-Step 重叠调度（GPU 跑第 N 步的同时，CPU 异步 plan 第 N+1 步 -> 周期 max(cpu, gpu) = 4.6ms）
+    ov_period = max(cpu_ms, gpu_ms)
+    ov_gpu_util = gpu_ms / ov_period * 100
+    ov_tps = 1000.0 / ov_period
+    # 关键权衡：第 N 步刚启动时 CPU 已经把第 N+1 步(in-flight)锁进发射队列；
+    # 因此在第 N 步进行中到达的新请求必须跨过 in-flight 的第 N+1 步，在第 N+2 步才完成首个 token！
+    ov_ttfts = [(ov_period - (i + 0.5) / n_probe * ov_period) + 2 * ov_period for i in range(n_probe)]
+    ov_ttft_avg = sum(ov_ttfts) / n_probe
+
+    itl_drop_pct = (1.0 - ov_period / no_ov_period) * 100
+    tps_gain_pct = (ov_tps / no_ov_tps - 1.0) * 100
+    ttft_delta_ms = ov_ttft_avg - no_ov_ttft_avg
+
+    print(f"  工况设定: CPU 调度/发射={cpu_ms:.1f} ms | GPU 单步执行={gpu_ms:.1f} ms（模拟 CUDA Graph 之后）")
+    print(f"  {'调度模式':<22} {'单步周期(ITL)':>13} {'GPU 忙碌率':>11} {'单流步率':>12} {'新客均 TTFT':>13}")
+    print("  " + "-" * 76)
+    print(f"  {'无重叠 (串行等 CPU)':<20} {no_ov_period:>10.2f} ms {no_ov_gpu_util:>10.1f}% {no_ov_tps:>8.1f} 步/s {no_ov_ttft_avg:>10.2f} ms")
+    print(f"  {'1-Step 重叠调度 ★':<21} {ov_period:>10.2f} ms {ov_gpu_util:>10.1f}% {ov_tps:>8.1f} 步/s {ov_ttft_avg:>10.2f} ms")
+    print(f"  -> 收益: GPU 气泡 {100-no_ov_gpu_util:.1f}% -> {100-ov_gpu_util:.1f}% | ITL 降 {itl_drop_pct:.1f}% | 稳态吞吐 +{tps_gain_pct:.1f}%")
+    print(f"  -> 代价: 因第 N+1 步已提前发射(in-flight)，新请求均 TTFT 略增 +{ttft_delta_ms:.2f} ms（复现 GuyOnWifi/scheduler rung-09 实测规律！）")
+
+    # 3. 额外核验：如果 CPU 比 GPU 更慢（cpu=6.0ms > gpu=4.6ms），重叠调度也会退化成 CPU-bound！
+    slow_cpu = 6.0
+    slow_period = max(slow_cpu, gpu_ms)
+    print(f"  [边界核验] 若 CPU 膨胀至 {slow_cpu:.1f} ms (> GPU {gpu_ms:.1f} ms): 即使开重叠，步时也卡死在 {slow_period:.1f} ms (GPU 仅 {gpu_ms/slow_period*100:.1f}%)")
+    assert ov_period == gpu_ms and ov_ttft_avg > no_ov_ttft_avg
 
 
 if __name__ == "__main__":
     exp1_static_vs_continuous()
     exp2_chunked_prefill()
     exp3_nano_preemption_trace()
+    exp4_ragged_csr_packing()
+    exp5_overlap_scheduling()

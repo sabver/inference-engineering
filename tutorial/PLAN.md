@@ -807,4 +807,5 @@ v1 已完成全部 15 章 + 5 附录的技术定稿与审计封版。v2 在**完
 | **v2-M3 Phase 0 & 2 连贯闭环** | Ch00 导论 + Ch05 GPU 心智模型、Ch06 Kernel 与融合、Ch07 手写 FlashAttention（+ 附录 F 扩至 15 概念） | 已完成 |
 | **v2-M4 Phase 3 量化与 Nano-vLLM 闭环** | Ch08 量化 + Ch09 `scheduler.py` 调度 + Ch11 投机解码 + Ch12 并行与 PD 分离（+ 附录 F 扩至 19 概念） | 已完成 |
 | **v2-M5 Phase 4 生产与多模态收口** | Ch13 服务工程 + Ch14 其他模态（+ 附录 F 扩至 21 概念，全书 15 章 100% 完工） | 已完成 |
+| **v2-M6 现代引擎补强包** | 吸收 `GuyOnWifi/scheduler` 10 阶演进：Ch00 全景映射图 + Ch06 第三堵墙（CUDA Graphs / `@torch.compiler.disable`）+ Ch09 Ragged CSR 与 Overlap Scheduling 实验 + 附录 F 扩至 23 概念 | 已完成 |
 
