@@ -961,9 +961,78 @@
       return out;
     }
 
+    /* 修复 CommonMark 遇到中文与标点紧挨 **（如 **算力（FP8）**决定 或 触发**「闲置税」**）时无法闭合的问题。
+       逐行扫描，跳过行内反引号与 $...$ 公式，只把含标点边界的 **...** 转为 <strong>...</strong>。 */
+    function fixCjkBold(text) {
+      if (text.indexOf("**") < 0) return text;
+      var PUNCT_START = /^[「『（《【“‘(\["'`]/;
+      var PUNCT_END = /[」』）》】”’)\]"'`%?!！？。，；：]$/;
+      return text.split("\n").map(function (line) {
+        if (line.indexOf("**") < 0) return line;
+        var out = "", i = 0, n = line.length;
+        while (i < n) {
+          /* 跳过行内反引号 */
+          if (line.charCodeAt(i) === 0x60) {
+            var t = 1;
+            while (i + t < n && line.charCodeAt(i + t) === 0x60) t++;
+            var endT = line.indexOf(line.slice(i, i + t), i + t);
+            if (endT >= 0) { out += line.slice(i, endT + t); i = endT + t; continue; }
+            out += line.slice(i, i + t); i += t; continue;
+          }
+          /* 跳过行内公式 $...$ / $$...$$ */
+          if (line.charCodeAt(i) === 0x24) {
+            var d = (i + 1 < n && line.charCodeAt(i + 1) === 0x24) ? 2 : 1;
+            var endD = line.indexOf(d === 2 ? "$$" : "$", i + d);
+            if (endD > i + d) { out += line.slice(i, endD + d); i = endD + d; continue; }
+          }
+          /* 检测到非转义、非 *** 的 ** 起始 */
+          if (line.charCodeAt(i) === 0x2A && line.charCodeAt(i + 1) === 0x2A &&
+              line.charCodeAt(i + 2) !== 0x2A && (i === 0 || line.charCodeAt(i - 1) !== 0x5C)) {
+            /* 向前找本行对应的闭合 **（跳过内部反引号与公式） */
+            var j = i + 2, closeAt = -1;
+            while (j < n) {
+              if (line.charCodeAt(j) === 0x60) {
+                var t2 = 1;
+                while (j + t2 < n && line.charCodeAt(j + t2) === 0x60) t2++;
+                var e2 = line.indexOf(line.slice(j, j + t2), j + t2);
+                if (e2 >= 0) { j = e2 + t2; continue; }
+                j += t2; continue;
+              }
+              if (line.charCodeAt(j) === 0x24) {
+                var d2 = (j + 1 < n && line.charCodeAt(j + 1) === 0x24) ? 2 : 1;
+                var ed2 = line.indexOf(d2 === 2 ? "$$" : "$", j + d2);
+                if (ed2 > j + d2) { j = ed2 + d2; continue; }
+              }
+              if (line.charCodeAt(j) === 0x2A && line.charCodeAt(j + 1) === 0x2A &&
+                  line.charCodeAt(j + 2) !== 0x2A && line.charCodeAt(j - 1) !== 0x5C) {
+                closeAt = j;
+                break;
+              }
+              j++;
+            }
+            if (closeAt > i + 2) {
+              var inner = line.slice(i + 2, closeAt);
+              var needFix = !/^\s|\s$/.test(inner) && (PUNCT_START.test(inner) || PUNCT_END.test(inner));
+              if (needFix) {
+                out += "<strong>" + inner + "</strong>";
+              } else {
+                out += "**" + inner + "**";
+              }
+              i = closeAt + 2;
+              continue;
+            }
+          }
+          out += line.charAt(i);
+          i++;
+        }
+        return out;
+      }).join("\n");
+    }
+
     function preprocessInlineFragments(text) {
       /* 先提取 <d-footnote>...</d-footnote>（内部可能包含反引号代码，也可能紧跟反引号） */
       text = extractFootnotes(text);
+      text = fixCjkBold(text);
 
       /* {% raw %}...{% endraw %} 也可能包含反引号代码（如 profiling.md 第 278 行） */
       text = text.replace(/\{%\s*raw\s*%\}([\s\S]*?)\{%\s*endraw\s*%\}/g, function (_, inner) {

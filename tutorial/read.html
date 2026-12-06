@@ -3,34 +3,68 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>阅读器 · 推理工程教程</title>
+<title>伴读阅读器 · 推理工程教程</title>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
 <link rel="stylesheet" href="app/tutorial.css">
 <link rel="stylesheet" href="app/vendor/katex/katex.min.css">
-<style>
-.src-head{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:1.1rem 1.2rem;margin:1.5rem 0}
-.src-head h1{font-size:1.18rem;margin-bottom:.4rem}
-.src-meta{font:400 .78rem/1.8 var(--font-m);color:var(--muted)}
-.src-meta a{text-decoration:none}
-.src-path{word-break:break-all}
-.toc-side{background:var(--surface-2);border:1px solid var(--line);border-radius:10px;padding:.9rem 1.05rem;margin:1rem 0 1.4rem;font-size:.9rem}
-.toc-side b{display:block;font:500 .7rem/1 var(--font-m);letter-spacing:.08em;text-transform:uppercase;color:var(--muted);margin-bottom:.55rem}
-.toc-side ol{margin:0;padding-left:1.25rem}
-.toc-side li{margin:.2rem 0}
-.toc-side li.toc-h3{margin-left:1rem;font-size:.86rem;list-style-type:circle}
-.toc-side a{text-decoration:none}
-.toc-side a:hover{text-decoration:underline}
-.err{background:var(--gate-soft);border:1px solid var(--gate);border-radius:10px;padding:1rem 1.1rem;margin:1.5rem 0}
-</style>
+<link rel="stylesheet" href="app/reader.css">
 </head>
 <body>
 <nav id="site-nav"></nav>
-<div class="wrap">
-  <div id="head"></div>
-  <main class="md-body" id="out"><p style="color:var(--muted)">加载中…</p></main>
-  <footer style="padding:2rem 0 3rem;margin-top:2rem;border-top:1px solid var(--line);color:var(--muted);font-size:.85rem">
-    <p>本页在你的浏览器里离线渲染本地文件（markdown-it + KaTeX），不保存副本。版权与许可以原项目为准，上方已标注。</p>
-  </footer>
+
+<div class="rbar" id="rbar">
+  <div class="rbar-in">
+    <div class="rbar-title" id="rbar-title">阅读器<small id="rbar-sub"></small></div>
+    <div class="rbar-group" id="mode-grp" role="group" aria-label="阅读布局">
+      <button type="button" class="rbar-seg is-on" data-mode="split">左文右解</button>
+      <button type="button" class="rbar-seg" data-mode="orig">仅看原文</button>
+      <button type="button" class="rbar-seg" data-mode="guide">仅看解说</button>
+    </div>
+    <button type="button" class="rbar-btn is-on" id="btn-sync" title="滚动左侧原文时自动联动右侧对应解说">联动：开</button>
+    <button type="button" class="rbar-btn" id="btn-lib" title="浏览全部英文原著的中文伴读解说">伴读目录 (<span id="lib-cnt">…</span>)</button>
+    <button type="button" class="rbar-btn" id="btn-theme" title="切换浅色/深色主题">主题</button>
+  </div>
+</div>
+
+<div class="reader-shell is-single-orig" id="reader-shell" data-mobile-tab="orig">
+  <div class="pane-orig" id="pane-orig">
+    <div class="pane-inner">
+      <div id="head"></div>
+      <main class="md-body" id="out"><p style="color:var(--muted)">加载中…</p></main>
+      <footer style="padding:2rem 0 2rem;margin-top:2rem;border-top:1px solid var(--line);color:var(--muted);font-size:.83rem">
+        <p>左侧在你的浏览器里离线渲染本地原文件（markdown-it + KaTeX），不保存副本；右侧为原创中文教学伴读与可视化。版权与许可以原项目为准。</p>
+      </footer>
+    </div>
+  </div>
+
+  <div class="reader-splitter" id="reader-splitter" role="separator" aria-orientation="vertical" aria-label="拖拽调整左右栏宽度，双击还原" title="拖拽调整宽度，双击还原 50/50"></div>
+
+  <aside class="pane-guide" id="pane-guide" aria-label="中文伴读解说与可视化">
+    <div class="pane-inner">
+      <div id="guide-out"><p style="color:var(--muted)">正在加载伴读解说…</p></div>
+    </div>
+  </aside>
+</div>
+
+<div class="lib-backdrop" id="lib-backdrop" hidden>
+  <div class="lib-drawer" role="dialog" aria-modal="true" aria-label="英文原著伴读目录">
+    <div class="lib-head">
+      <h2>英文原著伴读目录</h2>
+      <button type="button" class="rbar-btn" id="lib-close">关闭</button>
+    </div>
+    <div class="lib-search-row">
+      <input type="search" id="lib-q" placeholder="搜索篇名、主题、术语（如 roofline、KV、GPU…）" autocomplete="off">
+      <select id="lib-model" aria-label="按心智模型筛选">
+        <option value="">全部 5 种心智模型</option>
+        <option value="3b1b">3Blue1Brown · 具体→视觉→公式</option>
+        <option value="ostep">OSTEP · 核心难题破案</option>
+        <option value="build">Build-to-Understand · 机器演进</option>
+        <option value="wholegame">Whole Game · 先打整场球</option>
+        <option value="diataxis">Diátaxis · 指南与决策查表</option>
+      </select>
+    </div>
+    <div class="lib-list" id="lib-list"></div>
+  </div>
 </div>
 
 <script src="app/toc.js"></script>
@@ -38,6 +72,8 @@
 <script src="app/vendor/markdown-it.min.js"></script>
 <script src="app/vendor/katex/katex.min.js"></script>
 <script src="app/md.js"></script>
+<script src="app/guide-viz.js"></script>
+<script src="app/guide.js"></script>
 <script>
 (function () {
   "use strict";
@@ -49,10 +85,182 @@
   var q = new URLSearchParams(location.search);
   var src = (q.get("src") || "").trim();     // 相对项目根的路径，如 books/web-books/scaling-book/roofline.md
   var sec = (q.get("sec") || "").trim();     // 可选：只渲染某一节
-  var head = document.getElementById("head"), out = document.getElementById("out");
+  var openLib = q.get("lib") === "1";
 
-  if (!src || src.indexOf("..") >= 0 || /^[a-z]+:/i.test(src)) {
-    out.innerHTML = '<div class="err">缺少或非法的 <code>src</code> 参数。用法：<code>read.html?src=books/.../roofline.md</code></div>';
+  var head = document.getElementById("head");
+  var out = document.getElementById("out");
+  var guideOut = document.getElementById("guide-out");
+  var shell = document.getElementById("reader-shell");
+  var origPane = document.getElementById("pane-orig");
+  var guidePane = document.getElementById("pane-guide");
+  var splitter = document.getElementById("reader-splitter");
+  var rbar = document.getElementById("rbar");
+  var rbarTitle = document.getElementById("rbar-title");
+  var modeGrp = document.getElementById("mode-grp");
+  var btnSync = document.getElementById("btn-sync");
+  var btnLib = document.getElementById("btn-lib");
+  var btnTheme = document.getElementById("btn-theme");
+  var libBackdrop = document.getElementById("lib-backdrop");
+  var libClose = document.getElementById("lib-close");
+
+  /* 同步顶栏高度，确保双栏精确铺满视口 */
+  function syncHeights() {
+    var nav = document.getElementById("site-nav");
+    if (nav && nav.offsetHeight) {
+      document.documentElement.style.setProperty("--navh", nav.offsetHeight + "px");
+    }
+    if (rbar && rbar.offsetHeight) {
+      document.documentElement.style.setProperty("--rbarh", rbar.offsetHeight + "px");
+    }
+  }
+  syncHeights();
+  window.addEventListener("resize", syncHeights);
+
+  /* 主题切换（auto / light / dark） */
+  var THEME_KEY = "ie-reader-theme";
+  function applyTheme(t) {
+    if (t === "light" || t === "dark") {
+      document.documentElement.setAttribute("data-theme", t);
+      btnTheme.textContent = t === "dark" ? "主题：深" : "主题：浅";
+    } else {
+      document.documentElement.removeAttribute("data-theme");
+      btnTheme.textContent = "主题：自动";
+    }
+  }
+  try { applyTheme(localStorage.getItem(THEME_KEY) || ""); } catch (e) { applyTheme(""); }
+  btnTheme.addEventListener("click", function () {
+    var cur = document.documentElement.getAttribute("data-theme") || "";
+    var next = cur === "" ? "dark" : cur === "dark" ? "light" : "";
+    try { if (next) localStorage.setItem(THEME_KEY, next); else localStorage.removeItem(THEME_KEY); } catch (e) {}
+    applyTheme(next);
+  });
+
+  /* 伴读目录抽屉 */
+  if (window.IEGuide && window.IEGuide.initLibrary) {
+    window.IEGuide.initLibrary({
+      backdrop: libBackdrop,
+      listEl: document.getElementById("lib-list"),
+      searchEl: document.getElementById("lib-q"),
+      modelEl: document.getElementById("lib-model"),
+      currentSrc: src,
+      countBadge: document.getElementById("lib-cnt")
+    });
+  }
+  btnLib.addEventListener("click", function () {
+    libBackdrop.hidden = false;
+    var qIn = document.getElementById("lib-q");
+    if (qIn) setTimeout(function () { qIn.focus(); }, 30);
+  });
+  libClose.addEventListener("click", function () { libBackdrop.hidden = true; });
+  if (openLib) libBackdrop.hidden = false;
+
+  /* 布局模式管理（split / orig / guide）与联动开关 */
+  var MODE_KEY = "ie-reader-mode";
+  var SYNC_KEY = "ie-reader-sync";
+  var SPLIT_KEY = "ie-reader-split";
+  var hasGuide = false;
+  var syncOn = true;
+  try {
+    var sv = localStorage.getItem(SYNC_KEY);
+    if (sv === "0") syncOn = false;
+  } catch (e) {}
+
+  function refreshSyncBtn() {
+    btnSync.classList.toggle("is-on", syncOn);
+    btnSync.textContent = syncOn ? "联动：开" : "联动：关";
+  }
+  refreshSyncBtn();
+  btnSync.addEventListener("click", function () {
+    syncOn = !syncOn;
+    try { localStorage.setItem(SYNC_KEY, syncOn ? "1" : "0"); } catch (e) {}
+    refreshSyncBtn();
+  });
+
+  function setMode(mode, persist) {
+    if (!hasGuide && mode !== "orig") mode = "orig";
+    shell.classList.remove("is-split", "is-single-orig", "is-single-guide");
+    if (mode === "split") {
+      shell.classList.add("is-split");
+    } else if (mode === "guide") {
+      shell.classList.add("is-single-guide");
+      shell.setAttribute("data-mobile-tab", "guide");
+    } else {
+      shell.classList.add("is-single-orig");
+      shell.setAttribute("data-mobile-tab", "orig");
+    }
+    Array.prototype.forEach.call(modeGrp.querySelectorAll(".rbar-seg"), function (b) {
+      b.classList.toggle("is-on", b.getAttribute("data-mode") === mode);
+    });
+    if (persist) {
+      try { localStorage.setItem(MODE_KEY, mode); } catch (e) {}
+    }
+    syncHeights();
+  }
+
+  modeGrp.addEventListener("click", function (e) {
+    var b = e.target.closest(".rbar-seg");
+    if (!b) return;
+    var m = b.getAttribute("data-mode");
+    if (window.innerWidth < 1024 && m === "split") {
+      /* 窄屏下切换原文/解说 */
+      var curTab = shell.getAttribute("data-mobile-tab") || "orig";
+      shell.setAttribute("data-mobile-tab", curTab === "orig" ? "guide" : "orig");
+      setMode("split", false);
+      return;
+    }
+    setMode(m, true);
+  });
+
+  /* 拖拽分割线调整左右宽度 */
+  try {
+    var savedSplit = parseFloat(localStorage.getItem(SPLIT_KEY));
+    if (savedSplit >= 30 && savedSplit <= 70) {
+      document.documentElement.style.setProperty("--split-left", savedSplit + "%");
+    }
+  } catch (e) {}
+
+  var dragging = false;
+  splitter.addEventListener("pointerdown", function (e) {
+    dragging = true;
+    splitter.classList.add("is-dragging");
+    document.body.classList.add("is-resizing");
+    splitter.setPointerCapture(e.pointerId);
+  });
+  splitter.addEventListener("pointermove", function (e) {
+    if (!dragging) return;
+    var pct = Math.max(30, Math.min(70, (e.clientX / window.innerWidth) * 100));
+    document.documentElement.style.setProperty("--split-left", pct.toFixed(2) + "%");
+  });
+  function endDrag(e) {
+    if (!dragging) return;
+    dragging = false;
+    splitter.classList.remove("is-dragging");
+    document.body.classList.remove("is-resizing");
+    var val = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--split-left"));
+    if (val >= 30 && val <= 70) {
+      try { localStorage.setItem(SPLIT_KEY, val.toFixed(1)); } catch (err) {}
+    }
+    try { splitter.releasePointerCapture(e.pointerId); } catch (err) {}
+  }
+  splitter.addEventListener("pointerup", endDrag);
+  splitter.addEventListener("pointercancel", endDrag);
+  splitter.addEventListener("dblclick", function () {
+    document.documentElement.style.setProperty("--split-left", "50%");
+    try { localStorage.setItem(SPLIT_KEY, "50"); } catch (e) {}
+  });
+
+  /* 校验 src 参数（无 src 时自动跳到示例或打开伴读目录） */
+  if (!src) {
+    out.innerHTML = '<div class="err">请从顶栏点击<b>「伴读目录」</b>选择任意英文原著，或使用参数 <code>read.html?src=books/web-books/scaling-book/roofline.md</code>。</div>';
+    modeGrp.style.display = "none";
+    btnSync.style.display = "none";
+    libBackdrop.hidden = false;
+    return;
+  }
+  if (src.indexOf("..") >= 0 || /^[a-z]+:/i.test(src)) {
+    out.innerHTML = '<div class="err">非法的 <code>src</code> 参数。用法：<code>read.html?src=books/.../roofline.md</code></div>';
+    modeGrp.style.display = "none";
+    btnSync.style.display = "none";
     return;
   }
 
@@ -65,9 +273,10 @@
     needBib
       ? fetch("../books/web-books/scaling-book/assets/bibliography/main.bib")
           .then(function (r) { return r.ok ? r.text() : ""; }).catch(function () { return ""; })
-      : Promise.resolve("")
+      : Promise.resolve(""),
+    window.IEGuide ? window.IEGuide.loadFor(src).catch(function () { return null; }) : Promise.resolve(null)
   ]).then(function (res) {
-    var text = res[0], meta = res[1], bibText = res[2];
+    var text = res[0], meta = res[1], bibText = res[2], guide = res[3];
     var info = null;
     if (meta && meta.sources) {
       Object.keys(meta.sources).forEach(function (k) {
@@ -79,8 +288,10 @@
       });
     }
 
-    var pageTitle = info ? info.title : src.split("/").pop();
-    document.title = pageTitle + (sec ? " · " + sec : "") + " · 阅读器";
+    var pageTitle = (guide && guide.enTitle) ? guide.enTitle : (info ? info.title : src.split("/").pop());
+    document.title = (guide && guide.title ? guide.title + " · " : "") + pageTitle + (sec ? " · " + sec : "") + " · 伴读阅读器";
+    rbarTitle.innerHTML = esc(guide && guide.title ? guide.title : pageTitle) +
+      "<small>" + esc(guide && guide.book ? guide.book : src) + "</small>";
 
     head.innerHTML =
       '<div class="src-head"><h1>' + esc(pageTitle) + "</h1>" +
@@ -109,7 +320,6 @@
       rootPrefix: "../"
     });
 
-    /* 统一改写相对链接/跨书互链/图片/iframe 并绑定交互（Tabs 等） */
     IEMd.enhance(out, {
       srcPath: src,
       readerBase: "read.html",
@@ -117,7 +327,7 @@
       isSectionView: isSectionView
     });
 
-    /* 本页目录（排除文末 Footnotes 标题与卡片墙内部标题） */
+    /* 本页折叠目录（分栏模式下默认折叠，节省首屏正文空间） */
     var hs = Array.prototype.filter.call(out.querySelectorAll("h2[id], h3[id]"), function (h) {
       return !(h.closest && (h.closest(".md-footnotes") || h.closest(".md-details") || h.closest(".md-linklist")));
     });
@@ -126,8 +336,48 @@
         var cls = h.tagName === "H3" ? ' class="toc-h3"' : "";
         return '<li' + cls + '><a href="#' + esc(h.id) + '">' + esc(h.textContent) + "</a></li>";
       }).join("");
-      head.insertAdjacentHTML("beforeend", '<div class="toc-side"><b>本页小节</b><ol>' + items + "</ol></div>");
+      head.insertAdjacentHTML("beforeend",
+        '<details class="toc-side"' + (guide ? "" : " open") + "><summary>原文小节目录（" + hs.length + " 节）</summary><ol>" + items + "</ol></details>");
     }
+
+    /* 挂载右侧伴读解说 */
+    hasGuide = !!guide;
+    if (hasGuide) {
+      modeGrp.style.display = "";
+      btnSync.style.display = "";
+      var wantMode = "split";
+      try {
+        var saved = localStorage.getItem(MODE_KEY);
+        if (saved === "split" || saved === "orig" || saved === "guide") wantMode = saved;
+      } catch (e) {}
+      setMode(wantMode, false);
+      if (window.IEGuide && window.IEGuide.mount) {
+        window.IEGuide.mount({
+          guide: guide,
+          srcPath: src,
+          sec: sec,
+          origOut: out,
+          guideOut: guideOut,
+          origPane: origPane,
+          guidePane: guidePane,
+          isSyncOn: function () { return syncOn; },
+          onMobileSwitch: function (tab) {
+            if (window.innerWidth < 1024) {
+              shell.setAttribute("data-mobile-tab", tab);
+            }
+          }
+        });
+      }
+    } else {
+      modeGrp.style.display = "none";
+      btnSync.style.display = "none";
+      setMode("orig", false);
+      if (window.IEGuide && window.IEGuide.mount) {
+        window.IEGuide.mount({ guide: null, srcPath: src, origOut: out, guideOut: guideOut });
+      }
+    }
+
+    syncHeights();
 
     if (location.hash) {
       var targetId = decodeURIComponent(location.hash.slice(1));
