@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ch11 · 低精度浮点（BF16 / FP8 / NVFP4）与块缩放算子</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../app/tutorial.css">
+</head>
+<body>
+<nav id="site-nav"></nav>
+
+<main class="chapter wrap" data-ch="11">
+
+<header class="ch-head">
+  <p class="ch-kicker">Ch11 · Phase 3 · 3Blue1Brown 比特解剖与代数推导：彻底看懂 BF16 / FP8 / NVFP4 与块缩放融合内核</p>
+  <h1>低精度浮点（BF16 / FP8 / NVFP4）与块缩放算子</h1>
+  <p class="ch-question">FP8 E4M3 最大只能表示 448、NVFP4 一共只有 16 个离散数字——这 448 和 6 是怎么从二进制算出来的？为什么现代千亿大模型加一层「块缩放」就能直接把低精度数字送进 Tensor Core，带宽算力双翻倍还不掉精度？</p>
+  <div class="ch-targets">
+    <span class="pill mm">主模型：3Blue1Brown（比特手算 → 视觉 → 块缩放代数）</span>
+    <span class="pill lg">硬件：RTX 4070 (SM 8.9 原生 FP8) · Blackwell NVFP4</span>
+    <span class="pill lc">依据：Micikevicius FP8 论文 · PTX tcgen05</span>
+    <span class="pill">实验：labs/ch11_fp8_nvfp4_lab.py</span>
+  </div>
+</header>
+
+<div class="scoreboard">
+  <h3>位宽压缩的双倍红利（HBM 带宽减半 × Tensor Core 峰值翻倍）</h3>
+  <div class="sb-grid">
+    <div class="sb-cell"><span class="lbl">FP32（32-bit 累加基线）</span><b>4 B / 数 · 4070 29.15 TF</b> <span class="bad">1× 基准 · 只做累加器</span></div>
+    <div class="sb-cell"><span class="lbl">BF16 / FP16（16-bit · FP32 累加）</span><b>2 B / 数 · 4070 58.3 TF</b> <span class="delta">2× 带宽 &amp; 算力 · LLM 主力</span></div>
+    <div class="sb-cell"><span class="lbl">FP8 E4M3 / E5M2（8-bit · FP32 累加）</span><b>1 B / 数 · 4070 116.6 TF</b> <span class="delta">4× 吞吐 · Ada/Hopper 原生!</span></div>
+    <div class="sb-cell"><span class="lbl">NVFP4 E2M1（4-bit + 双级 Scale）</span><b>0.5 B / 数 · B200 9.0 PF Dense</b> <span class="delta">8× 吞吐 · 1×16 微块缩放!</span></div>
+  </div>
+</div>
+
+<!-- ══ 01 起点：Concrete First — 从二进制亲手算出 448 和 6.0！ ══ -->
+<section class="s-scene" id="s-scene" data-eyebrow="01 · 比特手算：亲手算出 448 和 6.0 是怎么来的">
+  <h2>先别背表！用 1 条万能公式亲手解码 FP8 E4M3 与 NVFP4</h2>
+  <p>回到 Ch00 的 Roofline：把张量位宽从 FP16 砍半到 <b><a class="concept" href="F-concepts.html#c-low-precision">FP8</a></b>（或再砍半到 <b>NVFP4</b>），是极少数能<strong>同时把显存带宽墙和 Tensor Core 算力墙一起往上抬 2×–4×</strong> 的武器<sup><a class="fn" href="#s-basis">[1]</a></sup>。</p>
+  <p>但在写任何量化内核前，先花 30 秒看懂所有浮点格式的唯一通用解码公式（<i>S</i> = 符号位 1 bit，<i>E</i> = 指数位宽 <i>e</i> bit，<i>M</i> = 尾数位宽 <i>m</i> bit，偏置 <code>bias = 2^(e-1) − 1</code>）：</p>
+
+  <div class="calc">
+    万能解码公式：<br>
+    · <b>正规数（<i>E</i> &gt; 0）</b>：<b>val = (−1)<sup>S</sup> × 2<sup>(E − bias)</sup> × (1 + M / 2<sup>m</sup>)</b><br>
+    · <b>次正规数 Subnormal（<i>E</i> = 0）</b>：<b>val = (−1)<sup>S</sup> × 2<sup>(1 − bias)</sup> × (0 + M / 2<sup>m</sup>)</b>（补齐 0 附近极小步进！）<br>
+    ① <b>FP8 E4M3FN（<i>e</i>=4, <i>m</i>=3, <code>bias = 7</code>）为什么最大正好是 448？</b><br>
+       为了多挤出表示范围，E4M3FN <b>取消了 Inf</b>，只把 <code>1111 111</code> 留给 NaN！最大有限数编码是 <code>0 | 1111 | 110</code>（<i>E</i> = 15, <i>M</i> = 6）：<br>
+       val = 2<sup>(15 − 7)</sup> × (1 + 6/8) = 256 × 1.75 = <b>448.0</b>！ <span class="mk mk-calc">[算]</span><br>
+    ② <b>NVFP4 E2M1（<i>e</i>=2, <i>m</i>=1, <code>bias = 1</code>）全部 8 个非负值怎么算出来的？</b><br>
+       次正规数（<i>E</i>=0）：<code>0|00|0 → 0</code>，<code>0|00|1 → 2^(1−1) × (1/2) = <b>0.5</b></code>！<br>
+       正规数（<i>E</i>=1..3，无 Inf/NaN）：<code>0|01|0→1</code>, <code>0|01|1→1.5</code>, <code>0|10|0→2</code>, <code>0|10|1→3</code>, <code>0|11|0→4</code>, 最大 <code>0|11|1 → 2^(3−1)×1.5 = <b>6.0</b></code>！ <span class="mk mk-calc">[算]</span>
+  </div>
+
+  <details class="self-check">
+    <summary>30 秒手算自测：FP8 E4M3 的 8 位二进制 0 | 1000 | 010 代表十进制多少？</summary>
+    <div class="sc-body">
+      <p>逐段读出：<code>S = 0</code>（正数），<code>E = 1000₂ = <b>8</b></code>，<code>M = 010₂ = <b>2</b></code>，E4M3 的 <code>bias = 7, m = 3 (2³ = 8)</code>。</p>
+      <p>代入公式：<code>2^(8 − 7) × (1 + 2/8) = 2 × 1.25 = <b>2.5</b></code>！搞懂这 1 步，再看任何浮点位宽表都不再是黑盒。</p>
+    </div>
+  </details>
+
+  <div class="crux">
+    <span class="k">核心难题（The Crux）</span>
+    <p>刚才你亲手算出来：FP8 E4M3 超过 <b>448</b> 就爆表，NVFP4 超过 <b>6.0</b> 就截断！可真实大模型的激活值动辄冒出 500–900 的巨型异常值（Outlier），同时其余 99% 通道又小到 ~0.08。怎么在<strong>绝不先把低精度矩阵反量化成 FP16 写回显存</strong>的前提下，既装下异常值，又保住 99% 小数的精度，还能直接喂给 Tensor Core？</p>
+  </div>
+</section>
+
+<!-- ══ 02 机制：W10 解剖台 + 块缩放点积恒等式 + 三代缩放图 ══ -->
+<section class="s-mech" id="s-mech" data-eyebrow="02 · 视觉与代数机制：Block Scaling 为什么能直接进矩阵乘？">
+  <h2>先点 W10 体验溢出与拯救，再用 3 行代数看穿块缩放矩阵乘</h2>
+  <p>直接拨动下面的 <b>W10 比特解剖台</b>：默认输入 <code>x = 500.0</code> 把裸存的 FP8 E4M3 和 NVFP4 全部打爆；勾选 <b>「开启 Block Scaling」</b>，立刻看它们如何起死回生<sup><a class="fn" href="#s-basis">[1]</a></sup>：</p>
+
+  <div data-widget="W10"></div>
+
+  <p>很多初学者最困惑的一步是：<strong>“我把输入除以缩放因子 <code>s</code> 塞进 FP8 了，难道做矩阵乘前还得先把整个矩阵乘回 <code>s</code> 变回 FP16 吗？那带宽不又白省了？”</strong> 答案藏在这 3 行极其优美的线性代数分配律里：</p>
+
+  <div class="calc">
+    假设我们要算两个长度为 128 的小块点积 <b>∑ A<sub>i</sub> · B<sub>i</sub></b>：<br>
+    ① 离线/片上量化：算出块内最大绝对值 <code>amax_A</code> → 缩放因子 <code>s_A = amax_A / 448</code>，存入 FP8 的数是 <code>q_A[i] = round_fp8(A[i] / s_A)</code>（于是 <code>A[i] ≈ s_A · q_A[i]</code>）；同理 <code>B[i] ≈ s_B · q_B[i]</code>。<br>
+    ② <b>点积提出公因子（核心恒等式！）</b>：<br>
+       ∑ A<sub>i</sub> · B<sub>i</sub> ≈ ∑ (s<sub>A</sub> · q<sub>A,i</sub>) · (s<sub>B</sub> · q<sub>B,i</sub>) = <b>(s<sub>A</sub> · s<sub>B</sub>) × ∑ (q<sub>A,i</sub> · q<sub>B,i</sub>)</b>！ <span class="mk mk-calc">[算]</span><br>
+    ③ <b>硬件分工</b>：里层的 <code>∑ q_A · q_B</code> 直接让 <b>FP8 / FP4 Tensor Core 满速硬算</b>！算完一整块 128 元素，只在最外层的 FP32 累加器上乘 <b>1 次</b>标量 <code>(s_A · s_B)</code>（在 Blackwell NVFP4 上甚至连这 1 次乘法都由硬件 <code>tcgen05.mma</code> 自动完成！）！
+  </div>
+
+  <details class="self-check">
+    <summary>30 秒手算自测：A 块 amax = 224.0、B 块 amax = 4.48，按 FP8 E4M3 量化后，Tensor Core 算完块内积应乘回哪个标量？</summary>
+    <div class="sc-body">
+      <p><code>s_A = 224.0 / 448.0 = <b>0.5</b></code>；<code>s_B = 4.48 / 448.0 = <b>0.01</b></code>。</p>
+      <p>根据公因子分配律，FP8 Tensor Core 算完 128 维低精度点积后，只需在 FP32 累加器上乘 1 次 <code>s_A × s_B = 0.5 × 0.01 = <b>0.005</b></code> 即可精确还原真实量级！</p>
+    </div>
+  </details>
+
+  <p>既然能按小块提公因子，块切得多细就决定了“异常值会不会污染邻居”——看现代三代缩放的进化<sup><a class="fn" href="#s-basis">[2]</a></sup>：</p>
+
+  <figure class="fig" id="fig-11-1">
+    <svg viewBox="0 0 720 176" role="img" aria-label="Per-Tensor 粗缩放易被异常值压碎对比 DeepSeek-V3 FP8 1x128 细粒度块缩放与 Blackwell NVFP4 1x16 硬件微块双级缩放">
+      <rect x="14" y="16" width="218" height="144" rx="8" fill="var(--fig-bad)" opacity="0.09" stroke="var(--fig-bad)" stroke-width="1.3"/>
+      <text x="123" y="38" text-anchor="middle" font-size="11.5" fill="var(--fig-bad)" font-weight="600">粗粒度 Per-Tensor Scale</text>
+      <text x="123" y="60" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">整张矩阵共用 1 个 FP32 s</text>
+      <rect x="28" y="74" width="190" height="44" rx="5" fill="var(--fig-surface)" stroke="var(--fig-bad)"/>
+      <text x="123" y="92" text-anchor="middle" font-size="10.5" fill="var(--fig-bad)">1 个异常值 = 800 撑大 s</text>
+      <text x="123" y="109" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">NVFP4 下 99% 小值全归 0!</text>
+      <text x="123" y="144" text-anchor="middle" font-size="10.5" fill="var(--fig-bad)">大模型激活值掉点严重</text>
+
+      <rect x="251" y="16" width="218" height="144" rx="8" fill="var(--fig-c)" opacity="0.12" stroke="var(--fig-c)" stroke-width="1.4"/>
+      <text x="360" y="38" text-anchor="middle" font-size="11.5" fill="var(--fig-c)" font-weight="600">FP8 细粒度块缩放 (Hopper/Ada)</text>
+      <text x="360" y="60" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">激活 1×128 · 权重 128×128</text>
+      <rect x="265" y="74" width="190" height="44" rx="5" fill="var(--fig-surface)" stroke="var(--fig-c)"/>
+      <text x="360" y="92" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">异常值被隔离在 1 个 128 块内</text>
+      <text x="360" y="109" text-anchor="middle" font-size="10.5" fill="var(--fig-c)">每块 K 算完乘 1 次 (s_A·s_B)</text>
+      <text x="360" y="144" text-anchor="middle" font-size="10.5" fill="var(--fig-good)">DeepSeek-V3 验证近无损!</text>
+
+      <rect x="488" y="16" width="218" height="144" rx="8" fill="var(--fig-good)" opacity="0.12" stroke="var(--fig-good)" stroke-width="1.5"/>
+      <text x="597" y="38" text-anchor="middle" font-size="11.5" fill="var(--fig-good)" font-weight="600">NVFP4 双级微缩放 (Blackwell)</text>
+      <text x="597" y="60" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">1×16 局部 FP8 + 全局 FP32 二级</text>
+      <rect x="502" y="74" width="190" height="44" rx="5" fill="var(--fig-surface)" stroke="var(--fig-good)"/>
+      <text x="597" y="92" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">① 局部 UE4M3(1×16) × 全局 FP32</text>
+      <text x="597" y="109" text-anchor="middle" font-size="10.5" fill="var(--fig-good)">② 硬件 tcgen05.mma 原生内乘!</text>
+      <text x="597" y="144" text-anchor="middle" font-size="10.5" fill="var(--fig-good)">防局部 Scale 爆 448 · 9.0 PF!</text>
+    </svg>
+    <figcaption>
+      <b>图 11-1</b> 现代低精度缩放的三代演进：Per-Tensor → FP8 1×128 块缩放 → Blackwell NVFP4 双级（局部 1×16 UE4M3 + 全局 FP32）微缩放
+      <span class="fig-read">这张图在说：Blackwell NVFP4 的「双级缩放」第一级是 <b>全局 Per-Tensor FP32 Scale</b>（先把异常值 5000 缩进 FP8 E4M3 安全范围 ≤448），第二级才是每 16 个元素的 <b>局部 UE4M3 Scale</b>！顺带对比 OCP 标准 <b>MXFP4</b>（1×32 块 + 纯指数 E8M0 Scale，范围大但舍入步长粗至 2×），NVFP4 靠更细的 1×16 块 + 带 3 位尾数的 E4M3 Scale 显著压低了量化误差！</span>
+    </figcaption>
+  </figure>
+</section>
+
+<!-- ══ 03 完整 CUDA 代码：1×128 块量化内核 + 寄存器融合反量化 ══ -->
+<section class="s-quant" id="s-quant" data-eyebrow="03 · 实战代码：CUDA 原生 FP8 1×128 块量化与片上融合">
+  <h2>25 行手写 DeepSeek 风格的 1×128 在线 FP8 块量化内核</h2>
+  <p>把 Ch01 的 <code>FLOAT4</code> + Ch03 的 <code>__shfl_xor_sync</code> + 本章的 <code>&lt;cuda_fp8.h&gt;</code> 拼在一起，你已经完全能自己手写出工业级的 <b>1×128 在线 FP8 E4M3 激活量化算子</b>（本地 RTX 4070 SM 8.9 原生支持！）：让 <b>1 个 Warp（32 线程）管 1 个 128 元素块</b>，每人用 <code>float4</code> 一次读 4 个数进寄存器 → 5 步蝴蝶 Shuffle 求出全块 <code>amax</code> → 算出 <code>s = amax / 448.0f</code> → 在寄存器里量化成 4 个 FP8 打包写回 1 个 32-bit 字！</p>
+
+  <div class="code-file">在线 1×128 FP8 E4M3 块量化内核（1 Warp 管 128 元素 · 全程仅读 1 遍 HBM、0 Shared Memory!）</div>
+  <pre><code class="lang-cuda">#include &lt;cuda_fp8.h&gt;
+
+// 每个 Warp（32 线程）处理 1 个连续的 128 元素块（每人通过 float4 扛 4 个 float！）
+__global__ void quantize_fp8_1x128(const float* __restrict__ in,
+                                   __nv_fp8_e4m3* __restrict__ out_q,
+                                   float* __restrict__ out_scales, int num_blocks_128) {
+    int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) &gt;&gt; 5;
+    int lane    = threadIdx.x &amp; 31;
+    if (warp_id &gt;= num_blocks_128) return;
+
+    // ① 每线程一次 128-bit 读 4 个 float 进寄存器（用 size_t 防超大张量 >2B 元素索引溢出！）
+    size_t base = (size_t)warp_id * 128 + lane * 4;
+    float4 v = *reinterpret_cast&lt;const float4*&gt;(in + base);
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+
+    // ② 复用 Ch03 蝴蝶 Shuffle：5 步后全部 32 个线程同时拿到整块 128 元素的全局 amax！
+<span class="code-add">    #pragma unroll</span>
+<span class="code-add">    for (int off = 16; off &gt; 0; off &gt;&gt;= 1)</span>
+<span class="code-add">        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, off));</span>
+
+    // ③ 计算块缩放因子 s 与倒数 inv_s（加 1e-12 防止全 0 块除以 0 变 NaN！）
+<span class="code-add">    float scale = fmaxf(amax / 448.0f, 1e-12f);</span>
+<span class="code-add">    float inv_s = 1.0f / scale;</span>
+    if (lane == 0) out_scales[warp_id] = scale;
+
+    // ④ 寄存器内量化成 4 个 FP8 E4M3，打包成 1 个 32-bit 字合并写回（4B 替代 16B！）
+<span class="code-add">    float4 scaled{v.x * inv_s, v.y * inv_s, v.z * inv_s, v.w * inv_s};</span>
+<span class="code-add">    __nv_fp8x4_e4m3 packed(scaled);</span>
+<span class="code-add">    *reinterpret_cast&lt;__nv_fp8x4_e4m3*&gt;(out_q + base) = packed;</span>
+}</code></pre>
+</section>
+
+<!-- ══ 04 权衡与失效边界 ══ -->
+<section class="s-limits" id="s-limits" data-eyebrow="04 · 低精度的三条数值陷阱与硬件红线">
+  <h2>低精度算子的三条避坑红线</h2>
+  <ul>
+    <li><b>红线 1 · <code>E4M3</code> vs <code>E5M2</code> 绝对不要混错角色</b>：推理/前向的权重与激活值全部优先用 <b><code>E4M3</code></b>（3 位尾数保精度，靠块缩放解决 448 上限）；反向传播梯度跨度动辄 10 个数量级，才改用 <b><code>E5M2</code></b>（5 位指数保 57,344 动态范围）<sup><a class="fn" href="#s-basis">[1]</a></sup>。</li>
+    <li><b>红线 2 · Hopper / Ada FP8 Tensor Core 累加器低尾数精度坑（DeepSeek-V3 核心发现！）</b>：虽然指令名写着 <code>f32</code> 累加，但 Hopper FP8 WGMMA 硬件内部在连续累加时实际只有 ~14-bit 尾数精度！当矩阵公共维 <i>K</i> 极大（如 <i>K</i> = 8192）时，必须每算完 1–4 个 <i>K</i> 块就把结果提升到 CUDA Core 真正的 FP32 寄存器里乘以 <code>(s_A · s_B)</code> 做精确外层累加（Promotion）！</li>
+    <li><b>红线 3 · 严禁「反量化写回 HBM → 再调 FP16 GEMM」</b>：如果你单写一个 Kernel 把权重反量化成 FP16 写回显存再调 cuBLAS，总 HBM 搬运量反而比原生 FP16 还大（FP8 为读 1B + 写 2B + 读 2B = <b>5 B</b>，W4 为 0.5 + 2 + 2 = <b>4.5 B</b>，均远超原生 FP16 的 2 B）！低精度解码（W4A16 / W8A16）必须在矩阵乘主循环的寄存器里“边读边反量化边算”，或直接喂原生 FP8/NVFP4 Tensor Core <span class="mk mk-judge">[判断]</span>。</li>
+  </ul>
+</section>
+
+<!-- ══ 05 实战：本地实测异常值与块缩放实验 ══ -->
+<section class="s-lab" id="s-lab">
+  <h2>实战验证：亲眼量出异常值如何毁掉 Per-Tensor、又如何被双级块缩放隔离</h2>
+  <div class="lab-meta">
+    <span class="plat">本地零 GPU 可跑：labs/ch11_fp8_nvfp4_lab.py</span>
+    <span class="plat">真机延伸：RTX 4070 (sm_89 原生 FP8)</span>
+    <span>预估耗时：35 分钟</span>
+  </div>
+
+  <div class="track lg-track">
+    <h3>动手验证 1：运行双级块缩放量化误差对比实验</h3>
+    <p>打开并运行 <a href="../labs/ch11_fp8_nvfp4_lab.py">labs/ch11_fp8_nvfp4_lab.py</a>，试着改动里面的异常值幅值（如从 <code>900</code> 改到 <code>5000</code>）与块大小（<code>128</code> vs <code>16</code>），亲手验证：① 为什么漏掉全局 FP32 二级 Scale 时 <code>5000</code> 会打爆局部 FP8 Scale（<code>5000/6 = 833 &gt; 448</code>）；② 开启完整双级 NVFP4（Per-Tensor FP32 + 1×16 UE4M3）后即使面对 5000 异常值也能精准守住精度！</p>
+  </div>
+
+  <div class="track lc-track">
+    <h3>动手验证 2：阅读原生 FP8 / PTX 规范与 LeetCUDA 扩展</h3>
+    <p>打开 NVIDIA PTX ISA <a href="https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#alternate-floating-point-data-formats" target="_blank" rel="noopener">Alternate Floating-Point Data Formats</a><sup><a class="fn" href="#s-basis">[2]</a></sup> 对照本章手算的 E4M3 / E2M1 比特表，并探索 <a href="https://github.com/xlite-dev/LeetCUDA/tree/main/kernels" target="_blank" rel="noopener"><code>LeetCUDA/kernels/</code></a><sup><a class="fn" href="#s-basis">[3]</a></sup> 中的低精度扩展实现。</p>
+  </div>
+
+  <div class="verify">
+    <b>本章验证点：</b>直接运行（纯 Python 即可执行完整量化实验，无需 GPU）：
+    <pre><code class="lang-bash">python -I cuda-tutorial/labs/ch11_fp8_nvfp4_lab.py</code></pre>
+    预期观察：① 在含极端异常值的 2048 维激活向量上，<b>Per-Tensor FP8 与 Per-Tensor NVFP4 误差剧烈恶化</b>（普通通道甚至被压成 0）；② 切到 <b>1×128 FP8 块缩放</b> 与 <b>双级 1×16 NVFP4（含全局 FP32 Scale）</b> 后，两项误差均断崖式下降，且异常值拉到 <code>5000</code> 仍零截断溢出！
+  </div>
+</section>
+
+<!-- ══ 折叠考据抽屉 ══ -->
+<details class="ref-drawer">
+  <summary>展开本章参考资料与依据核查（3 份一手源 · 1 处 [判断]）</summary>
+  <div class="ref-inner">
+    <section class="s-basis" id="s-basis">
+      <ul>
+        <li>[1] 本地原始论文：<a href="../../papers/05-quantization/fp8-formats.pdf">Micikevicius et al. · FP8 Formats for Deep Learning</a> —— E4M3 / E5M2 比特定义、无 Inf 设计与前向/反向分工标准。</li>
+        <li>[2] NVIDIA PTX ISA 官方规范：<a href="https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#alternate-floating-point-data-formats" target="_blank" rel="noopener">Alternate Floating-Point Data Formats (BF16 / E4M3 / E5M2 / FP4)</a> · <a href="https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#tensorcore-5th-generation-family-instructions" target="_blank" rel="noopener">TensorCore 5th Gen <code>tcgen05</code> &amp; Block-Scaled NVFP4</a>。</li>
+        <li>[3] <a href="https://github.com/xlite-dev/LeetCUDA/tree/main/kernels" target="_blank" rel="noopener">LeetCUDA · <code>kernels/</code> 低精度与 Tensor Core 算子目录</a>。</li>
+      </ul>
+      <p class="basis-note">本章有 <b>1</b> 处 <code>[判断]</code>（反量化落盘 HBM 再调 FP16 GEMM 导致总访存量不降反升的工程反模式判断），已标出。</p>
+    </section>
+  </div>
+</details>
+
+<div class="ch-next">
+  <h2>下一章预告 · Ch12：OpenAI Triton 从零到 GEMM 与 Fused Attention</h2>
+  <p>刚才手写一个 1×128 FP8 量化内核要管 <code>lane / warp_id / float4 / __shfl_xor_sync</code>。如果日常研发每周要给新模型写十几个融合算子，怎么用 <b>40 行 Python</b> 跑出 90% 的手写 CUDA 性能？下一章我们不跳步，从 <b>12 行 <code>vector_add</code></b> 一步步慢爬到 <b>2D 广播指针矩阵与 L2 Swizzle GEMM</b>！</p>
+</div>
+
+</main>
+<script src="../app/toc.js"></script>
+<script src="../app/widgets/w10.js"></script>
+<script src="../app/tutorial.js"></script>
+<script src="../app/code-hl.js"></script>
+</body>
+</html>

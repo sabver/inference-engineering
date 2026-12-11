@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>附录 C · LeetCUDA 导读与命名词典</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../app/tutorial.css">
+</head>
+<body>
+<nav id="site-nav"></nav>
+
+<main class="chapter wrap wide" data-ch="C">
+<header class="ch-head">
+  <p class="ch-kicker">附录 C · 开源算子库源码伴读</p>
+  <h1>LeetCUDA 导读与命名黑话词典</h1>
+  <p class="ch-question">打开 <a href="https://github.com/xlite-dev/LeetCUDA/tree/main/kernels" target="_blank" rel="noopener">xlite-dev/LeetCUDA/kernels/</a> 满屏都是 <code>sgemm_t_8x8_sliced_k_f32x4_bcf_dbuf</code> 和 <code>hgemm_mma_m16n8k16_stages_dsmem_swizzle</code>——这些代号到底在说什么？该按什么顺序读？</p>
+</header>
+
+<figure class="fig" id="fig-C-1">
+<svg viewBox="0 0 740 270" role="img" aria-label="LeetCUDA kernels 目录四阶段进阶地图">
+  <rect x="14" y="16" width="166" height="236" rx="10" fill="var(--fig-surface)" stroke="var(--fig-a)" stroke-width="1.6"/>
+  <text x="97" y="40" text-anchor="middle" font-size="13" fill="var(--fig-a)" font-weight="600">阶段 1 · 入门访存</text>
+  <text x="97" y="59" text-anchor="middle" font-size="11" fill="var(--fig-muted)">对应 Ch01–Ch02</text>
+  <rect x="28" y="76" width="138" height="36" rx="6" fill="var(--fig-a)" opacity="0.16" stroke="var(--fig-a)" stroke-width="1"/>
+  <text x="97" y="99" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)">elementwise/</text>
+  <text x="97" y="132" text-anchor="middle" font-size="11" fill="var(--fig-muted)">FLOAT4 / HALF2</text>
+  <text x="97" y="150" text-anchor="middle" font-size="11" fill="var(--fig-muted)">ReLU / SiLU / SwiGLU</text>
+  <text x="97" y="168" text-anchor="middle" font-size="11" fill="var(--fig-muted)">Transpose / Packing</text>
+  <text x="97" y="232" text-anchor="middle" font-size="11" fill="var(--fig-good)">核心：打满 HBM 带宽</text>
+
+  <line x1="184" y1="134" x2="198" y2="134" stroke="var(--fig-muted)" stroke-width="1.8"/>
+
+  <rect x="200" y="16" width="166" height="236" rx="10" fill="var(--fig-surface)" stroke="var(--fig-c)" stroke-width="1.6"/>
+  <text x="283" y="40" text-anchor="middle" font-size="13" fill="var(--fig-c)" font-weight="600">阶段 2 · 归约与范数</text>
+  <text x="283" y="59" text-anchor="middle" font-size="11" fill="var(--fig-muted)">对应 Ch03–Ch05</text>
+  <rect x="214" y="76" width="138" height="32" rx="6" fill="var(--fig-c)" opacity="0.16" stroke="var(--fig-c)" stroke-width="1"/>
+  <text x="283" y="97" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)">reduction/ · sgemv/</text>
+  <rect x="214" y="116" width="138" height="32" rx="6" fill="var(--fig-c)" opacity="0.16" stroke="var(--fig-c)" stroke-width="1"/>
+  <text x="283" y="137" text-anchor="middle" font-size="11" fill="var(--fig-ink)">softmax/ · rms-norm/</text>
+  <rect x="214" y="156" width="138" height="30" rx="6" fill="var(--fig-c)" opacity="0.16" stroke="var(--fig-c)" stroke-width="1"/>
+  <text x="283" y="175" text-anchor="middle" font-size="11" fill="var(--fig-ink)">layer-norm/</text>
+  <text x="283" y="206" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">Warp Shuffle / Online</text>
+  <text x="283" y="232" text-anchor="middle" font-size="11" fill="var(--fig-c)">核心：消除多趟读写</text>
+
+  <line x1="370" y1="134" x2="384" y2="134" stroke="var(--fig-muted)" stroke-width="1.8"/>
+
+  <rect x="386" y="16" width="166" height="236" rx="10" fill="var(--fig-surface)" stroke="var(--fig-warn)" stroke-width="1.6"/>
+  <text x="469" y="40" text-anchor="middle" font-size="13" fill="var(--fig-warn)" font-weight="600">阶段 3 · GEMM 炼金</text>
+  <text x="469" y="59" text-anchor="middle" font-size="11" fill="var(--fig-muted)">对应 Ch06–Ch09</text>
+  <rect x="400" y="76" width="138" height="32" rx="6" fill="var(--fig-warn)" opacity="0.16" stroke="var(--fig-warn)" stroke-width="1"/>
+  <text x="469" y="97" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)">sgemm/ (CUDA Core)</text>
+  <rect x="400" y="116" width="138" height="32" rx="6" fill="var(--fig-warn)" opacity="0.16" stroke="var(--fig-warn)" stroke-width="1"/>
+  <text x="469" y="137" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)">hgemm/ (WMMA/MMA)</text>
+  <rect x="400" y="156" width="138" height="32" rx="6" fill="var(--fig-warn)" opacity="0.16" stroke="var(--fig-warn)" stroke-width="1"/>
+  <text x="469" y="177" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)">hgemm/cutlass/ (CuTe)</text>
+  <text x="469" y="232" text-anchor="middle" font-size="11" fill="var(--fig-warn)">核心：逼近 cuBLAS 98%</text>
+
+  <line x1="556" y1="134" x2="570" y2="134" stroke="var(--fig-muted)" stroke-width="1.8"/>
+
+  <rect x="572" y="16" width="154" height="236" rx="10" fill="var(--fig-surface)" stroke="var(--fig-b)" stroke-width="1.6"/>
+  <text x="649" y="40" text-anchor="middle" font-size="13" fill="var(--fig-b)" font-weight="600">阶段 4 · 大模型终局</text>
+  <text x="649" y="59" text-anchor="middle" font-size="11" fill="var(--fig-muted)">对应 Ch10–Ch12</text>
+  <rect x="586" y="76" width="126" height="32" rx="6" fill="var(--fig-b)" opacity="0.16" stroke="var(--fig-b)" stroke-width="1"/>
+  <text x="649" y="97" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)">flash-attn/ · ffpa/</text>
+  <rect x="586" y="116" width="126" height="32" rx="6" fill="var(--fig-b)" opacity="0.16" stroke="var(--fig-b)" stroke-width="1"/>
+  <text x="649" y="137" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)">fp8_gemm/ · fp4/</text>
+  <rect x="586" y="156" width="126" height="32" rx="6" fill="var(--fig-b)" opacity="0.16" stroke="var(--fig-b)" stroke-width="1"/>
+  <text x="649" y="177" text-anchor="middle" font-size="11" fill="var(--fig-ink)">openai-triton/</text>
+  <text x="649" y="232" text-anchor="middle" font-size="11" fill="var(--fig-b)">核心：SRAM 融合流水</text>
+</svg>
+<figcaption>
+  <b>图 C-1</b> LeetCUDA <code>kernels/</code> 目录四阶段阅读路线
+  <span class="fig-read">这张图在说：不要一上来就啃 <code>flash-attn/</code> 或 <code>hgemm/mma/</code>——LeetCUDA 的底层宏和技巧是逐层叠加的，按四个阶段读每层都能无缝衔接。</span>
+</figcaption>
+</figure>
+
+<div class="apx-card">
+  <h2>1. LeetCUDA 命名黑话词典（按字母/类别速查）</h2>
+  <p style="font-size:.9rem;color:var(--muted)">看懂函数名就已经看懂了一半代码架构。下面拆解一个经典名字：<code>sgemm_t_8x8_sliced_k_f32x4_bcf_dbuf</code> = <b>FP32 矩阵乘 + 每线程 8×8 寄存器分块 + 沿 K 维滑窗 + 128-bit 向量化加载 + 消除 Bank Conflict + 双缓冲流水</b>。</p>
+
+  <div class="apx-bar" style="position:static">
+    <input type="search" id="lc-q" placeholder="搜索缩写（如 FLOAT4、bcf、dbuf、dsmem、swizzle、mma2x4、split_q…）" autocomplete="off">
+    <span class="count" id="lc-count">17 / 17 条</span>
+  </div>
+
+  <div class="apx-scroll">
+  <table class="apx-table">
+    <thead>
+      <tr>
+        <th>命名后缀 / 宏</th>
+        <th>英文全称</th>
+        <th>实际含义与硬件意图</th>
+        <th>在哪章详解</th>
+      </tr>
+    </thead>
+    <tbody id="lc-body"></tbody>
+  </table>
+  </div>
+</div>
+
+<div class="apx-card">
+  <h2>2. 仓库代码如何和 PyTorch 绑定跑 Benchmark？</h2>
+  <p>LeetCUDA 绝大多数目录都采用同一套极简结构：<code>xxx.cu</code>（CUDA 内核 + <code>PYBIND11</code> / <code>TORCH_BINDING</code> 宏）配一个 <code>xxx.py</code>（用 <code>torch.utils.cpp_extension.load</code> JIT 编译并对比 PyTorch / cuBLAS 基线）。看到文件里满屏的大写宏别慌，最常用的只有三类：</p>
+  <div class="code-file">LeetCUDA 常见底层宏速解（kernels/common 或各 .cu 顶部）</div>
+  <pre><code class="lang-cuda">// 1) 128-bit 向量化强转宏：一次发射 LDG.E.128 / STG.E.128 指令，吞吐 4 个 float
+#define FLOAT4(value) (reinterpret_cast&lt;float4 *&gt;(&amp;(value))[0])
+#define HALF2(value)  (reinterpret_cast&lt;half2 *&gt;(&amp;(value))[0])
+#define LDST128BITS(value) (reinterpret_cast&lt;float4 *&gt;(&amp;(value))[0])
+
+// 2) 向上取整网格数：保证总线程数覆盖所有 N 个元素
+#define div_ceil(a, b) (((a) + (b) - 1) / (b))
+
+// 3) 绑定到 Python：把 torch::Tensor 拆出裸指针交给 CUDA kernel
+//    注意：调用前必须保证 tensor.is_contiguous() 且在 CUDA 设备上</code></pre>
+</div>
+</main>
+
+<script src="../app/toc.js"></script>
+<script src="../app/tutorial.js"></script>
+<script src="../app/code-hl.js"></script>
+<script>
+(function () {
+  var TERMS = [
+    { k:"FLOAT4 / f32x4", en:"128-bit Vectorized Load/Store", d:"通过 reinterpret_cast<float4*> 一次搬运 16 字节（4 个 FP32 或 8 个 FP16），把内存指令条数压到 1/4。", ch:"Ch01", file:"01-simt-coalescing.html" },
+    { k:"HALF2 / BF162", en:"Packed 16-bit Pair", d:"两个 FP16/BF16 打包进一个 32-bit 寄存器，可触发 __hadd2 等双路 SIMD 计算指令。", ch:"Ch01", file:"01-simt-coalescing.html" },
+    { k:"bcf / pad", en:"Bank Conflict Free / Padding", d:"在 Shared Memory 每行末尾多补若干元素（如 +1 或 +8），打错开不同行落到同一个 Bank 的周期。", ch:"Ch02", file:"02-shared-memory-bank.html" },
+    { k:"swizzle", en:"XOR Address Swizzling", d:"比 Padding 更高级的无冗余方案：用行号与列号做异或 (row ^ col) 重排共享内存地址，零额外容量开销消除 Bank Conflict。", ch:"Ch02 / Ch08", file:"02-shared-memory-bank.html" },
+    { k:"warp / block reduce", en:"Warp Shuffle & Block Reduction", d:"先用 __shfl_xor_sync / __shfl_down_sync 在 32 线程内无共享内存归约，再用极小 Shared Memory 汇总各 Warp。", ch:"Ch03", file:"03-warp-reduce-histogram.html" },
+    { k:"online_softmax", en:"Online Safe Softmax", d:"用递推关系把求最大值 m 与指数和 d 合并到同一趟扫描中，省掉一趟 HBM 读。", ch:"Ch05", file:"05-online-softmax-rmsnorm.html" },
+    { k:"sliced_k", en:"K-dimension Tiling", d:"矩阵乘沿公共维度 K 切成每块 BK 宽的滑窗，逐块搬进 Shared Memory 复用，避免整行整列爆 SRAM。", ch:"Ch06", file:"06-sgemm-optimization.html" },
+    { k:"t_8x8", en:"Thread / Register Tiling 8×8", d:"每个线程不再只算 1 个输出元素，而是算一块 8×8（64 个累加器全放寄存器），把共享内存访存降 8 倍。", ch:"Ch06", file:"06-sgemm-optimization.html" },
+    { k:"dbuf / stages", en:"Double Buffering / Multi-stage Pipeline", d:"开 2 份（dbuf）或 3–4 份（stages）Shared Memory 环形槽位：计算第 k 块的同时用 cp.async 预取第 k+1 块。", ch:"Ch06 / Ch07", file:"07-tensor-core-hgemm.html" },
+    { k:"dsmem", en:"Dynamic SMEM (LeetCUDA) / Distributed SMEM (Hopper)", d:"在 LeetCUDA HGEMM 文件名中多指动态共享内存（extern __shared__，突破 48 KB 静态上限）；在 Hopper SM 9.0 架构语境下亦指 Cluster 跨 SM 分布式共享内存。", ch:"Ch07 / Ch09", file:"07-tensor-core-hgemm.html" },
+    { k:"wmma vs mma", en:"Warp MMA API vs Raw PTX mma.sync", d:"wmma 是高级 C++ API，编译器自动管寄存器分布；mma 是手写内联 PTX（如 mma.sync.aligned.m16n8k16）配合 ldmatrix，能压榨最后 15% 性能。", ch:"Ch07", file:"07-tensor-core-hgemm.html" },
+    { k:"mma2x4_warp4x4", en:"Warp Grid 2×4 × Warp Tile 4×4 MMA", d:"指一个 Block 排布 2×4 = 8 个 Warp（M 向 2 个、N 向 4 个），每个 Warp 在寄存器里循环执行 4×4 次 m16n8k16（单 Warp 覆盖 64×32，全 Block 覆盖 128×128）。", ch:"Ch07", file:"07-tensor-core-hgemm.html" },
+    { k:"nn / nt / tn", en:"Matrix Layout (BLAS Column-Major Convention)", d:"沿用 BLAS 列主序惯例：N=不转置、T=转置（例如 BLAS TN 等价于 PyTorch 行主序 NT，即 A @ B.T）。mma.m16n8k16.row.col 原生要求 A 行主序、B 列主序（K 维连续，直接用无转置 ldmatrix）；当 B 按行主序存放（N 维连续）时才需配合 ldmatrix.trans 硬件转置。", ch:"Ch07", file:"07-tensor-core-hgemm.html" },
+    { k:"cute / TiledCopy", en:"CUTLASS CuTe Layout Algebra", d:"用 (Shape):(Stride) 函数描述任意多维分块与 Swizzle，把几百行易错的坐标算术收敛为编译期类型代数。", ch:"Ch08", file:"08-cute-layout-algebra.html" },
+    { k:"tma / wgmma / stream-k", en:"Hopper TMA & Warp Specialization / Stream-K", d:"Hopper SM 9.0 硬件 2D 异步搬运（TMA）+ 128 线程组矩阵乘（WGMMA）；Stream-K 沿 K 维均分工作消除尾波量化。", ch:"Ch09", file:"09-hopper-blackwell-streamk.html" },
+    { k:"split_kv / split_q", en:"FlashAttention Parallel Axis", d:"Outer-KV（FA-1 风格）外循环遍历 K/V 需频繁写回 O；Split-Q（FA-2 风格）把 Q 的分块分给不同 Block，锁定 O 在寄存器提速 2×。", ch:"Ch10", file:"10-flashattention.html" },
+    { k:"fp8 / nvfp4 / block_scale", en:"Low-Precision Block-Scaled GEMM", d:"FP8 E4M3（1×128 块缩放）与 Blackwell NVFP4 E2M1（1×16 UE4M3 + 全局 FP32 双级缩放），压低 HBM 流量并翻倍 Tensor Core 峰值。", ch:"Ch11", file:"11-low-precision-quant.html" }
+  ];
+
+  var CH_MAP = {
+    "Ch01":"01-simt-coalescing.html", "Ch02":"02-shared-memory-bank.html", "Ch03":"03-warp-reduce-histogram.html",
+    "Ch05":"05-online-softmax-rmsnorm.html", "Ch06":"06-sgemm-optimization.html", "Ch07":"07-tensor-core-hgemm.html",
+    "Ch08":"08-cute-layout-algebra.html", "Ch09":"09-hopper-blackwell-streamk.html", "Ch10":"10-flashattention.html",
+    "Ch11":"11-low-precision-quant.html"
+  };
+
+  function esc(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  function render() {
+    var q = (document.getElementById("lc-q").value || "").trim().toLowerCase();
+    var list = TERMS.filter(function (t) {
+      return !q || (t.k + " " + t.en + " " + t.d + " " + t.ch).toLowerCase().indexOf(q) >= 0;
+    });
+    document.getElementById("lc-count").textContent = list.length + " / " + TERMS.length + " 条";
+    document.getElementById("lc-body").innerHTML = list.map(function (t) {
+      var ch = t.ch.split(/\s*\/\s*/).map(function (part) {
+        var f = CH_MAP[part] || t.file;
+        return '<a href="' + esc(f) + '">' + esc(part) + " →</a>";
+      }).join(" / ");
+      return "<tr><td><code>" + esc(t.k) + "</code></td><td>" + esc(t.en) + "</td><td>" + esc(t.d) + '</td><td style="white-space:nowrap">' + ch + "</td></tr>";
+    }).join("");
+  }
+  document.getElementById("lc-q").addEventListener("input", render);
+  render();
+})();
+</script>
+</body>
+</html>

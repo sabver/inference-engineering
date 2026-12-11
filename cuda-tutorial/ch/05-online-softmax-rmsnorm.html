@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ch05 · Safe Softmax、Online Softmax 与 RMSNorm</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../app/tutorial.css">
+</head>
+<body>
+<nav id="site-nav"></nav>
+
+<main class="chapter wrap" data-ch="05">
+
+<header class="ch-head">
+  <p class="ch-kicker">Ch05 · Phase 1 · 通关 LeetGPU Softmax &amp; LeetCUDA softmax/ · layer-norm/</p>
+  <h1>Safe Softmax、Online Softmax 与 RMSNorm</h1>
+  <p class="ch-question">Safe Softmax 要先扫整行求 max、再扫整行求指数和、第三遍写回——怎么只靠一个修正系数把前两趟融成 1 趟，并且能直接塞进 32 线程 Warp Shuffle 并行归约？</p>
+  <div class="ch-targets">
+    <span class="pill mm">主模型：3Blue1Brown（Concrete → Visual → Formal）</span>
+    <span class="pill lg">LeetGPU：Softmax · Softmax Attention 基础</span>
+    <span class="pill lc">LeetCUDA：kernels/softmax/ · kernels/layer-norm/</span>
+    <span class="pill">实验：labs/ch05_softmax_rmsnorm.cu</span>
+  </div>
+</header>
+
+<div class="scoreboard">
+  <h3>本章访存节流记分牌（大模型行归一化 · 纯带宽墙算子）</h3>
+  <div class="sb-grid">
+    <div class="sb-cell"><span class="lbl">Naive Softmax（不减 max）</span><b>x ≥ 89 瞬间 Inf / NaN!</b> <span class="bad">数值崩溃，不可用</span></div>
+    <div class="sb-cell"><span class="lbl">Safe 3-Pass（大词表 128K）</span><b>读 3 趟 + 写 1 趟 = 4× 搬运</b> <span class="bad">浪费 1 趟全行读</span></div>
+    <div class="sb-cell"><span class="lbl">Online Softmax (MD Shuffle)</span><b>读 2 趟 + 写 1 趟 = 3×（长行）</b> <span class="delta">↓ 25% 搬运，且直通 FA!</span></div>
+    <div class="sb-cell"><span class="lbl">RMSNorm（FLOAT4 + rsqrtf）</span><b>L1/L2 命中下近似 2× HBM 流量</b> <span class="delta">主流隐维 C=4K–8K 逼近 88% 带宽</span></div>
+  </div>
+</div>
+
+<!-- ══ 01 最小具体例子（3Blue1Brown：先拿 4 个数算爆，再拿 4 个数推出 Online） ══ -->
+<section class="s-scene" id="s-scene" data-eyebrow="01 · 最小具体例子（4 个数算爆与逆转）">
+  <h2>先拿 4 个数现场算爆：为什么教科书公式在 GPU 上会吐出一整行 <code>NaN</code>？</h2>
+  <p>给 Softmax 喂入 4 个很普通的 LLM logits：<code>x = [90.0, 92.0, 88.0, 91.0]</code>。FP32 浮点数能表示的最大正数大约是 <code>3.4 × 10³⁸ ≈ e⁸⁸.⁷</code>。只要按教科书定义直接算 <code>expf(90.0f)</code>，结果立刻上溢成 <code>+Inf</code>，随后 <code>+Inf / +Inf = <b>NaN</b></code>！</p>
+  <p>解决办法叫 <b>Safe Softmax</b>：利用数学恒等式把整行减去最大值 <i>m</i> = max(<i>x</i>)（上面 4 个数减去 92 变成 <code>[-2, 0, -4, -1]</code>，最大指数恒等于 <code>e⁰ = 1</code>，永不溢出！）。</p>
+  <p>但 Safe Softmax 带来了新的带宽代价：对一条很长的行（例如 Llama-3 词表 128,256 维，装不进寄存器），你必须先读整行求 <i>m</i>（<b>Pass 1</b>），再回头重读整行求 <i>d</i> = ∑ e<sup>xᵢ − m</sup>（<b>Pass 2</b>），第三遍再读一遍写出结果（<b>Pass 3</b>）——总共往返 HBM <b>4 次（3 读 1 写）</b>！</p>
+
+  <div class="crux">
+    <span class="k">核心难题（The Crux）</span>
+    <p>怎么在<strong>还不知道整行最大值</strong>的时候就开始累加分母，把 Pass 1（求 max）和 Pass 2（求 sum）合并成 <b>1 趟扫描</b>？更重要的是：这种按顺序扫描的递推，怎么拆开交给 <b>32 个并行线程同时算完再合并</b>？</p>
+  </div>
+</section>
+
+<!-- ══ 02 视觉与代数直觉：Online Softmax 结合律 + W5 模拟器 ══ -->
+<section class="s-mech" id="s-mech" data-eyebrow="02 · 视觉与代数直觉（结合律魔法）">
+  <h2>一个修正因子 + 一条结合律：让 Online Softmax 跑进 Warp Shuffle！</h2>
+  <p>拿 4 个数 <code>[2, 5, 1, 4]</code> 手算一遍 <a class="concept" href="F-concepts.html#c-online-softmax">Online Softmax</a><sup><a class="fn" href="#s-basis">[1]</a></sup>：读完第 1 个数 <code>2</code> 时，我们以为最大值就是 <code>m₁ = 2</code>，分母 <code>d₁ = e²⁻² = 1</code>。紧接着第 2 个数 <code>5</code> 来了——新高诞生 <code>m₂ = 5</code>！我们<strong>不需要回头重读 2</strong>，只要把旧分母乘以一个缩放因子 <b>e<sup>2 − 5</sup> = e⁻³</b>，就把历史全部对齐到了新基准 5 下：</p>
+
+  <div class="calc">
+    d₂ = d₁ · e<sup>m₁ − m₂</sup> + e<sup>x₂ − m₂</sup> = (e<sup>2−2</sup>) · e<sup>2−5</sup> + e<sup>5−5</sup> = <b>e<sup>2−5</sup> + e<sup>5−5</sup></b>（与回头重算一字不差！） <span class="mk mk-calc">[算]</span>
+  </div>
+
+  <p><b>真正让它在 GPU 上起飞的顿悟（很多人漏掉的一步）</b>：把任意一段子区间统计出的二元组 <code>MD = (m, d)</code> 打包，定义合并两个区间 <code>A = (mₐ, dₐ)</code> 与 <code>B = (m_b, d_b)</code> 的运算符 <code>⊕</code>：</p>
+
+  <div class="calc">
+    m = max(mₐ, m_b)<br>
+    d = dₐ · exp(mₐ − m) + d_b · exp(m_b − m) <span class="mk mk-calc">[算]</span>
+  </div>
+
+  <p>这个二元运算 <code>⊕</code> 严格满足<b>交换律与结合律</b>！这意味着什么？意味着 32 个线程可以各自沿着行跨步 32 独立扫描自己的那 1/32 段数据、各自算出一个局部 <code>(m, d)</code>，最后<strong>直接塞进 Ch03 的 5 行 <code>__shfl_xor_sync</code> 蝴蝶树里两两合并</strong>！这同时也是 Ch10 <b>FlashAttention</b> 分块合并注意力的数学心脏<sup><a class="fn" href="#s-basis">[1]</a></sup>。</p>
+
+  <div data-widget="W5"></div>
+
+  <figure class="fig" id="fig-05-1">
+    <svg viewBox="0 0 720 198" role="img" aria-label="三种 Softmax 实现的 HBM 搬运趟数对比：Safe 3-Pass 搬 4 倍、Online 2-Pass 搬 3 倍、短行寄存器融合搬 2 倍">
+      <rect x="18" y="18" width="216" height="162" rx="8" fill="var(--fig-bad)" opacity="0.09" stroke="var(--fig-bad)" stroke-width="1.4"/>
+      <text x="126" y="42" text-anchor="middle" font-size="12" fill="var(--fig-bad)" font-weight="600">Safe 3-Pass（传统）</text>
+      <text x="34" y="68" font-size="10.5" fill="var(--fig-ink)">Pass 1：读全行 → 求 max</text>
+      <text x="34" y="90" font-size="10.5" fill="var(--fig-ink)">Pass 2：重读全行 → 求 sum</text>
+      <text x="34" y="112" font-size="10.5" fill="var(--fig-ink)">Pass 3：三读全行 → 写输出</text>
+      <text x="126" y="148" text-anchor="middle" font-size="11.5" fill="var(--fig-bad)" font-weight="600">总搬运 = 4× 行大小</text>
+      <text x="126" y="168" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">白白多扫一整趟显存</text>
+
+      <rect x="252" y="18" width="216" height="162" rx="8" fill="var(--fig-c)" opacity="0.1" stroke="var(--fig-c)" stroke-width="1.4"/>
+      <text x="360" y="42" text-anchor="middle" font-size="12" fill="var(--fig-c)" font-weight="600">Online 2-Pass（超长行）</text>
+      <text x="268" y="68" font-size="10.5" fill="var(--fig-ink)">Pass 1：单趟合求 MD=(m,d)</text>
+      <text x="268" y="90" font-size="10.5" fill="var(--fig-ink)">　+ Warp/Block MD Shuffle</text>
+      <text x="268" y="112" font-size="10.5" fill="var(--fig-ink)">Pass 2：读全行 → 写输出</text>
+      <text x="360" y="148" text-anchor="middle" font-size="11.5" fill="var(--fig-c)" font-weight="600">总搬运 = 3×（省 25%!）</text>
+      <text x="360" y="168" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">128K 词表 / 超长向量通吃</text>
+
+      <rect x="486" y="18" width="216" height="162" rx="8" fill="var(--fig-good)" opacity="0.11" stroke="var(--fig-good)" stroke-width="1.5"/>
+      <text x="594" y="42" text-anchor="middle" font-size="12" fill="var(--fig-good)" font-weight="600">寄存器/SMEM 融合 1-Pass</text>
+      <text x="502" y="68" font-size="10.5" fill="var(--fig-ink)">读 1 次全行 → 留在片上</text>
+      <text x="502" y="90" font-size="10.5" fill="var(--fig-ink)">片上求 max 与 sum</text>
+      <text x="502" y="112" font-size="10.5" fill="var(--fig-ink)">直接从片上归一化写回</text>
+      <text x="594" y="148" text-anchor="middle" font-size="11.5" fill="var(--fig-good)" font-weight="600">总搬运 = 2×（物理下限!）</text>
+      <text x="594" y="168" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">适合行宽 C ≤ 8,192</text>
+    </svg>
+    <figcaption>
+      <b>图 5-1</b> Softmax 三级访存演化：何时用 Online 2-Pass，何时用片上 1-Pass
+      <span class="fig-read">这张图在说：如果整行装得进寄存器/Shared Memory（<i>C</i> ≤ 8,192，与图 5-2 及 W5 一致），只读 1 遍 HBM 最快；装不下（如 128K 词表或 LeetGPU 1D 长向量）时，Online Softmax 把 4× 搬运压到 3×！</span>
+    </figcaption>
+  </figure>
+</section>
+
+<!-- ══ 03 代码落地：Online Softmax + RMSNorm + Welford + Triton 对照 ══ -->
+<section class="s-quant" id="s-quant" data-eyebrow="03 · 代码落地：Online Softmax、RMSNorm 与 Triton 对照">
+  <h2>落地 1：通吃任意长度的 <code>MD</code> 并行 Online Softmax（LeetGPU &amp; LeetCUDA 核心）</h2>
+  <p>下面这段代码把 <code>MD</code> 二元组与 Ch03 的 <code>__shfl_xor_sync</code> 结合，1 个 Block 负责矩阵的一行（1D 向量时即 1 个 Block 扫全数组或做 2-Block 汇总），无论行宽是 128 还是 128,256 都永不溢出、永不爆共享内存<sup><a class="fn" href="#s-basis">[2]</a></sup>：</p>
+
+  <div class="code-file">Online Softmax · MD 结合律结构体 + Warp/Block Shuffle（任意行宽 C 通用）</div>
+  <pre><code class="lang-cuda"><span class="code-add">struct MD { float m; float d; }; // 最大值 m + 归一化分母 d</span>
+
+<span class="code-add">__device__ __forceinline__ MD md_combine(MD a, MD b) {</span>
+<span class="code-add">    if (a.d == 0.0f) return b;   // 防弹保护：防止双空通道 (-Inf) - (-Inf) 出 NaN！</span>
+<span class="code-add">    if (b.d == 0.0f) return a;</span>
+<span class="code-add">    float m = fmaxf(a.m, b.m);</span>
+<span class="code-add">    float d = a.d * expf(a.m - m) + b.d * expf(b.m - m);</span>
+<span class="code-add">    return {m, d};</span>
+<span class="code-add">}</span>
+
+__device__ __forceinline__ MD warp_reduce_md(MD v) {
+    #pragma unroll
+    for (int off = 16; off &gt; 0; off &gt;&gt;= 1) {
+        MD other;
+        other.m = __shfl_xor_sync(0xffffffff, v.m, off);
+        other.d = __shfl_xor_sync(0xffffffff, v.d, off);
+        v = md_combine(v, other);
+    }
+    return v; // 蝴蝶归约：全部 32 个线程同时拿到精确 (m, d)！
+}
+
+template&lt;int BLOCK = 256&gt;
+__global__ void online_softmax_row(const float* __restrict__ in,
+                                   float* __restrict__ out, int C) {
+    const float* row_in = in + blockIdx.x * C;
+    float* row_out      = out + blockIdx.x * C;
+
+    // Pass 1：每线程跨步扫本行，单趟同时维护局部 (m, d)
+    MD local = {-INFINITY, 0.0f};
+    for (int i = threadIdx.x; i &lt; C; i += BLOCK) {
+        float x = row_in[i];
+        if (x == -INFINITY) continue; // 防因果/padding 掩码 (-Inf)-(-Inf) = NaN!
+        float m = fmaxf(local.m, x);
+        local.d = (local.d == 0.0f ? 0.0f : local.d * expf(local.m - m)) + expf(x - m);
+        local.m = m;
+    }
+
+    // Warp + Block 级 MD 归约（仅 8 个 Warp 交纸条）
+    local = warp_reduce_md(local);
+    __shared__ MD smem[BLOCK / 32];
+    int lane = threadIdx.x &amp; 31, wid = threadIdx.x &gt;&gt; 5;
+    if (lane == 0) smem[wid] = local;
+    __syncthreads();
+    if (wid == 0) {
+        MD v = (lane &lt; BLOCK / 32) ? smem[lane] : MD{-INFINITY, 0.0f};
+        v = warp_reduce_md(v);
+        if (lane == 0) smem[0] = v; // 仅 Lane 0 写出，彻底杜绝 32-Lane WAW 竞态！
+    }
+    __syncthreads();
+    MD total = smem[0];
+
+    // Pass 2：读取并一步归一化写出（含全 -INFINITY 掩码行防 0/0=NaN 保护！）
+    float inv_d = (total.d == 0.0f) ? 0.0f : (1.0f / total.d);
+    for (int i = threadIdx.x; i &lt; C; i += BLOCK) {
+        row_out[i] = (row_in[i] == -INFINITY || total.d == 0.0f) ? 0.0f : expf(row_in[i] - total.m) * inv_d;
+    }
+}</code></pre>
+
+  <details class="self-check">
+    <summary>30 秒手算自测：线程 0 扫到元素 [2] 得 A=(m=2, d=1)，线程 1 扫到元素 [5] 得 B=(m=5, d=1)，md_combine(A, B) 算出什么？</summary>
+    <div class="sc-body">
+      <p><code>m = max(2, 5) = <b>5</b></code>；<code>d = 1·exp(2 − 5) + 1·exp(5 − 5) = <b>e⁻³ + 1 ≈ 1.0498</b></code>。</p>
+      <p>对照全数组 <code>[2, 5]</code> 的 Safe Softmax 分母：<code>e^(2−5) + e^(5−5) = e⁻³ + 1 ≈ 1.0498</code>——丝毫不差！这就是结合律让并行 Warp Shuffle 成立的铁证。</p>
+    </div>
+  </details>
+
+  <h3 style="font-size:1.18rem;margin:2rem 0 .75rem">落地 2：为什么 LayerNorm 怕 <code>E[X²]−E[X]²</code>？以及大模型最爱的单趟 RMSNorm</h3>
+  <p>再看一个 3Blue1Brown 式的 4 数字反例：假设某层激活值集中在 <code>[10000.1, 10000.2, 10000.3, 10000.4]</code>，真实方差是 <b><code>0.0125</code></b>。如果你在 FP32 里偷懒用单趟展开式 <code>E[X²] − (E[X])²</code>：</p>
+  <div class="calc">
+    E[X²] ≈ 100,005,000.0　（FP32 在 10⁸ 量级最小步进精度已经粗到 <b>±8.0</b>！）<br>
+    (E[X])² ≈ 100,005,000.0 → 两者一相减，<b>0.0125 彻底灰飞烟灭变成 0.0 甚至负数（<code>sqrtf</code> 直接出 <code>NaN</code>）！</b> <span class="mk mk-calc">[算]</span><br>
+    <b>Welford 单趟防抵消递推（每读 1 个新数 <code>x</code> 全程减均值，绝不平方大数！）</b>：<br>
+    <code>n += 1;  delta = x - mean;  mean += delta / n;  m2 += delta * (x - mean);</code>　→　末尾 <code>var = m2 / n</code>！ <span class="mk mk-calc">[算]</span><br>
+    <b>GPU 并行归约 · Chan (1979) 区间合并公式（让 32 线程能直接塞进 Warp Shuffle 合并 <code>(n, mean, m2)</code>！）</b>：<br>
+    <code>n = nₐ + n_b;  δ = mean_b − mean_a;  mean = mean_a + δ · (n_b / n);  m2 = m2_a + m2_b + δ² · (nₐ·n_b / n);</code> <span class="mk mk-calc">[算]</span>
+  </div>
+  <p>因此求 LayerNorm 方差必须用两趟中心矩或 <a class="concept" href="F-concepts.html#c-welford-norm"><b>Welford + Chan 并行合并</b></a>；而 Llama / Qwen / DeepSeek 等现代大模型干脆采用 <b>RMSNorm</b>（砍掉减均值，直接求 <code>inv_rms = rsqrtf(mean(x²) + eps)</code>），只需 <b>1 次归约</b>。注意下面代码在主流隐维（<code>C = 4096..8192</code>，单行 16–32 KB）下，第二遍读 <code>rx</code> 几乎全部命中 L1/L2 缓存，因而实测呈现近似 2× HBM 流量并逼近 88% 带宽（若超长行撑爆 L2 则会退化为 3×，需改用共享内存/寄存器暂存）<sup><a class="fn" href="#s-basis">[2]</a></sup>：</p>
+
+  <div class="code-file">RMSNorm（FLOAT4 向量化 + rsqrtf 快速倒数开方 · 对齐 LeetCUDA kernels/rms-norm/）</div>
+  <pre><code class="lang-cuda">template&lt;int BLOCK = 256&gt;
+__global__ void rms_norm_f32x4(const float* __restrict__ x,
+                               const float* __restrict__ gamma,
+                               float* __restrict__ y, int C, float eps) {
+    const float* rx = x + blockIdx.x * C;
+    float* ry       = y + blockIdx.x * C;
+
+    float sq_sum = 0.0f;
+    int vec_c = C / 4;
+    for (int i = threadIdx.x; i &lt; vec_c; i += BLOCK) {
+        float4 v = reinterpret_cast&lt;const float4*&gt;(rx)[i];
+        sq_sum += v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;
+    }
+    // 强硬前提：C % 4 == 0 且 x/gamma/y 满足 16B 对齐！
+    // 若 C % 4 != 0，奇数行的 rx = x + blockIdx.x * C 首地址不满足 16B 对齐，强转 float4* 会直接触发 misaligned address 崩溃，必须回退标量 Kernel！
+    #pragma unroll
+    for (int off = 16; off &gt; 0; off &gt;&gt;= 1)
+        sq_sum += __shfl_xor_sync(0xffffffff, sq_sum, off);
+    __shared__ float smem[BLOCK / 32];
+    int lane = threadIdx.x &amp; 31, wid = threadIdx.x &gt;&gt; 5;
+    if (lane == 0) smem[wid] = sq_sum;
+    __syncthreads();
+    if (wid == 0) {
+        float s = (lane &lt; BLOCK / 32) ? smem[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 16; off &gt; 0; off &gt;&gt;= 1)
+            s += __shfl_xor_sync(0xffffffff, s, off);
+        if (lane == 0) smem[0] = rsqrtf(s / C + eps); // 单条硬件快速倒数开方!
+    }
+    __syncthreads();
+<span class="code-add">    float inv_rms = smem[0];</span>
+<span class="code-add">    for (int i = threadIdx.x; i &lt; vec_c; i += BLOCK) {</span>
+<span class="code-add">        float4 vx = reinterpret_cast&lt;const float4*&gt;(rx)[i];</span>
+<span class="code-add">        float4 vg = reinterpret_cast&lt;const float4*&gt;(gamma)[i];</span>
+<span class="code-add">        float4 vo{vx.x*inv_rms*vg.x, vx.y*inv_rms*vg.y, vx.z*inv_rms*vg.z, vx.w*inv_rms*vg.w};</span>
+<span class="code-add">        reinterpret_cast&lt;float4*&gt;(ry)[i] = vo;</span>
+<span class="code-add">    }</span>
+}</code></pre>
+
+  <aside class="decision">
+    <h3>抢先剧透（Ch12 专章从零展开）：同一道 Fused Softmax 用 OpenAI Triton 写有多短？</h3>
+    <p>在 <a href="https://triton-lang.org/main/getting-started/tutorials/02-fused-softmax.html" target="_blank" rel="noopener">OpenAI Triton · Tutorial 02: Fused Softmax</a> 里，因为以整行为 Block 抽象、编译器自动安排 Warp Shuffle 与向量化，整段行级 Fused Softmax 只要 10 行 Python<sup><a class="fn" href="#s-basis">[3]</a></sup>——但你已经看穿了它底下在硬件上究竟做了什么！</p>
+    <pre><code class="lang-python">@triton.jit
+def softmax_kernel(out_ptr, in_ptr, row_stride, n_cols, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    offs = tl.arange(0, BLOCK)
+    mask = offs &lt; n_cols
+    x = tl.load(in_ptr + row * row_stride + offs, mask=mask, other=-float("inf"))
+    x_safe = x - tl.max(x, axis=0)
+    num = tl.exp(x_safe)
+    tl.store(out_ptr + row * row_stride + offs, num / tl.sum(num, axis=0), mask=mask)</code></pre>
+  </aside>
+</section>
+
+<!-- ══ 04 权衡与失效边界 ══ -->
+<section class="s-limits" id="s-limits">
+  <h2>按行宽选型决策图与四条数值/硬件红线</h2>
+
+  <figure class="fig" id="fig-05-2">
+    <svg viewBox="0 0 720 176" role="img" aria-label="按行宽 C 选择 Softmax 与 RMSNorm 内核粒度：极短行用单 Warp、中行用片上缓存、超长行用 Online 2-Pass">
+      <rect x="18" y="18" width="216" height="140" rx="8" fill="var(--fig-a)" opacity="0.11" stroke="var(--fig-a)" stroke-width="1.4"/>
+      <text x="126" y="42" text-anchor="middle" font-size="11.5" fill="var(--fig-a)" font-weight="600">短行 C ≤ 1,024</text>
+      <text x="126" y="68" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">1 个 Warp 管 1 行（零同步!）</text>
+      <text x="126" y="90" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">整行缓存在线程寄存器里</text>
+      <text x="126" y="122" text-anchor="middle" font-size="11" fill="var(--fig-good)" font-weight="600">1 读 1 写 · 无需 Online</text>
+
+      <rect x="252" y="18" width="216" height="140" rx="8" fill="var(--fig-c)" opacity="0.11" stroke="var(--fig-c)" stroke-width="1.4"/>
+      <text x="360" y="42" text-anchor="middle" font-size="11.5" fill="var(--fig-c)" font-weight="600">中行 1K &lt; C ≤ 8,192</text>
+      <text x="360" y="68" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">1 个 Block 管 1 行</text>
+      <text x="360" y="90" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">整行放进 SMEM（≤ 32 KB）</text>
+      <text x="360" y="122" text-anchor="middle" font-size="11" fill="var(--fig-c)" font-weight="600">同样仅 1 读 1 写（2×）</text>
+
+      <rect x="486" y="18" width="216" height="140" rx="8" fill="var(--fig-warn)" opacity="0.12" stroke="var(--fig-warn)" stroke-width="1.4"/>
+      <text x="594" y="42" text-anchor="middle" font-size="11.5" fill="var(--fig-warn)" font-weight="600">超长行 C &gt; 8,192 / 1D 大向量</text>
+      <text x="594" y="68" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">SMEM 装不下整行!</text>
+      <text x="594" y="90" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">必须走 Online MD 2-Pass</text>
+      <text x="594" y="122" text-anchor="middle" font-size="11" fill="var(--fig-warn)" font-weight="600">把 4× 搬运省成 3×</text>
+    </svg>
+    <figcaption>
+      <b>图 5-2</b> Softmax / RMSNorm 随行宽 <i>C</i> 变化的最佳实现策略
+      <span class="fig-read">这张图在说：Online Softmax 在短行里反而因为每步多算一次缩放指数略慢于寄存器驻留版；它真正的统治战场是超长行与 FlashAttention 的分块循环！</span>
+    </figcaption>
+  </figure>
+
+  <ul>
+    <li><b>红线 1 · <code>Online Softmax</code> 在极短行上未必比寄存器缓存 1-Pass 快</b>：当 <i>C</i> ≤ 1024 时，整行直接读进每个线程的 32 个寄存器里，只需算 1 次 <code>expf</code>，不用在循环里反复乘修正因子 <code>expf(m_old - m_new)</code> <span class="mk mk-judge">[判断]</span>。</li>
+    <li><b>红线 2 · <code>md_combine</code> 碰到两个 <code>-INFINITY</code> 时的 <code>NaN</code> 陷阱</b>：当某通道没有有效元素（<code>m = -INFINITY, d = 0</code>），如果两个空通道相合，<code>(-INFINITY) - (-INFINITY) = NaN</code>！安全写法是在 <code>md_combine</code> 里判断：<code>if (a.d == 0.0f) return b; if (b.d == 0.0f) return a;</code>（已在 <code>labs/ch05_softmax_rmsnorm.cu</code> 中加上防弹保护！）。</li>
+    <li><b>红线 3 · FP16 / BF16 输入必须升 FP32 累加</b>：半精度只有 10/7 位尾数，直接做几千个元素的平方和或指数和必然精度崩坏甚至溢出；读入时立刻转 <code>float</code> 算，写出前再转回 <code>half / __nv_bfloat16</code>。</li>
+    <li><b>红线 4 · 看清 LeetGPU Softmax 是 1D 还是 2D</b>：若题目是一整条长度 <i>N</i> = 10⁶ 的 1D 向量做全局 Softmax，只需先发多 Block 把每块的 <code>MD</code> 写到 <code>block_md[grid]</code>（Pass 1），再归约 <code>block_md</code> 得全局 <code>(m, d)</code>，最后全卡归一化写出（Pass 2）——完美复用本章 <code>md_combine</code>！</li>
+  </ul>
+</section>
+
+<!-- ══ 05 实战：LeetGPU + LeetCUDA ══ -->
+<section class="s-lab" id="s-lab">
+  <h2>双轨实战：通关 LeetGPU Softmax &amp; 彻底读懂 LeetCUDA <code>softmax/</code> 与 <code>layer-norm/</code></h2>
+  <div class="lab-meta">
+    <span class="plat">主轨：LeetGPU（2 题）</span>
+    <span class="plat">本地验证：RTX 4070 / Colab</span>
+    <span>预估耗时：55 分钟</span>
+  </div>
+
+  <div class="track lg-track">
+    <h3>LeetGPU 本章通关清单（去 <a href="B-leetgpu-map.html">附录 B</a> 打勾）</h3>
+    <ol>
+      <li><b><a href="https://leetgpu.com/challenges/softmax" target="_blank" rel="noopener">Softmax（Medium）</a></b>：先用防弹版 <code>md_combine</code>（防双 <code>-Inf</code> NaN）实现任意大 <i>N</i> 的 2-Pass Online Softmax，一次过掉所有常规、大数（防 <code>exp(90)</code> 溢出）与超长向量测试！也可以顺手在 Triton 赛道交一遍上面那 10 行 Python 体验对比。</li>
+      <li><b>Softmax Attention（Medium · 先导版）</b>：现在你已经掌握了 <code>dot product</code>（Ch03）+ <code>Online Softmax</code>（Ch05）——先把 <code>Q[i] · K[j]</code> 算完再过 Online Softmax 乘 <code>V[j]</code> 跑通基础 AC，等学完 Ch06–Ch07 GEMM / Tensor Core 后，在 <b>Ch10</b> 我们再把它升级成全速 FlashAttention-2 碾压 Hard 难度的 MHSA！</li>
+    </ol>
+  </div>
+
+  <div class="track lc-track">
+    <h3>LeetCUDA 源码精读指路 · <code>kernels/softmax/</code> &amp; <code>kernels/layer-norm/</code></h3>
+    <ul>
+      <li><b><a href="https://github.com/xlite-dev/LeetCUDA/tree/main/kernels/softmax" target="_blank" rel="noopener"><code>kernels/softmax/</code></a></b>：对照它的 <code>safe_softmax_f32_per_token_kernel</code> 与 <code>online_safe_softmax_f32_per_token_kernel</code>，以及 <code>f32x4</code> / <code>f16x2</code> 向量化版本——所有宏（<code>FLOAT4</code>、<code>MD</code>、<code>warp_reduce_max</code>、<code>warp_reduce_sum</code>）你现在已经 100% 认识！</li>
+      <li><b><a href="https://github.com/xlite-dev/LeetCUDA/tree/main/kernels/rms-norm" target="_blank" rel="noopener"><code>kernels/rms-norm/</code></a> &amp; <a href="https://github.com/xlite-dev/LeetCUDA/tree/main/kernels/layer-norm" target="_blank" rel="noopener"><code>kernels/layer-norm/</code></a></b>：看它如何在 1 个 Block 管 1 个 Token（如 Hidden Dim <code>K = 4096</code>）时用 <code>FLOAT4</code> 配合 <code>rsqrtf</code> 把吞吐压到 PyTorch 原生算子的 1.5–2×。</li>
+    </ul>
+  </div>
+
+  <div class="verify">
+    <b>本章验证点：</b>编译运行 <a href="../labs/ch05_softmax_rmsnorm.cu">labs/ch05_softmax_rmsnorm.cu</a>：
+    <pre><code class="lang-bash">nvcc -O3 -arch=sm_89 cuda-tutorial/labs/ch05_softmax_rmsnorm.cu -o ch05_lab
+./ch05_lab</code></pre>
+    预期观察：① 输入含 <code>92.0f</code> 时，Naive Softmax 输出 <code>NaN</code>，而 Safe 与 Online Softmax 均精确匹配双精度参考（误差 &lt; <code>1e-6</code>）；② 超长行 <code>(256 × 65,536)</code> 下，Online 2-Pass 比 Safe 3-Pass 稳定快 <b>20%–35%</b>；③ 大均值 <code>10000.x</code> 方差测试中，<code>E[X²]−E[X]²</code> 严重失真而 Welford 与 RMSNorm 精确通过。
+  </div>
+</section>
+
+<!-- ══ 折叠考据抽屉 ══ -->
+<details class="ref-drawer">
+  <summary>展开本章参考资料与依据核查（4 份一手源 · 1 处 [判断]）</summary>
+  <div class="ref-inner">
+    <section class="s-basis" id="s-basis">
+      <ul>
+        <li>[1] 原始论文：<a href="https://arxiv.org/abs/1805.02867" target="_blank" rel="noopener">Milakov &amp; Gimelshein (2018) · Online normalizer calculation for softmax (arXiv:1805.02867)</a> &amp; <a href="../../papers/02-attention-kernels/flashattention.pdf#page=4">本地 FlashAttention 论文 §3.1 (p.4)</a>。</li>
+        <li>[2] LeetCUDA 源码直达：<a href="https://github.com/xlite-dev/LeetCUDA/tree/main/kernels/softmax" target="_blank" rel="noopener"><code>kernels/softmax/</code></a> · <a href="https://github.com/xlite-dev/LeetCUDA/tree/main/kernels/rms-norm" target="_blank" rel="noopener"><code>kernels/rms-norm/</code></a> · <a href="https://github.com/xlite-dev/LeetCUDA/tree/main/kernels/layer-norm" target="_blank" rel="noopener"><code>kernels/layer-norm/</code></a>。</li>
+        <li>[3] OpenAI Triton 具体教程：<a href="https://triton-lang.org/main/getting-started/tutorials/02-fused-softmax.html" target="_blank" rel="noopener">Tutorial 02: Fused Softmax</a> · <a href="https://triton-lang.org/main/getting-started/tutorials/05-layer-norm.html" target="_blank" rel="noopener">Tutorial 05: Layer Normalization</a>。</li>
+        <li>[4] NVIDIA 官方文档：<a href="https://docs.nvidia.com/cuda/cuda-programming-guide/2-programming-gpus-in-cuda.html" target="_blank" rel="noopener">CUDA Programming Guide (13.5) · Warp Primitives</a> &amp; <a href="https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#coalesced-access-to-global-memory" target="_blank" rel="noopener">Best Practices · Coalesced Access</a>（配合 Welford 1962 &amp; Chan 1979 并行单趟方差合并）。</li>
+      </ul>
+      <p class="basis-note">本章有 <b>1</b> 处 <code>[判断]</code>（行宽 ≤ 1024 时寄存器驻留 1-Pass 相比 Online 递推的指令开销权衡），已标出。</p>
+    </section>
+  </div>
+</details>
+
+<div class="ch-next">
+  <h2>Phase 1 收官 · 下一章：Ch06 SGEMM 10 阶演进（Phase 2 开启）</h2>
+  <p>恭喜你打通了整个 <b>Phase 0 + Phase 1（Ch00–Ch05）</b>——所有访存密集算子（Elementwise、Transpose、Conv、Reduction、Histogram、Scan、Sort、SpMV、Softmax、RMSNorm）已尽收囊中！下一章正式迈入 <b>Phase 2（GEMM 炼金术与 Tensor Core）</b>，切换为 <b>Build-to-Understand（Zero to Hero）</b>模式，围绕同一份活代码把矩阵乘从 2% 一步步推到逼近 cuBLAS，再一口气攻克 Tensor Core 与 CuTe！</p>
+</div>
+
+</main>
+<script src="../app/toc.js"></script>
+<script src="../app/widgets/w5.js"></script>
+<script src="../app/tutorial.js"></script>
+<script src="../app/code-hl.js"></script>
+</body>
+</html>

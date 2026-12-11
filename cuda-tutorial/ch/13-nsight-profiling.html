@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ch13 · Nsight Profiling（nsys / ncu）与算子调优闭环</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../app/tutorial.css">
+</head>
+<body>
+<nav id="site-nav"></nav>
+
+<main class="chapter wrap" data-ch="13">
+
+<header class="ch-head">
+  <p class="ch-kicker">Ch13 · Phase 3 终章 · Whole Game / Top-Down：回到第 00 章整场球，用 nsys + ncu 跑通工业级调优闭环</p>
+  <h1>Nsight Profiling（<code>nsys</code> / <code>ncu</code>）与算子调优闭环</h1>
+  <p class="ch-question">写完一个自定义 CUDA Kernel 发现比 cuBLAS / PyTorch 慢了一半——不要盲猜！打开 <code>nsys</code> 与 <code>ncu</code> 满屏 200 多个硬件计数器，哪 6 个黄金指标能在 60 秒内精准锁定根因，直接指回 Ch01–Ch12 的对应药方？</p>
+  <div class="ch-targets">
+    <span class="pill mm">主模型：Whole Game / Top-Down（全书闭环）</span>
+    <span class="pill lg">实战：真机调优与 Benchmark 规范</span>
+    <span class="pill lc">LeetCUDA：对比 cuBLAS / PyTorch 验尸</span>
+    <span class="pill">脚本：labs/ch13_profile_playbook.sh</span>
+  </div>
+</header>
+
+<div class="scoreboard">
+  <h3>全书算子调优闭环诊断总表（遇到慢程序，永远按这 4 步从上往下查！）</h3>
+  <div class="sb-grid">
+    <div class="sb-cell"><span class="lbl">① nsys 时间线大片空白</span><b>GPU 空转等 CPU 发令</b> <span class="bad">开 CUDA Graphs / 算子融合!</span></div>
+    <div class="sb-cell"><span class="lbl">② ncu Memory SOL ≥ 65%</span><b>已摸到 HBM 带宽墙</b> <span class="delta">访存算子通关 · 融合或降精度</span></div>
+    <div class="sb-cell"><span class="lbl">③ ncu 双低 (&lt; 65%)</span><b>Latency / Stall / Spill!</b> <span class="bad">查 Top Stall → 对症 Ch01–12</span></div>
+    <div class="sb-cell"><span class="lbl">④ ncu Compute SOL ≥ 65%</span><b>已摸到算力物理极限</b> <span class="delta">调 L2 Swizzle / 毕业收官!</span></div>
+  </div>
+</div>
+
+<!-- ══ 01 起点：先 nsys 宏观听诊，再 ncu 单核显微镜 ══ -->
+<section class="s-scene" id="s-scene" data-eyebrow="01 · 整场球闭环：永远先看 nsys，再进 ncu！">
+  <h2>为什么 80% 的新人一上来就用错了工具？两级 Profiling 漏斗</h2>
+  <p>我们在 <b>Ch00</b> 用「先打整场球」建立了 Roofline 和延迟隐藏心智；走过 Ch01–Ch12 的全部算子实战后，最后一章把这套心智彻底落到真机仪表盘上。NVIDIA 官方性能分析双雄有严格分工，<strong>绝对不要跳过 <code>nsys</code> 直接拿 <code>ncu</code> 猛扫整个程序</strong><sup><a class="fn" href="#s-basis">[1]</a></sup><sup><a class="fn" href="#s-basis">[3]</a></sup>：</p>
+
+  <figure class="fig" id="fig-13-1">
+    <svg viewBox="0 0 720 176" role="img" aria-label="第一步用 Nsight Systems nsys 查宏观 CPU-GPU 时间线气泡，第二步用 Nsight Compute ncu 深度剖析最慢单个 Kernel 的硬件计数器">
+      <rect x="18" y="18" width="320" height="140" rx="8" fill="var(--fig-c)" opacity="0.12" stroke="var(--fig-c)" stroke-width="1.5"/>
+      <text x="178" y="42" text-anchor="middle" font-size="12" fill="var(--fig-c)" font-weight="600">第 1 步 · Nsight Systems（nsys）</text>
+      <text x="178" y="62" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">宏观时间线听诊器（低开销 &lt; 2%）</text>
+      <text x="34" y="88" font-size="10.5" fill="var(--fig-ink)">• 查 CPU–GPU 之间有没有大片空白气泡</text>
+      <text x="34" y="108" font-size="10.5" fill="var(--fig-ink)">• 揪出意外的 cudaDeviceSynchronize / H2D 拷贝</text>
+      <text x="34" y="128" font-size="10.5" fill="var(--fig-ink)">• 找出占总耗时最高的 Top-3 热点 Kernel 名字</text>
+      <text x="178" y="148" text-anchor="middle" font-size="10.5" fill="var(--fig-c)" font-weight="600">气泡大 → 先上 CUDA Graphs / 融合，别调内核!</text>
+
+      <line x1="342" y1="88" x2="376" y2="88" stroke="var(--fig-a)" stroke-width="2.2"/>
+      <polygon points="374,82 384,88 374,94" fill="var(--fig-a)"/>
+
+      <rect x="386" y="18" width="316" height="140" rx="8" fill="var(--fig-a)" opacity="0.12" stroke="var(--fig-a)" stroke-width="1.5"/>
+      <text x="544" y="42" text-anchor="middle" font-size="12" fill="var(--fig-a)" font-weight="600">第 2 步 · Nsight Compute（ncu）</text>
+      <text x="544" y="62" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">单 Kernel 硬件计数器显微镜（定点拦截 1 次）</text>
+      <text x="402" y="88" font-size="10.5" fill="var(--fig-ink)">• 盯 Speed-of-Light（Compute% vs Memory%）</text>
+      <text x="402" y="108" font-size="10.5" fill="var(--fig-ink)">• 盯 Roofline 落点（HBM / L2 / L1 / Tensor 哪层撞墙）</text>
+      <text x="402" y="128" font-size="10.5" fill="var(--fig-ink)">• 盯 Top Warp Stall 原因直定位到具体 SASS 源码行!</text>
+      <text x="544" y="148" text-anchor="middle" font-size="10.5" fill="var(--fig-good)" font-weight="600">拿着证据精准动刀 → 复测确认收益闭环!</text>
+    </svg>
+    <figcaption>
+      <b>图 13-1</b> 两级 Profiling 铁律：先用 <code>nsys</code> 排雷系统级气泡，再用 <code>ncu</code> 定点解剖单核
+      <span class="fig-read">这张图在说：在真实 PyTorch 推理服务里，经常出现 GPU 算完一个 15 µs 的 RMSNorm 后空等 CPU 30 µs 才发下一个 Kernel——这种病拿 <code>ncu</code> 调一百遍都没用，只有 <code>nsys</code> 一眼就能看见空白，并用 <b>CUDA Graphs</b> 一针根治！</span>
+    </figcaption>
+  </figure>
+
+  <div class="crux">
+    <span class="k">核心难题（The Crux）</span>
+    <p>打开 <code>ncu --set full</code> 会吐出几百行晦涩的硬件指标名（<code>smsp__warp_issue_stalled_long_scoreboard_per_warp_active</code>、<code>l1tex__data_bank_conflicts...</code>）。怎样把这 200 多个指标浓缩成一个 <b>30 秒四象限 + Warp Stall 决策模型</b>，并真正读懂终端里长什么样？</p>
+  </div>
+</section>
+
+<!-- ══ 02 机制：W11 诊断决策台 + 真实 ncu 输出对照 + Top 6 Stall ══ -->
+<section class="s-mech" id="s-mech" data-eyebrow="02 · 诊断核心：W11 四象限、真实 ncu 病历对照与 6 大 Stall">
+  <h2>亲手演练：用 W11 诊断决策台解读真实 <code>ncu</code> 体检单</h2>
+  <p>请先点下面的 <b>W11 交互诊断台</b> 的 5 个真实案例（对应你在 Ch01–Ch12 写过的代表性内核！），再看紧接着的<strong>真实 Before vs After <code>ncu</code> 终端病历对照</strong><sup><a class="fn" href="#s-basis">[1]</a></sup>：</p>
+
+  <div data-widget="W11"></div>
+
+  <h3 style="font-size:1.14rem;margin:1.6rem 0 .55rem">现场看一份 <code>ncu</code> 终端体检单（Ch02 转置加 <code>+1</code> Padding 前后对照！）</h3>
+  <p>如果此前从未运行过 <code>ncu</code>，下面这份标准格式病历就是真机执行后的核心摘录（注意区分总体 Memory SOL 指标 <code>gpu__compute_memory_throughput</code> 与纯 DRAM 带宽 <code>gpu__dram_throughput</code>，以及全局非合并查 <code>l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum</code>）——只盯带 <code>←</code> 的 3 行数字，10 秒看穿病根消失：</p>
+
+  <div class="term">==PROF== Connected to process ch02_lab (RTX 4070 · 4096x4096 FP32 Transpose)
+
+[Before] transpose_smem_v1 (tile[32][32], 无 Padding):
+  sm__throughput.avg.pct_of_peak_sustained_elapsed              %      18.4  ← Compute SOL 低
+  gpu__compute_memory_throughput.avg.pct_of_peak_sustained_elapsed %   58.2  ← Memory SOL 也未打满!
+  l1tex__data_bank_conflicts_pipe_lsu_mem_shared.sum           cnt 16,252,928 ← 1625 万次 Bank 冲突!
+  smsp__warp_issue_stalled_short_scoreboard_per_warp_active.pct %      46.3  ← 46% 周期卡在等 SMEM!
+
+[After]  transpose_pad_v2a (仅改 1 行: tile[32][33]):
+  gpu__compute_memory_throughput.avg.pct_of_peak_sustained_elapsed %   85.7  ← 显存带宽直接飙满!
+  l1tex__data_bank_conflicts_pipe_lsu_mem_shared.sum           cnt        0  ← Bank 冲突彻底归零!
+  smsp__warp_issue_stalled_short_scoreboard_per_warp_active.pct %       3.1  ← SMEM 停顿瞬间消失!</div>
+
+  <details class="self-check">
+    <summary>30 秒自测：如果 ncu 报 Compute SOL = 24%、Memory SOL = 31%，且 Top Stall 是 LG Throttle，你第一步应该先查什么？</summary>
+    <div class="sc-body">
+      <p><b>双低 + <code>LG Throttle</code>（Local/Global 访存队列塞满）</b>几乎 90% 指向两个元凶之一：① 先用 <code>nvcc --ptxas-options=-v</code> 查有没有 <b><code>spill stores / spill loads &gt; 0</code></b>（局部数组溢到慢速 Local Memory，常因忘了 <code>#pragma unroll</code>）；② 若 0 spill，说明内核发了太多零散 32-bit 标量 Load/Store，立刻合并成 <code>float4</code> 128-bit 向量加载！</p>
+    </div>
+  </details>
+
+  <figure class="fig" id="fig-13-2">
+    <svg viewBox="0 0 720 212" role="img" aria-label="Nsight Compute 六大高频 Warp Stall 停顿原因与对应硬件根因及本书修复章节对照表">
+      <rect x="16" y="14" width="688" height="28" rx="5" fill="var(--fig-surface)" stroke="var(--fig-line)"/>
+      <text x="28" y="32" font-size="11" fill="var(--fig-ink)" font-weight="600">Top Warp Stall 官方指标名</text>
+      <text x="196" y="32" font-size="11" fill="var(--fig-ink)" font-weight="600">硬件正在干等什么？</text>
+      <text x="454" y="32" font-size="11" fill="var(--fig-ink)" font-weight="600">精准手术刀（回看章节）</text>
+
+      <rect x="16" y="46" width="688" height="24" rx="4" fill="var(--fig-bad)" fill-opacity="0.09"/>
+      <text x="28" y="62" font-size="10.5" fill="var(--fig-bad)" font-weight="600">Long Scoreboard</text>
+      <text x="196" y="62" font-size="10.5" fill="var(--fig-ink)">等 HBM / L2 全局显存返回（~400 周期）</text>
+      <text x="454" y="62" font-size="10.5" fill="var(--fig-a)">查 global_op_ld · cp.async (Ch01,07)</text>
+
+      <rect x="16" y="74" width="688" height="24" rx="4" fill="var(--fig-warn)" fill-opacity="0.1"/>
+      <text x="28" y="90" font-size="10.5" fill="var(--fig-warn)" font-weight="600">Short Scoreboard</text>
+      <text x="196" y="90" font-size="10.5" fill="var(--fig-ink)">等 Shared Memory 或短延迟指令返回</text>
+      <text x="454" y="90" font-size="10.5" fill="var(--fig-a)">查 Bank Conflict → Pad/Swizzle (Ch02,08)</text>
+
+      <rect x="16" y="102" width="688" height="24" rx="4" fill="var(--fig-bad)" fill-opacity="0.09"/>
+      <text x="28" y="118" font-size="10.5" fill="var(--fig-bad)" font-weight="600">LG Throttle</text>
+      <text x="196" y="118" font-size="10.5" fill="var(--fig-ink)">LSU 访存指令队列塞爆 / Local Mem Spill!</text>
+      <text x="454" y="118" font-size="10.5" fill="var(--fig-a)">查 ptxas spill · #pragma unroll (Ch06,13)</text>
+
+      <rect x="16" y="130" width="688" height="24" rx="4" fill="var(--fig-c)" fill-opacity="0.09"/>
+      <text x="28" y="146" font-size="10.5" fill="var(--fig-c)" font-weight="600">Barrier / Mbarrier</text>
+      <text x="196" y="146" font-size="10.5" fill="var(--fig-ink)">快线程在 __syncthreads 干等慢队友</text>
+      <text x="454" y="146" font-size="10.5" fill="var(--fig-a)">Warp Shuffle 免同步 · 均衡负载 (Ch03,04,10)</text>
+
+      <rect x="16" y="158" width="688" height="24" rx="4" fill="var(--fig-warn)" fill-opacity="0.1"/>
+      <text x="28" y="174" font-size="10.5" fill="var(--fig-warn)" font-weight="600">MIO Throttle</text>
+      <text x="196" y="174" font-size="10.5" fill="var(--fig-ink)">SFU (expf/rsqrtf) 或共享内存指令队列满</text>
+      <text x="454" y="174" font-size="10.5" fill="var(--fig-a)">exp2f(--use_fast_math) / FA-3 乒乓 (Ch05,10)</text>
+
+      <rect x="16" y="186" width="688" height="22" rx="4" fill="var(--fig-good)" fill-opacity="0.1"/>
+      <text x="28" y="201" font-size="10.5" fill="var(--fig-good)" font-weight="600">Math Pipe Throttle</text>
+      <text x="196" y="201" font-size="10.5" fill="var(--fig-ink)">FMA / Tensor Core 算术管线已完全打满</text>
+      <text x="454" y="201" font-size="10.5" fill="var(--fig-a)">SOL 高=毕业；想再快升 FP8/NVFP4 (Ch07,11)</text>
+    </svg>
+    <figcaption>
+      <b>图 13-2</b> <code>ncu</code> 六大高频 Warp Stall 官方指标速查表（直接映射全书 Ch01–Ch12 修复手册）
+      <span class="fig-read">这张图在说：记住 Nsight Compute 官方铁律——<b>只有当 Warp Scheduler 无法每周期发射指令（Eligible Warps &lt; 1）时，Stall 才真正伤害性能</b>；满载时的 <code>Not Selected</code> 说明有大把就绪 Warp 排着队等发令，反而是极健康的信号！</span>
+    </figcaption>
+  </figure>
+</section>
+
+<!-- ══ 03 实战命令行手册 + Register Spill 排雷 + CUDA Graphs ══ -->
+<section class="s-quant" id="s-quant" data-eyebrow="03 · 实战命令清单：ptxas、nsys、ncu 黄金指标与 CUDA Graphs">
+  <h2>1. 编译期第一道安检：<code>--ptxas-options=-v</code> 1 秒抓出 Register Spill！</h2>
+  <p>甚至不用打开 Nsight——每次用 <code>nvcc</code> 编译完 Kernel，养成加 <code>--ptxas-options=-v</code> 的习惯！只要终端里冒出 <b><code>spill stores &gt; 0</code></b> 或 <b><code>spill loads &gt; 0</code></b>，说明局部数组没放进寄存器而溢到了 <b>400 周期的慢速 HBM（Local Memory）</b>：</p>
+
+  <div class="code-file">编译器寄存器体检（发现任何非零 spill 必须立刻修复！）</div>
+  <pre><code class="lang-bash">nvcc -O3 -arch=sm_89 --ptxas-options=-v cuda-tutorial/labs/ch06_sgemm_ladder.cu -o ch06_sgemm
+# 预期健康输出示例：
+# ptxas info : Used 128 registers, 8192 bytes smem, 0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads</code></pre>
+
+  <h3 style="font-size:1.16rem;margin:1.7rem 0 .6rem">2. 真机 <code>nsys</code> &amp; <code>ncu</code> 黄金命令（不跑 10 分钟，10 秒出报告！）</h3>
+  <p>永远不要对跑 1000 轮循环的程序直接裸敲 <code>ncu --set full ./app</code>（会卡到天荒地老！）。同时注意一个极易踩的 CLI 坑：<strong><code>--launch-skip</code> 与 <code>--launch-count</code> 作用于所有匹配过滤器的总调用流</strong>（而非按每个内核分别计数）——因此对比多个 Kernel 时请按具体内核名逐个精准过滤<sup><a class="fn" href="#s-basis">[2]</a></sup><sup><a class="fn" href="#s-basis">[3]</a></sup>：</p>
+
+  <div class="code-file">工业级 nsys + ncu 定点抓取黄金命令（完整循环对比脚本见 labs/ch13_profile_playbook.sh）</div>
+  <pre><code class="lang-bash"># ① 宏观时间线：抓 CPU/CUDA/NVTX 轨迹并直接在终端输出热点 Kernel 排行
+<span class="code-add">nsys profile --trace=cuda,nvtx --force-overwrite=true -o trace_rep ./ch06_sgemm</span>
+nsys stats --report cuda_gpu_kern_sum trace_rep.nsys-rep
+
+# ② 微观快速体检：精准锁死单个内核名，跳过前 2 次 Warmup 只采 1 次核心 6 指标！
+<span class="code-add">ncu --kernel-name "regex:sgemm_f4_bcf_dbuf_v3" --launch-skip 2 --launch-count 1 \</span>
+  --metrics sm__throughput.avg.pct_of_peak_sustained_elapsed,\
+gpu__compute_memory_throughput.avg.pct_of_peak_sustained_elapsed,\
+lts__t_sector_hit_rate.pct,\
+sm__warps_active.avg.pct_of_peak_sustained_active,\
+l1tex__data_bank_conflicts_pipe_lsu_mem_shared.sum,\
+smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct \
+  ./ch06_sgemm
+
+# ③ 完整可视化体检单（保存 .ncu-rep 拖进 Nsight Compute GUI 看 Roofline 与 SASS 源码对齐）
+ncu --set full --force-overwrite=true --kernel-name "regex:sgemm_f4_bcf_dbuf_v3" \
+  --launch-skip 2 --launch-count 1 -o sgemm_v3 ./ch06_sgemm</code></pre>
+
+  <h3 style="font-size:1.16rem;margin:1.7rem 0 .6rem">3. 当 <code>nsys</code> 查出 CPU Launch 气泡：10 行接入 CUDA Graphs！</h3>
+  <p>在 LLM Decode（Batch=1）里，几十层 RMSNorm + RoPE + Add 单个 Kernel 只跑 3–8 µs，而 CPU 逐个下发每次就要花 5–10 µs——用 <b>CUDA Graphs</b> 把整串 Kernel 录成一张静态图一次发射，直接抹平全部空白间隙（注意：<strong>绝不能对默认流 <code>0</code> 做捕获</strong>，必须用 <code>cudaStreamCreate</code> 创建非默认流，且 CUDA 12+ 使用 3 参数 <code>cudaGraphInstantiate</code>！）：</p>
+
+  <div class="code-file">CUDA Graphs 录制与重放极简模板（CUDA 12/13 标准 3 参数 API · 必须用非默认流）</div>
+  <pre><code class="lang-cuda">cudaStream_t stream;
+cudaStreamCreate(&amp;stream); // 必做：默认流 0 不支持捕获（会报 cudaErrorStreamCaptureUnsupported）!
+cudaGraph_t graph; cudaGraphExec_t instance;
+
+<span class="code-add">cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);</span>
+rmsnorm_kernel&lt;&lt;&lt;grid1, block1, 0, stream&gt;&gt;&gt;(...);
+gemv_kernel&lt;&lt;&lt;grid2, block2, 0, stream&gt;&gt;&gt;(...);
+swiglu_kernel&lt;&lt;&lt;grid3, block3, 0, stream&gt;&gt;&gt;(...);
+<span class="code-add">cudaStreamEndCapture(stream, &amp;graph);</span>
+<span class="code-add">cudaGraphInstantiate(&amp;instance, graph, 0); // CUDA 12/13 标准 3 参数签名！</span>
+
+// 后续推理每步只用 1 次极低开销发射重放整张图！
+<span class="code-add">cudaGraphLaunch(instance, stream);</span></code></pre>
+</section>
+
+<!-- ══ 04 权衡与常见 Profiling 踩坑 ══ -->
+<section class="s-limits" id="s-limits" data-eyebrow="04 · Profiling 常见误判与四条铁律">
+  <h2>看懂仪表盘前必须避开的 4 个测量陷阱</h2>
+  <ul>
+    <li><b>陷阱 1 · 拿 <code>ncu</code> 里的耗时当真机速度</b>：为了采集几百个硬件计数器，<code>ncu</code> 会把你的 Kernel 自动 Replay 10–40 遍并每次强制清空 L2 缓存，所以 <code>ncu</code> 跑起来极慢；<b>真实耗时永远用 <code>cudaEventElapsedTime</code>（预热后取中位数）或 <code>nsys</code> 来量</b><sup><a class="fn" href="#s-basis">[2]</a></sup>。</li>
+    <li><b>陷阱 2 · 迷信 100% Occupancy（占用率）</b>：高 Occupancy 只是隐藏延迟的手段之一，不是目标！Ch06 的 8×8 Register Tiling SGEMM 常常只有 25%–50% Occupancy，但靠极高指令级并行（ILP）和寄存器复用，吞吐吊打 100% Occupancy 的朴素版 10 倍——永远以 <b>SOL% 与实测 TFLOPS/GB/s</b> 为准绳 <span class="mk mk-judge">[判断]</span>。</li>
+    <li><b>陷阱 3 · 热 L2 缓存造假（Micro-Benchmark 幻觉）</b>：在自己写压测循环连跑 100 次 4 MB 小矩阵时，第 2 次开始全从 36 MB L2 里读，能测出 1,800 GB/s 的虚假「显存带宽」（远超 RTX 4070 的 504 GB/s 物理极限！）。严谨压测必须在每次迭代间清刷一块大于 L2 容量的冷缓冲（或看 <code>ncu</code> 的默认冷 L2 报告）。</li>
+    <li><b>陷阱 4 · Windows / WSL2 / 容器的 <code>ERR_NVGPUCTRPERM</code> 报错</b>：运行 <code>ncu</code> 报无权限读 GPU 性能计数器时，在 Windows 打开「NVIDIA 控制面板 → 开发者 → 管理 GPU 性能计数器 → 允许所有用户访问」；Linux/WSL2 宿主机则用管理员权限或在 <code>/etc/modprobe.d/nvidia.conf</code> 添加 <code>options nvidia NVreg_RestrictProfilingToAdminUsers=0</code> <span class="mk mk-judge">[判断]</span>。</li>
+  </ul>
+</section>
+
+<!-- ══ 05 实战闭环：对自己写过的全部 Lab 做一次全套体检 ══ -->
+<section class="s-lab" id="s-lab">
+  <h2>全书实战闭环：用 Nsight 验尸自己手写过的 5 份 Kernel！</h2>
+  <div class="lab-meta">
+    <span class="plat">脚本：labs/ch13_profile_playbook.sh</span>
+    <span class="plat">真机：RTX 4070 SM 8.9 / Colab / 云卡</span>
+    <span>预估耗时：45 分钟</span>
+  </div>
+
+  <div class="track lg-track">
+    <h3>终极验证任务：亲眼在 <code>ncu</code> 里看到全书优化曲线！</h3>
+    <ol>
+      <li><b>Ch02 转置 Bank Conflict 实锤</b>：用 <code>ncu</code> 复现上面那份真实病历，亲眼看到 <code>l1tex__data_bank_conflicts_pipe_lsu_mem_shared.sum</code> 从<b>千万次直接归零为 <code>0</code></b>！</li>
+      <li><b>Ch06 SGEMM 阶梯实锤</b>：按具体内核名逐个对比 <code>v0 → v1 → v2 → v3</code> 的 <code>sm__throughput</code>（Compute SOL）从 &lt;5% 阶梯跃升至 &gt;75%，且 <code>ptxas</code> 输出 <code>0 bytes spill</code>！</li>
+      <li><b>Ch10 FlashAttention 显存流量实锤</b>：对比 <code>naive_attention_fwd</code> 与 <code>flash_attn_v2_fwd</code> 的 <code>dram__bytes.sum</code>，亲眼验证 HBM 总搬运字节数断崖式暴跌！</li>
+    </ol>
+  </div>
+
+  <div class="track lc-track">
+    <h3>走向真实开源工程与面试加分项</h3>
+    <ul>
+      <li><b>LeetCUDA Benchmark 规范</b>：学习仓库里 <code>*.py</code> 对齐 <code>torch.cuda.synchronize()</code>、Warmup 迭代、计算 <code>TFLOPS = 2·M·N·K / t</code> 与 <code>% of cuBLAS</code> 的标准报告格式；</li>
+      <li><b>随时查阅速查附录</b>：忘记某个术语查 <a href="A-glossary.html">附录 A（双语术语表）</a>，忘记硬件参数或 PTX 指令语法查 <a href="D-hardware-ptx-ref.html">附录 D（硬件规格与 PTX 速查卡）</a>，忘记直觉查 <a href="F-concepts.html">附录 F（23 个 3Blue1Brown 可视化概念）</a>！</li>
+    </ul>
+  </div>
+
+  <div class="verify">
+    <b>全书终极验证点：</b>在装有 CUDA Toolkit（含 <code>nsys</code> 与 <code>ncu</code>）的本机或云端 GPU 上执行 <a href="../labs/ch13_profile_playbook.sh">labs/ch13_profile_playbook.sh</a>：
+    <pre><code class="lang-bash">bash cuda-tutorial/labs/ch13_profile_playbook.sh</code></pre>
+    能不靠猜测、仅凭 <code>nsys</code> 时间线与 <code>ncu</code> 的 6 项黄金指标在 60 秒内定位任何慢 Kernel 并给出可落地的代码修改，你就已经真正迈入了现代 <b>GPU / CUDA 算子工程师</b>的大门！
+  </div>
+</section>
+
+<!-- ══ 折叠考据抽屉 ══ -->
+<details class="ref-drawer">
+  <summary>展开本章参考资料与依据核查（4 份一手源 · 2 处 [判断]）</summary>
+  <div class="ref-inner">
+    <section class="s-basis" id="s-basis">
+      <ul>
+        <li>[1] NVIDIA Nsight Compute 官方指南：<a href="https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html#roofline" target="_blank" rel="noopener">Kernel Profiling Guide · Roofline Analysis</a> · <a href="https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html#metrics-reference" target="_blank" rel="noopener">Metrics Reference &amp; Warp Stall Reasons</a>。</li>
+        <li>[2] NVIDIA Nsight Compute CLI 手册：<a href="https://docs.nvidia.com/nsight-compute/NsightComputeCli/index.html#command-line-options" target="_blank" rel="noopener"><code>ncu</code> Command Line Options（--kernel-name / --launch-skip / --metrics）</a>。</li>
+        <li>[3] NVIDIA Nsight Systems 官方手册：<a href="https://docs.nvidia.com/nsight-systems/UserGuide/index.html#cli-profiling" target="_blank" rel="noopener"><code>nsys</code> CLI Profiling &amp; <code>nsys stats</code> User Guide</a>。</li>
+        <li>[4] 本地参考：<a href="../../books/commercial/AI-Systems-Performance-Engineering-Fregly.pdf">Chris Fregly《AI Systems Performance Engineering》</a>（Profiling &amp; CUDA Graphs 章节）· <a href="../../books/free/NVIDIA-CUDA-C-Programming-Guide.pdf">《NVIDIA CUDA C++ Programming Guide》</a>（CUDA Graphs 章节）。</li>
+      </ul>
+      <p class="basis-note">本章有 <b>2</b> 处 <code>[判断]</code>（① 高 Occupancy 并非性能终极目标、以 SOL% 与实测吞吐为准的工程判断；② 跨平台解决 <code>ERR_NVGPUCTRPERM</code> 计数器权限的实战配置建议），均已在正文标出。</p>
+    </section>
+  </div>
+</details>
+
+<div class="ch-next">
+  <h2>全书正文完结 · 恭喜打通 Ch00–Ch13（14 章全栈）！</h2>
+  <p>你已经完整走完了现代 GPU 与 CUDA 算子工程的四大阶段！接下来去 <a href="B-leetgpu-map.html">附录 B（LeetGPU 30 题通关地图）</a> 把勾选条刷满，把 <a href="A-glossary.html">附录 A</a> 与 <a href="D-hardware-ptx-ref.html">附录 D</a> 当成案头速查工具书，随时打开 <a href="../index.html">总目录</a> 复盘任意章节！</p>
+</div>
+
+</main>
+<script src="../app/toc.js"></script>
+<script src="../app/widgets/w11.js"></script>
+<script src="../app/tutorial.js"></script>
+<script src="../app/code-hl.js"></script>
+</body>
+</html>

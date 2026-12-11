@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>附录 E · 刷题与真机环境指南</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../app/tutorial.css">
+</head>
+<body>
+<nav id="site-nav"></nav>
+
+<main class="chapter wrap" data-ch="E">
+<header class="ch-head">
+  <p class="ch-kicker">附录 E · 动手前的第一站</p>
+  <h1>刷题与真机环境搭建指南</h1>
+  <p class="ch-question">不想一上来被 Windows CUDA 环境和编译器劝退，怎么 1 分钟开始写第一个 Kernel，又怎么在本地 RTX 4070 或 Colab 上跑真机实测？</p>
+</header>
+
+<div class="apx-card">
+  <h2>三条环境轨：按场景选，不要全装一遍</h2>
+  <div class="apx-scroll">
+  <table class="apx-table">
+    <thead>
+      <tr>
+        <th>环境轨</th>
+        <th>适用章节</th>
+        <th>优点</th>
+        <th>局限</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><b>轨 1 · LeetGPU 浏览器</b><br><span class="diff-badge diff-easy">推荐主轨</span></td>
+        <td>Ch00–Ch12 全部刷题</td>
+        <td>零安装、自带真实 NVIDIA GPU 评测机、支持 CUDA / Triton / CuTe DSL 切换</td>
+        <td>无法跑 <code>ncu</code> / <code>nsys</code> 深度硬件计数器剖析</td>
+      </tr>
+      <tr>
+        <td><b>轨 2 · 本地 RTX 4070</b><br>（12 GB · Ada SM 8.9）</td>
+        <td><code>labs/*.cu</code> 带宽/算力实测、Ch06–Ch07 反复改代码、Ch11 FP8、Ch13 <code>ncu</code></td>
+        <td>不计时、改一行秒编秒跑、原生支持 Tensor Core MMA 与 FP8</td>
+        <td>原生 Windows 上编译 PyTorch 扩展与 Triton 坑多，强烈建议走 <b>WSL2 Ubuntu</b> 或纯 <code>nvcc</code></td>
+      </tr>
+      <tr>
+        <td><b>轨 3 · Google Colab</b><br>（L4 SM 8.9 / T4 SM 7.5）</td>
+        <td>无本地 <code>nvcc</code> 时、或跑 LeetCUDA PyTorch Benchmark</td>
+        <td>Linux + CUDA + PyTorch 开箱即用，支持 <code>%%writefile</code> 直接编 <code>.cu</code></td>
+        <td>免费版限时；T4（SM 7.5）不支持 Ampere <code>cp.async</code>，跑 Ch07/Ch11 需切 L4</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+</div>
+
+<div class="apx-card">
+  <h2>轨 1 · LeetGPU 提交代码的标准壳子</h2>
+  <p>在 <a href="https://leetgpu.com" target="_blank" rel="noopener">LeetGPU</a> 选 CUDA 赛道时，平台测试框架会通过 C 链接符号调用固定的入口函数（通常是 <code>extern "C" void solve(...)</code>），并已经把输入/输出指针分配在 GPU 显存（Device Memory）上了——所以<strong>不要在 <code>solve</code> 里再做 Host↔Device 拷贝</strong>，只负责算网格维度、发 Kernel 和同步：</p>
+  <div class="code-file">LeetGPU CUDA 赛道标准提交模板（以 Vector Addition 为例）</div>
+  <pre><code class="lang-cuda">#include &lt;cuda_runtime.h&gt;
+
+__global__ void vector_add_kernel(const float* __restrict__ A,
+                                  const float* __restrict__ B,
+                                  float* __restrict__ C, int N) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx &lt; N) {
+        C[idx] = A[idx] + B[idx];
+    }
+}
+
+// 平台自动调用此函数；A, B, C 均已是 Device 指针
+extern "C" void solve(const float* A, const float* B, float* C, int N) {
+    constexpr int BLOCK = 256;
+    int grid = (N + BLOCK - 1) / BLOCK;
+    vector_add_kernel&lt;&lt;&lt;grid, BLOCK&gt;&gt;&gt;(A, B, C, N);
+    cudaDeviceSynchronize();
+}</code></pre>
+  <p style="font-size:.88rem;color:var(--muted)">提示：每题的 <code>solve</code> 参数顺序和类型以 LeetGPU 编辑器默认骨架为准；如果追求性能，记得给只读输入指针加上 <code>const T* __restrict__</code>（必须同时带 <code>const</code> 与 <code>__restrict__</code> 才能帮编译器安全生成只读纹理缓存加载指令 <code>LDG</code>）。</p>
+</div>
+
+<div class="apx-card">
+  <h2>轨 2 · 本地 RTX 4070（SM 8.9）编译 <code>cuda-tutorial/labs/*.cu</code></h2>
+  <p style="font-size:.88rem;color:var(--muted)">以下命令均假设当前终端工作目录位于<b>仓库根目录 <code>inference_engineering/</code></b>；若已在 <code>cuda-tutorial/</code> 目录内，请去掉路径前缀 <code>cuda-tutorial/</code>。</p>
+  <ol class="step-list">
+    <li><b>确认驱动与编译器版本</b>：在终端（推荐 WSL2 Ubuntu；原生 Windows 需在 VS Developer PowerShell 中运行）检查：
+      <pre><code class="lang-bash">nvidia-smi
+nvcc --version</code></pre>
+    </li>
+    <li><b>用 SM 8.9 架构标志编译单文件实验</b>：务必显式指定 <code>-arch=sm_89</code>（RTX 4070/4090/L4 为 <code>sm_89</code>；A100 为 <code>sm_80</code>；H100 为 <code>sm_90a</code>；T4 为 <code>sm_75</code>），否则 <code>nvcc</code> 会退回保底默认架构（CUDA 12 默认 <code>sm_52</code>、CUDA 13 默认 <code>sm_75</code>），禁用 <code>cp.async</code> / FP8 等新指令并导致性能偏差：
+      <pre><code class="lang-bash">nvcc -O3 -arch=sm_89 cuda-tutorial/labs/ch00_device_query.cu -o ch00_device_query
+./ch00_device_query</code></pre>
+    </li>
+    <li><b>查看 PTX / 寄存器与共享内存占用（调优必用）</b>：加 <code>--ptxas-options=-v</code> 即可在编译期看到每个 Kernel 吃掉多少个寄存器、多少字节共享内存、有没有发生 <b>Register Spill（Local Memory 溢出）</b>：
+      <pre><code class="lang-bash">nvcc -O3 -arch=sm_89 --ptxas-options=-v cuda-tutorial/labs/ch01_elementwise_vec4.cu -o ch01_vec4</code></pre>
+    </li>
+    <li><b>运行 <code>ncu</code> 遇到权限报错 <code>ERR_NVGPUCTRPERM</code>？</b>：Linux / WSL2 下可用 <code>sudo ncu ...</code>，或在宿主机 NVIDIA Control Panel → <i>Developer → Manage GPU Performance Counters</i> 勾选允许所有用户访问性能计数器（详见 <a href="13-nsight-profiling.html">Ch13</a>）。</li>
+  </ol>
+</div>
+
+<div class="apx-card">
+  <h2>轨 3 · Google Colab 一键跑 <code>labs/*.cu</code></h2>
+  <p>如果本机还没装 CUDA Toolkit，直接在 Colab 选 GPU 运行时（优先 L4），先用 <code>%%writefile</code> 写入代码（或 <code>!git clone</code> 拉取仓库），再编译测速：</p>
+  <div class="code-file">Colab Notebook Cell 1（检查 GPU 并写入最小实验文件）</div>
+  <pre><code class="lang-bash">!nvidia-smi --query-gpu=name,compute_cap,memory.total --format=csv
+# 方式 A：上传或复制本仓库 labs/ch01_elementwise_vec4.cu 到 Colab 左侧文件栏
+# 方式 B：直接在新 Cell 第一行写 %%writefile ch01_elementwise_vec4.cu 粘贴代码后执行下方命令：
+!nvcc -O3 -arch=native ch01_elementwise_vec4.cu -o ch01_vec4 &amp;&amp; ./ch01_vec4</code></pre>
+  <p style="font-size:.88rem;color:var(--muted)"><code>-arch=native</code>（CUDA 11.6+ 支持）会自动探测当前 GPU 的 Compute Capability，最省心。</p>
+</div>
+
+<div class="apx-card">
+  <h2>全书 14 章配套实验文件索引（<code>cuda-tutorial/labs/</code>）</h2>
+  <div class="apx-scroll">
+  <table class="apx-table">
+    <thead>
+      <tr><th>章节</th><th>实验文件</th><th>运行方式与核心实测</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Ch00–Ch05</td><td><code>ch00_device_query.cu</code> … <code>ch05_softmax_rmsnorm.cu</code></td><td><code>nvcc -O3 -arch=sm_89</code> 单文件编译；覆盖硬件探测、合并访存、转置/卷积、归约/直方图、Scan/Sort/SpMV、Online Softmax/RMSNorm</td></tr>
+      <tr><td>Ch06–Ch08</td><td><code>ch06_sgemm_ladder.cu</code> · <code>ch07_hgemm_tensorcore.cu</code> · <code>ch08_cute_conceptual.cu</code></td><td><code>nvcc -O3 -arch=sm_89</code>；SGEMM 4 阶实测、WMMA vs PTX MMA+<code>cp.async</code>、CuTe Layout/Swizzle 代数验证</td></tr>
+      <tr><td>Ch09–Ch10</td><td><code>ch09_persistent_streamk.cu</code> · <code>ch10_flashattention_minimal.cu</code></td><td><code>nvcc -O3 -arch=sm_89</code>；Wave Quantization vs Stream-K 实测、最小可运行 FlashAttention-2</td></tr>
+      <tr><td>Ch11–Ch12</td><td><code>ch11_fp8_nvfp4_lab.py</code> · <code>ch12_triton_gemm_lab.py</code></td><td>Ch11 纯 Python 模拟 FP8/NVFP4 双级块缩放（无需 GPU 即可跑）；Ch12 为 PyTorch + Triton Softmax/GEMM 实测</td></tr>
+      <tr><td>Ch13</td><td><code>ch13_profile_playbook.sh</code></td><td><code>bash cuda-tutorial/labs/ch13_profile_playbook.sh</code>；一键复现 <code>nsys</code> + <code>ncu</code> 6 大硬件指标剖析闭环</td></tr>
+    </tbody>
+  </table>
+  </div>
+</div>
+</main>
+
+<script src="../app/toc.js"></script>
+<script src="../app/tutorial.js"></script>
+<script src="../app/code-hl.js"></script>
+</body>
+</html>

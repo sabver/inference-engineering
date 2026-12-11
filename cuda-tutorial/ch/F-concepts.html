@@ -1,0 +1,957 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>附录 F · GPU &amp; CUDA 核心概念可视化微教程</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../app/tutorial.css">
+<style>
+.mm-banner{background:var(--surface);border:1px solid var(--line);border-left:3px solid var(--done);
+  border-radius:0 11px 11px 0;padding:.95rem 1.15rem;margin:1rem 0 1.4rem;font-size:.9rem}
+.mm-banner b{color:var(--done)}
+.mm-steps{display:flex;gap:.45rem;flex-wrap:wrap;margin-top:.55rem;font:500 .75rem/1 var(--font-m)}
+.mm-steps span{background:var(--surface-2);border:1px solid var(--line);border-radius:6px;padding:.35rem .55rem;color:var(--fg)}
+
+.c-bar{position:sticky;top:var(--navh,3.2rem);z-index:15;background:var(--bg);padding:.65rem 0;
+  border-bottom:1px solid var(--line);margin-bottom:1.4rem;display:flex;gap:.45rem;flex-wrap:wrap;align-items:center}
+.c-bar input{flex:1 1 11rem;min-width:9rem;padding:.45rem .7rem;border:1px solid var(--line);border-radius:7px;
+  background:var(--surface);color:var(--fg);font:400 .85rem/1.2 var(--font-b)}
+.c-pill{font:500 .74rem/1 var(--font-m);padding:.44rem .62rem;border:1px solid var(--line);
+  border-radius:7px;background:var(--surface);color:var(--muted);cursor:pointer}
+.c-pill.on{background:var(--accent-soft);border-color:var(--accent);color:var(--accent)}
+
+.c-card{border-bottom:1px solid var(--line);padding:1.15rem 0 1.35rem;margin:0;scroll-margin-top:6.5rem}
+.c-card:last-child{border-bottom:0}
+.c-card:target{border-left:3px solid var(--accent);padding-left:.95rem;background:var(--accent-soft);border-radius:0 9px 9px 0}
+.c-top{display:flex;align-items:baseline;justify-content:space-between;gap:.55rem;flex-wrap:wrap;margin-bottom:.5rem}
+.c-top h2{font-size:1.14rem;margin:0;letter-spacing:-.01em}
+.c-top h2 .en{font:500 .78rem/1 var(--font-m);color:var(--muted);margin-left:.4rem}
+.c-badge{font:600 .68rem/1 var(--font-m);padding:.24rem .48rem;border-radius:5px;background:var(--surface-2);color:var(--muted)}
+.c-badge.p0{background:var(--accent-soft);color:var(--accent)}
+.c-badge.p1{background:var(--accent-2-soft);color:var(--accent-2)}
+.c-badge.p2{background:var(--gate-soft);color:var(--gate)}
+.c-badge.p3{background:var(--bad-soft);color:var(--bad)}
+
+.c-step{margin:.58rem 0}
+.c-step-k{display:inline-block;font:600 .68rem/1 var(--font-m);letter-spacing:.06em;text-transform:uppercase;color:var(--accent);margin-bottom:.22rem}
+.c-intuition{font-size:.98rem;font-weight:500;color:var(--fg);margin:.1rem 0 .25rem}
+
+.c-box{background:var(--surface-2);border-radius:8px;padding:.68rem .88rem;margin:.45rem 0;
+  font-family:var(--font-m);font-size:.8rem;line-height:1.72;overflow-x:auto}
+.c-box b{color:var(--accent);font-weight:600}
+
+.c-svg{background:var(--surface);border:1px solid var(--line);border-radius:9px;padding:.65rem;margin:.5rem 0;overflow-x:auto;-webkit-overflow-scrolling:touch}
+.c-svg svg{display:block;width:100%;min-width:40rem;height:auto;margin:0 auto}
+
+.c-pitfall{background:var(--gate-soft);border-left:3px solid var(--gate);border-radius:0 7px 7px 0;
+  padding:.6rem .85rem;margin:.65rem 0 .4rem;font-size:.88rem}
+.c-pitfall b{color:var(--gate)}
+
+.c-foot{display:flex;gap:.8rem;flex-wrap:wrap;align-items:center;justify-content:space-between;
+  margin-top:.55rem;font:500 .76rem/1.35 var(--font-m);color:var(--muted)}
+.c-foot a{text-decoration:none}
+
+/* 迷你互动实验区（参考原教程 .mini-play） */
+.mini-play{background:var(--surface);border:1px solid var(--line);border-radius:9px;padding:.78rem .9rem;margin:.5rem 0}
+.mini-play .mp-h{font:600 .74rem/1.3 var(--font-m);color:var(--done);margin-bottom:.55rem;letter-spacing:.03em}
+.mp-btns{display:flex;gap:.38rem;flex-wrap:wrap;margin-bottom:.6rem}
+.mp-btn{font:500 .76rem/1 var(--font-m);padding:.38rem .62rem;border:1px solid var(--line);
+  border-radius:6px;background:var(--surface-2);color:var(--fg);cursor:pointer}
+.mp-btn.on{background:var(--accent);border-color:var(--accent);color:var(--bg)}
+.mp-svg-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch}
+.mp-svg-wrap svg{display:block;width:100%;min-width:34rem;height:auto}
+.mp-note{font-size:.84rem;color:var(--muted);margin:.48rem 0 0;line-height:1.55}
+.mp-note b{color:var(--fg)}
+</style>
+</head>
+<body>
+<nav id="site-nav"></nav>
+
+<main class="chapter wrap" data-ch="F">
+
+<header class="ch-head">
+  <p class="ch-kicker">附录 F · 全书 23 个核心概念可视化微教程（覆盖 Ch00–Ch13）</p>
+  <h1>60 秒看穿 GPU 与 CUDA 硬核概念</h1>
+  <p class="ch-question">正文里带点状下划线的术语都会一键跳到这里——不背冷冰冰的官方定义，而是用「具体数字 + 可视化图解 / 互动推演」，把从 SM 到 FlashAttention 与 CuTe 的 23 个核心概念全部讲透。</p>
+</header>
+
+<div class="mm-banner">
+  <b>本页使用的心智模型：3Blue1Brown（Concrete → Visual → Formal）</b>——永远不先抛抽象公式，而是按四步展开每一个概念：
+  <div class="mm-steps">
+    <span>① 一句大白话</span>
+    <span>② 3–4 个具体数字手算</span>
+    <span>③ 机制图 / 亲手点一下（8 个互动实验）</span>
+    <span>④ 最容易踩的坑 + 回到正文</span>
+  </div>
+</div>
+
+<div class="c-bar">
+  <input type="search" id="cq" placeholder="搜概念或关键词（如 Warp、Coalescing、Swizzle、Shuffle、Scan、Online、MMA、CuTe、TMA、Triton…）" autocomplete="off">
+  <button type="button" class="c-pill on" data-g="all">全部 23 个</button>
+  <button type="button" class="c-pill" data-g="p0">Phase 0 硬件访存 (9)</button>
+  <button type="button" class="c-pill" data-g="p1">Phase 1 并行原语 (5)</button>
+  <button type="button" class="c-pill" data-g="p2">Phase 2 GEMM/CuTe (5)</button>
+  <button type="button" class="c-pill" data-g="p3">Phase 3 注意力/调优 (4)</button>
+  <a id="back-link" class="c-pill" style="display:none;text-decoration:none" href="00-gpu-architecture.html">← 返回刚才读的章</a>
+</div>
+
+<div id="cards">
+
+<!-- ══════════ 1. SM 与 Warp ══════════ -->
+<article class="c-card" id="c-sm-warp" data-g="p0" data-kw="sm warp 32 simt 调度 流多处理器 cuda core tensor core">
+  <div class="c-top">
+    <h2>1. SM 与 Warp <span class="en">Streaming Multiprocessor &amp; Warp</span></h2>
+    <span class="c-badge p0">Phase 0 · Ch00</span>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">① 一句大白话</span>
+    <p class="c-intuition">GPU 的最小调度单位不是 1 个线程，而是 <b>32 个线程捆成一束的 Warp</b>；一张显卡由几十到上百个完全相同的车间（<b>SM</b>）拼成，每个 SM 拆成 4 个子分区轮流发指令。</p>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">② 具体数字手算（以本地 RTX 4070 · Ada SM 8.9 为例）</span>
+    <div class="c-box">
+      1 个 SM = <b>4 个子分区</b> × (32 CUDA Core + 1 Tensor Core) = <b>128 CUDA Core / SM</b><br>
+      整张卡 46 个 SM → 总核数 = 46 × 128 = <b>5,888 CUDA Core</b><br>
+      每 SM 最多同时驻留 <b>48 个 Warp（1,536 个线程）</b>，共享 <b>256 KB 物理寄存器堆</b>
+    </div>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">③ 结构图：放进 1 个 SM 内部看清楚</span>
+    <div class="c-svg">
+      <svg viewBox="0 0 720 206" role="img" aria-label="单个 SM 内部 4 个对称子分区（各含 Warp 调度器、32 CUDA Core 与 1 Tensor Core）以及 SM 级共享寄存器堆与 SMEM/L1">
+        <rect x="16" y="14" width="688" height="178" rx="10" fill="var(--fig-surface)" stroke="var(--fig-a)" stroke-width="1.5"/>
+        <text x="32" y="36" font-size="12.5" fill="var(--fig-a)" font-weight="600">1 个 SM（RTX 4070 共 46 个 · H100 共 132 个 · 每周期最多发射 4 条 Warp 指令）</text>
+        <rect x="32" y="48" width="154" height="84" rx="7" fill="var(--fig-a)" fill-opacity="0.14" stroke="var(--fig-a)" stroke-width="1.2"/>
+        <text x="109" y="68" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)" font-weight="600">子分区 0</text>
+        <text x="109" y="86" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">1 Warp 调度器</text>
+        <text x="109" y="104" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">32 CUDA Core</text>
+        <text x="109" y="122" text-anchor="middle" font-size="10.5" fill="var(--fig-a)">1 Tensor Core</text>
+
+        <rect x="198" y="48" width="154" height="84" rx="7" fill="var(--fig-a)" fill-opacity="0.14" stroke="var(--fig-a)" stroke-width="1.2"/>
+        <text x="275" y="68" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)" font-weight="600">子分区 1</text>
+        <text x="275" y="86" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">1 Warp 调度器</text>
+        <text x="275" y="104" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">32 CUDA Core</text>
+        <text x="275" y="122" text-anchor="middle" font-size="10.5" fill="var(--fig-a)">1 Tensor Core</text>
+
+        <rect x="364" y="48" width="154" height="84" rx="7" fill="var(--fig-a)" fill-opacity="0.14" stroke="var(--fig-a)" stroke-width="1.2"/>
+        <text x="441" y="68" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)" font-weight="600">子分区 2</text>
+        <text x="441" y="86" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">1 Warp 调度器</text>
+        <text x="441" y="104" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">32 CUDA Core</text>
+        <text x="441" y="122" text-anchor="middle" font-size="10.5" fill="var(--fig-a)">1 Tensor Core</text>
+
+        <rect x="530" y="48" width="158" height="84" rx="7" fill="var(--fig-a)" fill-opacity="0.14" stroke="var(--fig-a)" stroke-width="1.2"/>
+        <text x="609" y="68" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)" font-weight="600">子分区 3</text>
+        <text x="609" y="86" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">1 Warp 调度器</text>
+        <text x="609" y="104" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">32 CUDA Core</text>
+        <text x="609" y="122" text-anchor="middle" font-size="10.5" fill="var(--fig-a)">1 Tensor Core</text>
+
+        <rect x="32" y="142" width="320" height="36" rx="6" fill="var(--fig-c)" fill-opacity="0.14" stroke="var(--fig-c)" stroke-width="1.2"/>
+        <text x="192" y="165" text-anchor="middle" font-size="11" fill="var(--fig-c)" font-weight="600">256 KB 物理寄存器堆（每子分区 64 KB）</text>
+        <rect x="364" y="142" width="324" height="36" rx="6" fill="var(--fig-good)" fill-opacity="0.14" stroke="var(--fig-good)" stroke-width="1.2"/>
+        <text x="526" y="165" text-anchor="middle" font-size="11" fill="var(--fig-good)" font-weight="600">SM 级共享：128–256 KB 统一 SMEM / L1 缓存</text>
+      </svg>
+    </div>
+  </div>
+  <div class="c-pitfall"><b>新人最常搞混：</b>以为开 <code>&lt;&lt;&lt;1, 1&gt;&gt;&gt;</code> 就只占 1 个核。硬件永远按 <b>32 线程一束</b>派发，其余 31 条通道白白空转；所以 <code>blockDim</code> 几乎总取 <b>32 的倍数</b>（128 / 256 / 512）。</div>
+  <div class="c-foot"><span>对应实验：<code>labs/ch00_device_query.cu</code></span><a href="00-gpu-architecture.html#s-mech">去 Ch00 →</a></div>
+</article>
+
+<!-- ══════════ 2. 延迟隐藏与 Occupancy（互动 1） ══════════ -->
+<article class="c-card" id="c-latency-hiding" data-g="p0" data-kw="latency hiding occupancy 延迟隐藏 占用率 切换 寄存器">
+  <div class="c-top">
+    <h2>2. 延迟隐藏与 Occupancy <span class="en">Latency Hiding &amp; Occupancy</span></h2>
+    <span class="c-badge p0">Phase 0 · Ch00 · 互动</span>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">① 一句大白话</span>
+    <p class="c-intuition">GPU 访问显存一次要干等 ~400 周期，它不靠大缓存硬扛，而是靠在 SM 里同时养着几十束 Warp——Warp 0 刚发访存，下个周期<b>零开销切给 Warp 1 算</b>，把空隙全填平。</p>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">② 亲手点一下：从 4 个 Warp 涨到 48 个 Warp，STALL 气泡怎么消失？</span>
+    <div class="mini-play">
+      <div class="mp-h">点选每 SM 驻留的 Warp 数（假设单次 HBM 等待 400 周期、每轮计算 40 周期）</div>
+      <div class="mp-btns" id="lat-btns">
+        <button type="button" class="mp-btn" data-w="4">4 Warps (8% Occ)</button>
+        <button type="button" class="mp-btn" data-w="16">16 Warps (33% Occ)</button>
+        <button type="button" class="mp-btn on" data-w="32">32 Warps (67% Occ)</button>
+        <button type="button" class="mp-btn" data-w="48">48 Warps (100% Occ)</button>
+      </div>
+      <div class="mp-svg-wrap"><svg id="lat-svg" viewBox="0 0 640 128" role="img" aria-label="不同驻留 Warp 数下的 SM 发射利用率与 STALL 气泡对比"></svg></div>
+      <p class="mp-note" id="lat-note"></p>
+    </div>
+    <div class="c-box">
+      寄存器如何反过来卡死 Occupancy？SM 8.9 每 SM 寄存器总数固定 <b>65,536 个（4 子分区各 16,384 个，按每 Warp 256 个 = 每线程 8 个的粒度向上取整）</b>：<br>
+      · 若每线程用 ≤ 40 个寄存器 → 每 Warp 占 1,280 个 → 每子分区可装 12 Warps → 整 SM <b>48 Warps（100% Occupancy）</b><br>
+      · 若每线程暴涨到 128 个寄存器 → 每 Warp 占 4,096 个 → 每子分区仅装 4 Warps → 整 SM <b>16 Warps（仅 33% Occupancy）</b>
+    </div>
+  </div>
+  <div class="c-pitfall"><b>新人最常搞混：</b>把 100% Occupancy 当成最高追求。在 Ch06/Ch07 的 GEMM 里，故意让每个线程多吃寄存器算大块 8×8 子矩阵，哪怕 Occupancy 掉到 33%–50%，整体性能反而吊打 100% Occupancy 的朴素版！</div>
+  <div class="c-foot"><span>深入模拟：<a href="00-gpu-architecture.html#s-mech">Ch00 完整模拟器 W1</a></span><a href="00-gpu-architecture.html#s-mech">去 Ch00 →</a></div>
+</article>
+
+<!-- ══════════ 3. 屋顶线、算术强度与三堵墙 ══════════ -->
+<article class="c-card" id="c-roofline-ai" data-g="p0" data-kw="roofline 屋顶线 arithmetic intensity 算术强度 ridge point 拐点 memory bound compute bound">
+  <div class="c-top">
+    <h2>3. 屋顶线、算术强度与三堵墙 <span class="en">Roofline &amp; Arithmetic Intensity</span></h2>
+    <span class="c-badge p0">Phase 0 · Ch00</span>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">① 一句大白话</span>
+    <p class="c-intuition">每从显存搬 1 字节数据能干多少次计算，叫<b>算术强度（FLOP/Byte）</b>；它低于显卡的<b>拐点</b>时算子卡带宽，高于拐点时才卡算力——而张量太小时连这俩都碰不到，直接卡在 CPU 启动开销上。</p>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">② 三个数字立刻分清阵营（RTX 4070 拐点 = 57.8 FP32 / 115.7 FP16 Tensor FP32 累加）</span>
+    <div class="c-box">
+      · <b>Vector Add</b>：读 A(4B) + 读 B(4B) + 写 C(4B) = 12 B，算 1 次加 → <b>0.083 FLOP/B</b>（纯带宽墙）<br>
+      · <b>FP32 4096×4096 GEMM</b>：算 2×4096³ = 137.4 GFLOP，搬 3×4096²×4B = 201 MB → <b>682.7 FLOP/B</b>（纯算力墙）<br>
+      · <b>结论</b>：Vector Add 怎么优化算术都白搭；GEMM 不把数据留片上复算，就会从 682 跌回 0.25！
+    </div>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">③ 一张图记住每类算子落在 Roofline 的哪里</span>
+    <div class="c-svg">
+      <svg viewBox="0 0 720 185" role="img" aria-label="屋顶线对数坐标示意：Vector Add/Softmax 落在带宽斜坡，GEMM/FlashAttention 落在算力平顶">
+        <line x1="60" y1="150" x2="684" y2="150" stroke="var(--fig-ink)" stroke-width="1.4"/>
+        <line x1="60" y1="22" x2="60" y2="150" stroke="var(--fig-ink)" stroke-width="1.4"/>
+        <polyline points="60,144 370,42 676,42" fill="none" stroke="var(--fig-a)" stroke-width="2.6"/>
+        <line x1="370" y1="42" x2="370" y2="150" stroke="var(--fig-line)" stroke-dasharray="4 3"/>
+        <circle cx="135" cy="119" r="5.5" fill="var(--fig-b)"/><text x="145" y="134" font-size="10.5" fill="var(--fig-b)">Vector Add / ReLU (0.08)</text>
+        <circle cx="220" cy="91" r="5.5" fill="var(--fig-warn)"/><text x="230" y="106" font-size="10.5" fill="var(--fig-warn)">Softmax / RMSNorm (~0.5)</text>
+        <circle cx="370" cy="42" r="5.5" fill="var(--fig-a)"/><text x="370" y="30" text-anchor="middle" font-size="11" fill="var(--fig-a)" font-weight="600">拐点（4070 FP16 = 115.7）</text>
+        <circle cx="545" cy="42" r="5.5" fill="var(--fig-good)"/><text x="545" y="64" text-anchor="middle" font-size="11" fill="var(--fig-good)" font-weight="600">GEMM / FlashAttention (600+)</text>
+        <text x="372" y="174" text-anchor="middle" font-size="11" fill="var(--fig-muted)">算术强度 FLOP / Byte（左半段优化访存，右半段优化 Tensor Core 算力）</text>
+      </svg>
+    </div>
+  </div>
+  <div class="c-pitfall"><b>新人最常搞混：</b>用 <b>CUDA Core FP32 算力</b>去算半精度大模型的拐点。大模型的矩阵乘跑在 <b>Tensor Core</b> 上（H100 上 Tensor Core 是 CUDA Core 的 15 倍），看错行会让拐点偏差一个数量级。</div>
+  <div class="c-foot"><span>对应 LeetGPU：所有题动笔前先判阵营</span><a href="00-gpu-architecture.html#s-quant">去 Ch00 →</a></div>
+</article>
+
+<!-- ══════════ 4. Grid / Block / Thread ══════════ -->
+<article class="c-card" id="c-grid-block-thread" data-g="p0" data-kw="grid block thread threadIdx blockIdx blockDim gridDim grid stride 索引">
+  <div class="c-top">
+    <h2>4. Grid / Block / Thread 与 Grid-Stride <span class="en">Thread Hierarchy</span></h2>
+    <span class="c-badge p0">Phase 0 · Ch01</span>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">① 一句大白话</span>
+    <p class="c-intuition">发一次 Kernel 就是下发一张大网格（<b>Grid</b>），切成许多独立班组（<b>Block</b>），每班有若干工人（<b>Thread</b>）；同一 Block 必落到同一个 SM 上，因此班内能共享 SRAM 且能集合同步，跨班则互相独立。</p>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">② 最小手算（N = 10，每 Block 4 线程）</span>
+    <div class="c-box">
+      向上取整块数：<code>grid = (10 + 4 - 1) / 4 = <b>3 个 Block</b></code>（共发出 12 个线程）<br>
+      Block 0 → 线程 0,1,2,3 · Block 1 → 线程 4,5,6,7 · Block 2 → 线程 8,9,<b>[10 越界!], [11 越界!]</b><br>
+      Grid-Stride 写法：<code>for (int i = tid; i &lt; N; i += gridDim.x * blockDim.x)</code>，哪怕数组 10 亿大也能固定只开几千个 Block 优雅接活！
+    </div>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">③ 坐标系与尾部越界图解</span>
+    <div class="c-svg">
+      <svg viewBox="0 0 720 155" role="img" aria-label="Grid 中 3 个 Block 覆盖长度 10 的数组并拦截末尾 2 个越界线程">
+        <rect x="18" y="14" width="212" height="96" rx="8" fill="var(--fig-a)" opacity="0.14" stroke="var(--fig-a)" stroke-width="1.3"/>
+        <text x="124" y="36" text-anchor="middle" font-size="11.5" fill="var(--fig-a)" font-weight="600">Block 0 (blockIdx.x=0)</text>
+        <rect x="30" y="50" width="42" height="40" rx="4" fill="var(--fig-a)" opacity="0.3"/><text x="51" y="74" text-anchor="middle" font-size="11" fill="var(--fig-ink)">0</text>
+        <rect x="78" y="50" width="42" height="40" rx="4" fill="var(--fig-a)" opacity="0.3"/><text x="99" y="74" text-anchor="middle" font-size="11" fill="var(--fig-ink)">1</text>
+        <rect x="126" y="50" width="42" height="40" rx="4" fill="var(--fig-a)" opacity="0.3"/><text x="147" y="74" text-anchor="middle" font-size="11" fill="var(--fig-ink)">2</text>
+        <rect x="174" y="50" width="42" height="40" rx="4" fill="var(--fig-a)" opacity="0.3"/><text x="195" y="74" text-anchor="middle" font-size="11" fill="var(--fig-ink)">3</text>
+
+        <rect x="254" y="14" width="212" height="96" rx="8" fill="var(--fig-c)" opacity="0.14" stroke="var(--fig-c)" stroke-width="1.3"/>
+        <text x="360" y="36" text-anchor="middle" font-size="11.5" fill="var(--fig-c)" font-weight="600">Block 1 (blockIdx.x=1)</text>
+        <rect x="266" y="50" width="42" height="40" rx="4" fill="var(--fig-c)" opacity="0.3"/><text x="287" y="74" text-anchor="middle" font-size="11" fill="var(--fig-ink)">4</text>
+        <rect x="314" y="50" width="42" height="40" rx="4" fill="var(--fig-c)" opacity="0.3"/><text x="335" y="74" text-anchor="middle" font-size="11" fill="var(--fig-ink)">5</text>
+        <rect x="362" y="50" width="42" height="40" rx="4" fill="var(--fig-c)" opacity="0.3"/><text x="383" y="74" text-anchor="middle" font-size="11" fill="var(--fig-ink)">6</text>
+        <rect x="410" y="50" width="42" height="40" rx="4" fill="var(--fig-c)" opacity="0.3"/><text x="431" y="74" text-anchor="middle" font-size="11" fill="var(--fig-ink)">7</text>
+
+        <rect x="490" y="14" width="212" height="96" rx="8" fill="var(--fig-warn)" opacity="0.14" stroke="var(--fig-warn)" stroke-width="1.3"/>
+        <text x="596" y="36" text-anchor="middle" font-size="11.5" fill="var(--fig-warn)" font-weight="600">Block 2 (尾部拦截)</text>
+        <rect x="502" y="50" width="42" height="40" rx="4" fill="var(--fig-warn)" opacity="0.3"/><text x="523" y="74" text-anchor="middle" font-size="11" fill="var(--fig-ink)">8</text>
+        <rect x="550" y="50" width="42" height="40" rx="4" fill="var(--fig-warn)" opacity="0.3"/><text x="571" y="74" text-anchor="middle" font-size="11" fill="var(--fig-ink)">9</text>
+        <rect x="598" y="50" width="42" height="40" rx="4" fill="var(--fig-bad)" opacity="0.24" stroke="var(--fig-bad)" stroke-dasharray="3 2"/><text x="619" y="74" text-anchor="middle" font-size="10.5" fill="var(--fig-bad)">10✕</text>
+        <rect x="646" y="50" width="42" height="40" rx="4" fill="var(--fig-bad)" opacity="0.24" stroke="var(--fig-bad)" stroke-dasharray="3 2"/><text x="667" y="74" text-anchor="middle" font-size="10.5" fill="var(--fig-bad)">11✕</text>
+
+        <text x="360" y="138" text-anchor="middle" font-size="11.5" fill="var(--fig-muted)">2D 网格里永远让 threadIdx.x 对应列号 col，threadIdx.y 对应行号 row！</text>
+      </svg>
+    </div>
+  </div>
+  <div class="c-pitfall"><b>新人最常搞混：</b>跨 Block 写全局自旋锁想互相等待——如果 Block 0 占着 SM 等还没被调度上去的 Block 200，GPU 会直接永久死锁。跨 Block 同步通常通过结束当前 Kernel、再发下一个 Kernel 完成。</div>
+  <div class="c-foot"><span>对应 LeetGPU：全部 Easy 题地基</span><a href="01-simt-coalescing.html#s-mech">去 Ch01 →</a></div>
+</article>
+
+<!-- ══════════ 5. SIMT 与 Warp 分支发散 ══════════ -->
+<article class="c-card" id="c-simt-divergence" data-g="p0" data-kw="simt warp divergence 分支发散 if else mask 无分支 predication">
+  <div class="c-top">
+    <h2>5. SIMT 与分支发散 <span class="en">Warp Divergence</span></h2>
+    <span class="c-badge p0">Phase 0 · Ch01</span>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">① 一句大白话</span>
+    <p class="c-intuition">同 Warp 的 32 个线程像广播体操一样步调一致；一旦遇到 <code>if/else</code> 且同 Warp 里有人走真、有人走假，硬件只能<b>两路串行都跑一遍</b>，每跑一路把另一半线程关麦静音。</p>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">② 具体对比（ReLU 的两种写法）</span>
+    <div class="c-box">
+      · 分支写法：<code>if (x &gt; 0) y = x; else y = 0;</code>（大块分支体若发散，耗时翻倍）<br>
+      · 无分支写法：<code>y = fmaxf(0.0f, x);</code> → 编译为单条 <b><code>max.f32</code></b> 指令，零跳转、零发散！
+    </div>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">③ 两路串行掩码图解</span>
+    <div class="c-svg">
+      <svg viewBox="0 0 720 146" role="img" aria-label="同 Warp 分支发散导致分支 A 和分支 B 串行分两趟执行">
+        <rect x="20" y="16" width="312" height="58" rx="7" fill="var(--fig-a)" opacity="0.16" stroke="var(--fig-a)" stroke-width="1.3"/>
+        <text x="176" y="40" text-anchor="middle" font-size="12" fill="var(--fig-a)" font-weight="600">第 1 趟：执行 if 分支</text>
+        <text x="176" y="61" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">满足条件的 Lane 有效 · 其余 Lane 掩码静音</text>
+        <line x1="338" y1="45" x2="380" y2="45" stroke="var(--fig-muted)" stroke-width="1.8"/>
+        <rect x="386" y="16" width="314" height="58" rx="7" fill="var(--fig-b)" opacity="0.16" stroke="var(--fig-b)" stroke-width="1.3"/>
+        <text x="543" y="40" text-anchor="middle" font-size="12" fill="var(--fig-b)" font-weight="600">第 2 趟：串行跑 else 分支</text>
+        <text x="543" y="61" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">另一半 Lane 有效 · 第一批 Lane 静音干等</text>
+        <rect x="20" y="92" width="680" height="38" rx="7" fill="var(--fig-good)" opacity="0.14" stroke="var(--fig-good)"/>
+        <text x="360" y="116" text-anchor="middle" font-size="11.5" fill="var(--fig-good)">只有「同一个 Warp 内部」条件不同才会发散；不同 Warp 走不同分支完全零惩罚！</text>
+      </svg>
+    </div>
+  </div>
+  <div class="c-pitfall"><b>新人最常搞混：</b>害怕写 <code>if (idx &lt; N)</code> 觉得它会发散拖慢全局。其实 <code>if (idx &lt; N)</code> 只影响末尾<b>唯一那 1 个尾巴 Warp</b>，前面几万个满编 Warp 全为真，毫无性能损失。</div>
+  <div class="c-foot"><span>对应 LeetGPU：ReLU / Leaky ReLU / Clipping</span><a href="01-simt-coalescing.html#s-quant">去 Ch01 →</a></div>
+</article>
+
+<!-- ══════════ 6. 合并访存（互动 2） ══════════ -->
+<article class="c-card" id="c-coalescing" data-g="p0" data-kw="coalescing 合并访存 sector 32b 128b cache line stride 步幅">
+  <div class="c-top">
+    <h2>6. 合并访存与 32B Sector <span class="en">Memory Coalescing</span></h2>
+    <span class="c-badge p0">Phase 0 · Ch01 · 互动</span>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">① 一句大白话</span>
+    <p class="c-intuition">显存按 <b>32 字节（8 个 float）</b>整盒发货：同 Warp 的 32 个线程紧挨着读就只发 4 盒（100% 满载）；一旦跨步读，每线程拆一盒扔掉 7/8，带宽瞬间跌 8 倍。</p>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">② 亲手点一下：切换 Stride，看 32B 快递盒怎么被拆散浪费</span>
+    <div class="mini-play">
+      <div class="mp-h">点击不同访存步幅（1 个 Warp = 32 线程，每线程读 1 个 float 4B，共需 128B）</div>
+      <div class="mp-btns" id="coal-btns">
+        <button type="button" class="mp-btn on" data-s="1">Stride = 1（横向连续）</button>
+        <button type="button" class="mp-btn" data-s="2">Stride = 2（隔一个读）</button>
+        <button type="button" class="mp-btn" data-s="4">Stride = 4（隔三个读）</button>
+        <button type="button" class="mp-btn" data-s="32">Stride = 32（竖向扫列!）</button>
+      </div>
+      <div class="mp-svg-wrap"><svg id="coal-svg" viewBox="0 0 640 124" role="img" aria-label="不同步幅下 32B 缓存扇区有效字节与浪费字节占比"></svg></div>
+      <p class="mp-note" id="coal-note"></p>
+    </div>
+  </div>
+  <div class="c-pitfall"><b>新人最常搞混：</b>只关心「读合并」不管「写合并」。像 <code>Matrix Transpose</code> 和 <code>Interleave Arrays</code>，写端跨步照样触发大量未满载的 32B 写事务，直接腰斩带宽。</div>
+  <div class="c-foot"><span>深入模拟：<a href="01-simt-coalescing.html#s-mech">Ch01 完整探针 W2</a></span><a href="01-simt-coalescing.html#s-mech">去 Ch01 →</a></div>
+</article>
+
+<!-- ══════════ 7. 128-bit 向量化访存 ══════════ -->
+<article class="c-card" id="c-vec128" data-g="p0" data-kw="float4 half2 ldg 128 vectorize 向量化 对齐 misaligned">
+  <div class="c-top"><h2>7. 128-bit 向量化访存（<code>FLOAT4</code>） <span class="en">LDG.128 / STG.128</span></h2><span class="c-badge p0">Phase 0 · Ch01</span></div>
+  <div class="c-step">
+    <span class="c-step-k">① 一句大白话</span>
+    <p class="c-intuition">让 1 个线程一次拎 <b>4 个 float（16 字节）</b>而不是 1 个 float，能把访存指令条数和地址计算量砍成 1/4，轻松把带宽密集算子推上 88%–92% 硬件峰值。</p>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">② 具体数字对比（16M FP32 向量加法 = 读 A + 读 B + 写 C）</span>
+    <div class="c-box">
+      · 标量版：每 Warp 1 条 <code>LDG.32 / STG.32</code> 搬 128 B → 全程 <b>50.3M 次</b>线程访存操作（≈ <b>1.57M 条</b> Warp 级访存指令）<br>
+      · <code>FLOAT4</code> 版：每 Warp 1 条 <code>LDG.128 / STG.128</code> 搬 <b>512 B（4 条缓存行）</b> → 仅 <b>12.6M 次</b>线程操作（≈ <b>0.39M 条</b> Warp 指令），指令发射量 ↓ 4×<br>
+      · <b>对齐红线</b>：指针地址必须满足 <code>addr % 16 == 0</code>，且须补写 <code>N % 4</code> 尾部标量收尾！
+    </div>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">③ 标量 vs 128-bit 向量化指令流对比</span>
+    <div class="c-svg">
+      <svg viewBox="0 0 720 132" role="img" aria-label="4 条标量 LDG.32 指令压缩为 1 条向量化 LDG.128 指令">
+        <rect x="18" y="16" width="308" height="100" rx="8" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1.3"/>
+        <text x="34" y="40" font-size="12" fill="var(--fig-muted)" font-weight="600">标量加载（每线程 1 float = 4B）</text>
+        <text x="34" y="64" font-size="11" fill="var(--fig-ink)">发射 4 条 LDG.E.32 + 4 次地址递增</text>
+        <text x="34" y="86" font-size="11" fill="var(--fig-warn)">每 Warp 仅搬 128 B，发射队列容易先满</text>
+        <text x="34" y="106" font-size="10.5" fill="var(--fig-muted)">实测通常卡在 ~70%–75% 峰值带宽</text>
+        <line x1="334" y1="66" x2="378" y2="66" stroke="var(--fig-a)" stroke-width="2"/>
+        <rect x="386" y="16" width="316" height="100" rx="8" fill="var(--fig-a)" opacity="0.14" stroke="var(--fig-a)" stroke-width="1.5"/>
+        <text x="402" y="40" font-size="12" fill="var(--fig-a)" font-weight="600">FLOAT4 向量化（每线程 4 float = 16B）</text>
+        <text x="402" y="64" font-size="11" fill="var(--fig-ink)">发射 1 条 LDG.E.128（FP16 时一次搬 8 个!）</text>
+        <text x="402" y="86" font-size="11" fill="var(--fig-good)">每 Warp 一次吞吐 512 B，逼近 90% 峰值</text>
+        <text x="402" y="106" font-size="10.5" fill="var(--fig-muted)">LeetCUDA elementwise / softmax / sgemm 标配</text>
+      </svg>
+    </div>
+  </div>
+  <div class="c-pitfall"><b>新人最常搞混：</b>对着 2D 奇数行宽（比如宽 1001）的第 1 行强转 <code>float4*</code>——行首偏移 4004 B 不是 16 的倍数，真机当场报 <code>misaligned address</code> 崩溃！逐元素运算应展平 1D 再向量化。</div>
+  <div class="c-foot"><span>对应 LeetCUDA：<code>kernels/elementwise/</code> · <code>FLOAT4</code></span><a href="01-simt-coalescing.html#s-quant">去 Ch01 →</a></div>
+</article>
+
+<!-- ══════════ 8. 共享内存与 Halo / 栅栏 ══════════ -->
+<article class="c-card" id="c-shared-memory" data-g="p0" data-kw="shared memory sram __shared__ __syncthreads halo 卷积 共享内存">
+  <div class="c-top"><h2>8. 共享内存、Halo 与 <code>__syncthreads()</code> <span class="en">On-Chip SRAM &amp; Barrier</span></h2><span class="c-badge p0">Phase 0 · Ch02</span></div>
+  <div class="c-step">
+    <span class="c-step-k">① 一句大白话</span>
+    <p class="c-intuition"><code>__shared__</code> 是每个 SM 自带的几十 KB 高速白板（延迟 ~25 周期，比显存快 ~16 倍）：同 Block 线程协力把热数据和边界邻域（<b>Halo</b>）只从显存抄一次到白板上，喊一声 <code>__syncthreads()</code> 确认抄完，再在片上反复读写。</p>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">② 具体数字手算（16×16 块的 7×7 2D 卷积）</span>
+    <div class="c-box">
+      · 朴素直读 HBM：256 个线程 × 49 次输入读 = <b>12,544 次</b>全局显存读取<br>
+      · Shared Memory（块 + 四周 Halo）：(16 + 6)² = <b>484 个</b>元素搬进 SMEM（仅占 1.9 KB）<br>
+      · 全局显存访问量直接砍掉 <b>25.9×</b>！
+    </div>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">③ 数据复用与栅栏流程</span>
+    <div class="c-svg">
+      <svg viewBox="0 0 720 144" role="img" aria-label="从全局显存批量搬进共享内存，经 syncthreads 同步后被块内线程反复复用">
+        <rect x="18" y="24" width="154" height="92" rx="8" fill="var(--fig-b)" opacity="0.2" stroke="var(--fig-b)" stroke-width="1.4"/>
+        <text x="95" y="62" text-anchor="middle" font-size="12" fill="var(--fig-ink)" font-weight="600">HBM / GDDR</text>
+        <text x="95" y="84" text-anchor="middle" font-size="10.5" fill="var(--fig-b)">~400 周期 · 慢</text>
+        <line x1="176" y1="70" x2="232" y2="70" stroke="var(--fig-a)" stroke-width="2"/>
+        <text x="204" y="58" text-anchor="middle" font-size="10.5" fill="var(--fig-a)">合并读 1 趟</text>
+        <rect x="238" y="18" width="224" height="104" rx="8" fill="var(--fig-a)" opacity="0.16" stroke="var(--fig-a)" stroke-width="1.6"/>
+        <text x="350" y="44" text-anchor="middle" font-size="12" fill="var(--fig-a)" font-weight="600">__shared__（片上 SRAM）</text>
+        <text x="350" y="66" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">主块 + Halo · ~25 周期</text>
+        <rect x="266" y="78" width="168" height="28" rx="5" fill="var(--fig-warn)" opacity="0.24" stroke="var(--fig-warn)"/>
+        <text x="350" y="96" text-anchor="middle" font-size="11" fill="var(--fig-warn)" font-weight="600">__syncthreads() 全员集合</text>
+        <line x1="466" y1="70" x2="520" y2="70" stroke="var(--fig-good)" stroke-width="2"/>
+        <text x="493" y="58" text-anchor="middle" font-size="10.5" fill="var(--fig-good)">高速复用 K² 次</text>
+        <rect x="526" y="24" width="176" height="92" rx="8" fill="var(--fig-c)" opacity="0.16" stroke="var(--fig-c)" stroke-width="1.4"/>
+        <text x="614" y="62" text-anchor="middle" font-size="12" fill="var(--fig-ink)" font-weight="600">块内全部线程</text>
+        <text x="614" y="84" text-anchor="middle" font-size="10.5" fill="var(--fig-c)">转置 / 卷积 / GEMM</text>
+      </svg>
+    </div>
+  </div>
+  <div class="c-pitfall"><b>新人最常搞混：</b>把 <code>__syncthreads()</code> 放进只有部分线程进入的 <code>if (x &lt; N)</code> 里！没进入的线程永远不会报到，整个 Block 永久挂死（GPU Hang）。边界判断只能包住访存语句，绝不能包住同步栅栏。</div>
+  <div class="c-foot"><span>对应 LeetGPU：Transpose / 1D-3D Conv</span><a href="02-shared-memory-bank.html#s-mech">去 Ch02 →</a></div>
+</article>
+
+<!-- ══════════ 9. Bank Conflict & Swizzle（互动 3） ══════════ -->
+<article class="c-card" id="c-bank-conflict" data-g="p0" data-kw="bank conflict 32 bank padding swizzle xor 共享内存冲突 bcf">
+  <div class="c-top"><h2>9. 32-Bank 冲突、Padding 与 XOR Swizzle <span class="en">Bank Conflict &amp; Swizzling</span></h2><span class="c-badge p0">Phase 0 · Ch02 · 互动</span></div>
+  <div class="c-step">
+    <span class="c-step-k">① 一句大白话</span>
+    <p class="c-intuition">Shared Memory 切成 <b>32 个独立收银台（Bank 0–31）</b>，每 4 字节轮流分到下一个台。同 Warp 多个线程若同时访问<b>同一个 Bank 的不同地址</b>，必须排成单队串行，最惨慢 32 倍。</p>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">② 亲手点一下：对比无优化、+1 Padding、XOR Swizzle 与同地址 Broadcast</span>
+    <div class="mini-play">
+      <div class="mp-h">观察 32 个线程竖读 32×32 Tile 第 0 列时，32 个物理 Bank 的排队压力</div>
+      <div class="mp-btns" id="bank-btns">
+        <button type="button" class="mp-btn on" data-m="none">tile[32][32]（32-way 冲突!）</button>
+        <button type="button" class="mp-btn" data-m="pad1">tile[32][33]（+1 Padding）</button>
+        <button type="button" class="mp-btn" data-m="swizzle">tile[r][c ^ r]（XOR Swizzle）</button>
+        <button type="button" class="mp-btn" data-m="bcast">全员读 tile[0][0]（广播）</button>
+      </div>
+      <div class="mp-svg-wrap"><svg id="bank-svg" viewBox="0 0 640 124" role="img" aria-label="32 个 Shared Memory Bank 在四种布局下的并发负载柱状图"></svg></div>
+      <p class="mp-note" id="bank-note"></p>
+    </div>
+  </div>
+  <div class="c-pitfall"><b>新人最常搞混：</b>以为 32 个线程读同一个地址也算 32-way 冲突。恰恰相反，同地址会触发硬件 <b>Broadcast 广播</b>（0 冲突、1 周期完成）；只有「同 Bank、<b>不同地址</b>」才排队。</div>
+  <div class="c-foot"><span>对应 LeetCUDA：<code>bcf</code> / <code>swizzle</code> 后缀</span><a href="02-shared-memory-bank.html#s-mech">去 Ch02 →</a></div>
+</article>
+
+<!-- ══════════ 10. Warp Shuffle（互动 4） ══════════ -->
+<article class="c-card" id="c-warp-shuffle" data-g="p1" data-kw="warp shuffle __shfl_down_sync __shfl_xor_sync reduce 归约 寄存器">
+  <div class="c-top"><h2>10. Warp Shuffle 与树状归约 <span class="en">Warp-Level Primitives</span></h2><span class="c-badge p1">Phase 1 · Ch03 · 互动</span></div>
+  <div class="c-step">
+    <span class="c-step-k">① 一句大白话</span>
+    <p class="c-intuition">同 Warp 的 32 个线程不用绕道 Shared Memory 写纸条再 <code>__syncthreads()</code>，靠 <code>__shfl_down_sync</code> 可以直接<b>隔空读取队友寄存器里的数</b>，5 步就能把 32 个数求和完毕。</p>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">② 步进推演：看 8 线程迷你蝴蝶树如何 3 步求完总和</span>
+    <div class="mini-play">
+      <div class="mp-h">点击步进：val += __shfl_down_sync(0xffffffff, val, offset)</div>
+      <div class="mp-btns" id="shfl-btns">
+        <button type="button" class="mp-btn on" data-st="0">初始值</button>
+        <button type="button" class="mp-btn" data-st="1">第 1 步 (offset = 4)</button>
+        <button type="button" class="mp-btn" data-st="2">第 2 步 (offset = 2)</button>
+        <button type="button" class="mp-btn" data-st="3">第 3 步 (offset = 1 · 完成!)</button>
+      </div>
+      <div class="mp-svg-wrap"><svg id="shfl-svg" viewBox="0 0 640 132" role="img" aria-label="8 线程 Warp Shuffle 逐步折半规约求和示意图"></svg></div>
+      <p class="mp-note" id="shfl-note"></p>
+    </div>
+    <div class="c-box">
+      真实 32 线程 Warp Reduce 仅需 <b>log₂(32) = 5 条指令</b>（offset = 16 → 8 → 4 → 2 → 1）：<br>
+      · <code>__shfl_down_sync</code>：最终总和汇聚在 <b>Lane 0</b>（适合 Reduction / Dot Product）<br>
+      · <code>__shfl_xor_sync</code>：最终总和<b>广播给全部 32 个 Lane</b>（适合 Softmax / RMSNorm 每人都要除以总和！）
+    </div>
+  </div>
+  <div class="c-pitfall"><b>新人最常搞混：</b>把 <code>__shfl_down_sync(0xffffffff, ...)</code> 放进部分线程已提前 <code>return</code> 的代码里！<code>0xffffffff</code> 要求 32 个线程全员在线，若末尾有越界线程，先把越界线程的局部值设为 <code>0.0f</code>（或 <code>-INFINITY</code>）再让全员一起参加 Shuffle。</div>
+  <div class="c-foot"><span>对应 LeetGPU：Reduction / Dot · LeetCUDA：<code>reduction/</code> &amp; <code>sgemv/</code></span><a href="03-warp-reduce-histogram.html#s-mech">去 Ch03 →</a></div>
+</article>
+
+<!-- ══════════ 11. 原子竞争与私有化 ══════════ -->
+<article class="c-card" id="c-atomics-priv" data-g="p1" data-kw="atomicAdd 原子操作 privatization 私有化 histogram 直方图 竞争">
+  <div class="c-top"><h2>11. 原子竞争与共享内存私有化 <span class="en">Atomics &amp; Privatization</span></h2><span class="c-badge p1">Phase 1 · Ch03</span></div>
+  <div class="c-step">
+    <span class="c-step-k">① 一句大白话</span>
+    <p class="c-intuition">10 万个线程同时对全局显存里同一个计数器喊 <code>atomicAdd</code>，相当于 10 万人挤进 1 扇门排队；改成<b>每个 Block 先在片上 Shared Memory 里记自己的小账本</b>，最后每块只往全局门里交 1 次总账，竞争瞬间小 1000 倍。</p>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">② 具体数字对比（统计 16M 像素的 256-bin 灰度直方图）</span>
+    <div class="c-box">
+      · 朴素全局原子：<b>16,777,216 次</b>全局 HBM <code>atomicAdd</code>（全白图时 16M 次全撞进 bin[255]，退化成单线程！）<br>
+      · 共享内存私有化（每 Block 256 线程、共 1,024 Block）：片上 SRAM 原子统计完后，每 Block 仅向全局写 256 次 → 全局原子降到 <b>262,144 次（↓ 64×）</b>，且完全消除了极端热点！
+    </div>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">③ 两级归并示意图</span>
+    <div class="c-svg">
+      <svg viewBox="0 0 720 148" role="img" aria-label="所有线程抢全局单个直方图对比每 Block 在共享内存私有化统计后统一汇总">
+        <rect x="18" y="16" width="290" height="114" rx="8" fill="var(--fig-bad)" opacity="0.1" stroke="var(--fig-bad)" stroke-width="1.4"/>
+        <text x="163" y="40" text-anchor="middle" font-size="12" fill="var(--fig-bad)" font-weight="600">朴素版：全卡死磕全局 HBM 原子</text>
+        <text x="163" y="68" text-anchor="middle" font-size="11" fill="var(--fig-ink)">100,000+ 线程 → 同一把全局锁</text>
+        <text x="163" y="92" text-anchor="middle" font-size="11" fill="var(--fig-bad)">热点桶下带宽跌成个位数 GB/s</text>
+        <text x="163" y="114" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">所有线程在 400 周期 HBM 门口串行</text>
+
+        <rect x="334" y="16" width="368" height="114" rx="8" fill="var(--fig-good)" opacity="0.1" stroke="var(--fig-good)" stroke-width="1.4"/>
+        <text x="518" y="40" text-anchor="middle" font-size="12" fill="var(--fig-good)" font-weight="600">私有化：Block 内 SMEM 小账本 → 末尾交 1 次总账</text>
+        <rect x="352" y="54" width="144" height="36" rx="5" fill="var(--fig-a)" opacity="0.22" stroke="var(--fig-a)"/>
+        <text x="424" y="76" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">SMEM s_hist[256]</text>
+        <line x1="500" y1="72" x2="538" y2="72" stroke="var(--fig-good)" stroke-width="1.8"/>
+        <rect x="542" y="54" width="144" height="36" rx="5" fill="var(--fig-good)" opacity="0.26" stroke="var(--fig-good)"/>
+        <text x="614" y="76" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">全局 atomicAdd 1 次</text>
+        <text x="518" y="114" text-anchor="middle" font-size="10.5" fill="var(--fig-good)">片上冲突极快消化，彻底解救全局显存</text>
+      </svg>
+    </div>
+  </div>
+  <div class="c-pitfall"><b>新人最常搞混：</b>忘记在 Block 开头把 <code>__shared__ int s_hist[256]</code> <b>清零并 <code>__syncthreads()</code></b>！共享内存里残留着上一个 Block 用完的脏数据，不清零直接累加会算出离谱的随机数。</div>
+  <div class="c-foot"><span>对应 LeetGPU：Histogramming / Reduction 跨块收尾</span><a href="03-warp-reduce-histogram.html#s-quant">去 Ch03 →</a></div>
+</article>
+
+<!-- ══════════ 12. 并行前缀和 Scan（互动 5） ══════════ -->
+<article class="c-card" id="c-prefix-sum" data-g="p1" data-kw="prefix sum scan 前缀和 hillis steele blelloch radix sort topk">
+  <div class="c-top"><h2>12. 并行前缀和（Scan） <span class="en">Hillis-Steele vs Blelloch</span></h2><span class="c-badge p1">Phase 1 · Ch04 · 互动</span></div>
+  <div class="c-step">
+    <span class="c-step-k">① 一句大白话</span>
+    <p class="c-intuition">表面上「每个数等于前面所有数之和」天生串行，但只要像折纸一样把相邻两格、隔两格、隔四格的局部和成倍拼起来，<i>N</i> 个数只需 <b>log₂(<i>N</i>) 步</b>就能全算出来——它更是 GPU <b>基数排序（Radix Sort）</b>和<b>流压缩（Stream Compaction）</b>的心脏。</p>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">② 亲手点一下：看 <code>[3, 1, 7, 0, 4, 1, 6, 3]</code> 怎么 3 步并行算出包含前缀和</span>
+    <div class="mini-play">
+      <div class="mp-h">Hillis-Steele 并行前缀和（每步步距 d = 1 → 2 → 4，左看 d 格相加）</div>
+      <div class="mp-btns" id="scan-btns">
+        <button type="button" class="mp-btn on" data-st="0">输入数组</button>
+        <button type="button" class="mp-btn" data-st="1">步 1 (d = 1)</button>
+        <button type="button" class="mp-btn" data-st="2">步 2 (d = 2)</button>
+        <button type="button" class="mp-btn" data-st="3">步 3 (d = 4 · 全部完成!)</button>
+      </div>
+      <div class="mp-svg-wrap"><svg id="scan-svg" viewBox="0 0 640 124" role="img" aria-label="Hillis-Steele 并行前缀和 3 步演变数组图"></svg></div>
+      <p class="mp-note" id="scan-note"></p>
+    </div>
+    <div class="c-box">
+      两种经典算法怎么选（以 <i>N</i> = 1,024 为例）：<br>
+      · <b>Hillis-Steele</b>：步骤少（log₂<i>N</i> = 10 步），但总加法次数是 <i>O</i>(<i>N</i> log <i>N</i>) ≈ <b>10,240 次</b>（适合 Warp 内 32 线程用 Shuffle 几行写完！）<br>
+      · <b>Blelloch（Up-Sweep + Down-Sweep）</b>：工作量严格 <b><i>O</i>(<i>N</i>) ≈ 2,048 次</b>（Work-Efficient，适合 Block 内大数组，但要注意 Shared Memory Bank Conflict）
+    </div>
+  </div>
+  <div class="c-pitfall"><b>新人最常搞混：</b>写 Hillis-Steele 时在同一个共享内存数组里「边读左边、边改自己」，造成数据竞态！要么用双缓冲 <code>buf[2][N]</code> 交替写，要么先读进局部寄存器 <code>tmp</code> → <code>__syncthreads()</code> → 再写回。</div>
+  <div class="c-foot"><span>对应 LeetGPU：Prefix Sum / Sorting / Top-K</span><a href="04-prefix-sum-sort-spmv.html#s-scene">去 Ch04 →</a></div>
+</article>
+
+<!-- ══════════ 13. Online Softmax（互动 6） ══════════ -->
+<article class="c-card" id="c-online-softmax" data-g="p1" data-kw="softmax safe softmax online softmax 数值稳定 溢出 flashattention">
+  <div class="c-top"><h2>13. Safe Softmax 与 Online Softmax <span class="en">Online Softmax Recurrence</span></h2><span class="c-badge p1">Phase 1 · Ch05 · 互动</span></div>
+  <div class="c-step">
+    <span class="c-step-k">① 一句大白话</span>
+    <p class="c-intuition">普通 Softmax 怕指数 <code>eˣ</code> 爆炸，要先扫一遍求最大值 <i>m</i>、再扫一遍求分母 <i>d</i>、第三遍写回；<b>Online Softmax</b> 发现边扫边更新“当前最大值”，一旦碰到更大的数，只要把旧分母乘上修正系数 <b>e<sup>m_old − m_new</sup></b>，就能把前两趟合并成 <b>1 趟</b>！</p>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">② 亲手点一下：逐个读入 <code>[2, 5, 1, 4]</code>，验证 Online 递推与 3-Pass 分毫不差</span>
+    <div class="mini-play">
+      <div class="mp-h">点击推进扫描进度，看最大值 m 和分母 d 如何动态修正（绝不回头重读旧元素！）</div>
+      <div class="mp-btns" id="osm-btns">
+        <button type="button" class="mp-btn on" data-st="0">读第 1 个：x=2</button>
+        <button type="button" class="mp-btn" data-st="1">读第 2 个：x=5（创新高!）</button>
+        <button type="button" class="mp-btn" data-st="2">读第 3 个：x=1</button>
+        <button type="button" class="mp-btn" data-st="3">读第 4 个：x=4（扫完核对!）</button>
+      </div>
+      <div class="mp-svg-wrap"><svg id="osm-svg" viewBox="0 0 640 132" role="img" aria-label="Online Softmax 逐元素扫描动态修正最大值 m 与分母 d 示意图"></svg></div>
+      <p class="mp-note" id="osm-note"></p>
+    </div>
+  </div>
+  <div class="c-pitfall"><b>新人最常搞混：</b>在 FP16/FP32 里直接算 <code>expf(x)</code> 不减最大值——只要输入里有个 <code>x = 90.0f</code>，<code>expf(90)</code> 就超过 FP32 上限变成 <code>Inf</code>，随后 <code>Inf / Inf = NaN</code> 直接毁掉整行输出。</div>
+  <div class="c-foot"><span>对应 LeetGPU：Softmax · LeetCUDA：<code>kernels/softmax/</code></span><a href="05-online-softmax-rmsnorm.html#s-mech">去 Ch05 →</a></div>
+</article>
+
+<!-- ══════════ 14. RMSNorm & Welford ══════════ -->
+<article class="c-card" id="c-welford-norm" data-g="p1" data-kw="rmsnorm layernorm welford 归一化 rsqrtf 均值 方差">
+  <div class="c-top"><h2>14. RMSNorm / LayerNorm 与 Welford 单趟方差 <span class="en">RMSNorm &amp; Welford</span></h2><span class="c-badge p1">Phase 1 · Ch05</span></div>
+  <div class="c-step">
+    <span class="c-step-k">① 一句大白话</span>
+    <p class="c-intuition">LayerNorm 需要均值和方差两份统计量（用 <b>Welford 递推</b>能 1 趟算完且数值稳）；现代大模型（Llama / DeepSeek / Qwen）普遍直接换成 <b>RMSNorm</b>——砍掉减均值，只算平方均值再乘 <code>rsqrtf(mean_sq + eps)</code>，少一次归约更省带宽。</p>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">② 具体数字手算（4 维向量 <code>x = [1, 2, 3, 4]</code>，eps = 0）</span>
+    <div class="c-box">
+      · 平方和 = 1² + 2² + 3² + 4² = <b>30</b> → 平方均值 = 30 / 4 = <b>7.5</b><br>
+      · 硬件快速指令：<code>inv_rms = <b>rsqrtf</b>(7.5 + 1e-6) ≈ 0.3651</code>（单条硬件近似开方倒数，比 <code>1/sqrtf</code> 快得多！）<br>
+      · 最终输出：<code>y[i] = x[i] * inv_rms * gamma[i]</code>（若整行能放进寄存器/SMEM，总共只读 HBM <b>1 趟</b>！）
+    </div>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">③ 行级归一化数据流</span>
+    <div class="c-svg">
+      <svg viewBox="0 0 720 132" role="img" aria-label="一个 Block 负责一行 token，先 FLOAT4 读入，Warp/Block 归约求平方和，广播 inv_rms 后写出">
+        <rect x="18" y="24" width="150" height="82" rx="8" fill="var(--fig-a)" opacity="0.16" stroke="var(--fig-a)"/>
+        <text x="93" y="58" text-anchor="middle" font-size="11.5" fill="var(--fig-a)" font-weight="600">1 Block 管 1 行</text>
+        <text x="93" y="80" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">FLOAT4 读入寄存器</text>
+        <line x1="172" y1="65" x2="210" y2="65" stroke="var(--fig-muted)" stroke-width="1.8"/>
+        <rect x="214" y="24" width="214" height="82" rx="8" fill="var(--fig-c)" opacity="0.16" stroke="var(--fig-c)"/>
+        <text x="321" y="54" text-anchor="middle" font-size="11.5" fill="var(--fig-c)" font-weight="600">Warp + Block Reduce</text>
+        <text x="321" y="76" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">∑ xᵢ² → 广播 rsqrtf(mean+ε)</text>
+        <text x="321" y="94" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">FP16 输入也务必 FP32 累加!</text>
+        <line x1="432" y1="65" x2="470" y2="65" stroke="var(--fig-muted)" stroke-width="1.8"/>
+        <rect x="474" y="24" width="228" height="82" rx="8" fill="var(--fig-good)" opacity="0.16" stroke="var(--fig-good)"/>
+        <text x="588" y="58" text-anchor="middle" font-size="11.5" fill="var(--fig-good)" font-weight="600">寄存器直乘 γ 合并写出</text>
+        <text x="588" y="80" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">全程 HBM 仅读 1 次、写 1 次</text>
+      </svg>
+    </div>
+  </div>
+  <div class="c-pitfall"><b>新人最常搞混：</b>用 <code>E[X²] - (E[X])²</code> 的教科书展开式在 FP32 里算 LayerNorm 方差——当均值很大、方差很小时会发生严重的<b>大数吃小数灾难性抵消</b>，甚至算出负数方差导致 <code>sqrtf</code> 变 <code>NaN</code>！必须用 Welford 或减均值后的二阶中心矩。</div>
+  <div class="c-foot"><span>对应 LeetCUDA：<code>kernels/layer-norm/</code></span><a href="05-online-softmax-rmsnorm.html#s-quant">去 Ch05 →</a></div>
+</article>
+
+<!-- ══════════ 15. GEMM 三级分块（互动 7） ══════════ -->
+<article class="c-card" id="c-gemm-tiling" data-g="p2" data-kw="gemm sgemm tiling block warp register 分块 寄存器分块 simon boehm">
+  <div class="c-top"><h2>15. GEMM 三级分块（Block / Warp / Register） <span class="en">Hierarchical GEMM Tiling</span></h2><span class="c-badge p2">Phase 2 · Ch06 · 互动</span></div>
+  <div class="c-step">
+    <span class="c-step-k">① 一句大白话</span>
+    <p class="c-intuition">朴素矩阵乘每个线程只算 1 个输出点，每做 1 次乘加就要读 2 次显存；把大矩阵按 <b>Block 块（放 SMEM）→ Warp 块 → 每线程 8×8 块（放 64 个寄存器）</b>层层切碎，就能让搬上来的每个数字被疯狂复算几百次！</p>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">② 亲手点一下：看三级分块如何把访存瓶颈一步步碾碎</span>
+    <div class="mini-play">
+      <div class="mp-h">切换分块层级，比较每算出 1 个 FMA（2 FLOP）要从 HBM 和 SMEM 各搬几个数</div>
+      <div class="mp-btns" id="gemm-btns">
+        <button type="button" class="mp-btn" data-lv="0">v0 朴素 (1×1)</button>
+        <button type="button" class="mp-btn" data-lv="1">v1 Block SMEM (32×32)</button>
+        <button type="button" class="mp-btn on" data-lv="2">v2 + Register 2D Tile (8×8)</button>
+      </div>
+      <div class="mp-svg-wrap"><svg id="gemm-svg" viewBox="0 0 640 138" role="img" aria-label="朴素、SMEM 分块、寄存器 8x8 分块的 HBM 与 SMEM 访存倍数对比"></svg></div>
+      <p class="mp-note" id="gemm-note"></p>
+    </div>
+  </div>
+  <div class="c-pitfall"><b>新人最常搞混：</b>以为加了 Shared Memory Tiling（v1）就快到头了。其实 v1 的算术强度依然卡在 <b>Shared Memory 带宽墙</b>上（每做 1 次 FMA 要读 2 次 SMEM）；只有加上 <b>Register 2D Tiling（每线程 8×8 外积）</b>，读 8+8=16 次 SMEM 算 64 次 FMA（0.25 次/FMA），把 SMEM 读压力直降到 <b>1/8</b>，才能真正逼近 cuBLAS！</div>
+  <div class="c-foot"><span>对应 LeetGPU：Matmul FP32 · LeetCUDA：<code>kernels/sgemm/</code>（Simon Boehm 10 阶）</span><a href="06-sgemm-optimization.html#s-mech">去 Ch06 →</a></div>
+</article>
+
+<!-- ══════════ 16. Tensor Core & MMA ══════════ -->
+<article class="c-card" id="c-tensor-core-mma" data-g="p2" data-kw="tensor core wmma mma.sync m16n8k16 ldmatrix fragment ptx hgemm">
+  <div class="c-top"><h2>16. Tensor Core 与 PTX <code>mma.sync</code> <span class="en">WMMA vs Raw MMA &amp; ldmatrix</span></h2><span class="c-badge p2">Phase 2 · Ch07</span></div>
+  <div class="c-step">
+    <span class="c-step-k">① 一句大白话</span>
+    <p class="c-intuition">CUDA Core 一拍只算 1 次标量乘加；<b>Tensor Core</b> 是一整块 Warp 级矩阵乘法硬件——整个 32 线程的 Warp 齐声喊一条 <code>mma.sync.aligned.m16n8k16</code>，硬件一瞬间就替你算完一块 <b>16×16 乘 16×8</b> 的半精度矩阵乘累加！</p>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">② 具体数字手算（单条 <code>m16n8k16</code> FP16 指令）</span>
+    <div class="c-box">
+      单条指令总计算量 = 2 × 16 × 8 × 16 = <b>4,096 FLOPs</b>（32 个线程均摊每线程 128 FLOPs！）<br>
+      每线程在寄存器里各拿几块碎片（Fragment）：<b>A 拿 4 个 <code>half2</code>（8 元素）</b>、<b>B 拿 2 个 <code>half2</code>（4 元素）</b>、<b>C/D 拿 4 个 FP32/FP16 累加器</b><br>
+      配合 <code>ldmatrix.sync.aligned.m8n8.x4</code> 一次把 4 块 8×8 矩阵从 Shared Memory 按硬件要求的布局直接塞进 32 个线程的寄存器里！
+    </div>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">③ Warp 级协作矩阵乘示意</span>
+    <div class="c-svg">
+      <svg viewBox="0 0 720 154" role="img" aria-label="32 线程 Warp 各自持有 A 和 B 的小寄存器碎片，通过单条 mma.m16n8k16 指令协同算出 C">
+        <rect x="20" y="20" width="144" height="106" rx="8" fill="var(--fig-a)" opacity="0.18" stroke="var(--fig-a)" stroke-width="1.4"/>
+        <text x="92" y="54" text-anchor="middle" font-size="12" fill="var(--fig-a)" font-weight="600">A [16 × 16]</text>
+        <text x="92" y="76" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">每线程持 8 FP16</text>
+        <text x="92" y="96" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">（4 个 32-bit 寄存器）</text>
+
+        <text x="184" y="78" text-anchor="middle" font-size="16" fill="var(--fig-ink)" font-weight="600">×</text>
+
+        <rect x="204" y="20" width="120" height="106" rx="8" fill="var(--fig-c)" opacity="0.18" stroke="var(--fig-c)" stroke-width="1.4"/>
+        <text x="264" y="54" text-anchor="middle" font-size="12" fill="var(--fig-c)" font-weight="600">B [16 × 8]</text>
+        <text x="264" y="76" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">每线程持 4 FP16</text>
+        <text x="264" y="96" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">（2 个 32-bit 寄存器）</text>
+
+        <text x="344" y="78" text-anchor="middle" font-size="16" fill="var(--fig-ink)" font-weight="600">+</text>
+
+        <rect x="364" y="20" width="130" height="106" rx="8" fill="var(--fig-good)" opacity="0.18" stroke="var(--fig-good)" stroke-width="1.4"/>
+        <text x="429" y="54" text-anchor="middle" font-size="12" fill="var(--fig-good)" font-weight="600">C/D [16 × 8]</text>
+        <text x="429" y="76" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">每线程持 4 元素</text>
+        <text x="429" y="96" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">FP32 累加防溢出</text>
+
+        <rect x="516" y="20" width="186" height="106" rx="8" fill="var(--fig-surface)" stroke="var(--fig-warn)" stroke-width="1.4"/>
+        <text x="609" y="46" text-anchor="middle" font-size="11.5" fill="var(--fig-warn)" font-weight="600">为什么手搓 PTX mma？</text>
+        <text x="609" y="70" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">WMMA 藏住 Fragment 布局</text>
+        <text x="609" y="90" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">MMA + ldmatrix 精确控寄存器</text>
+        <text x="609" y="110" text-anchor="middle" font-size="10.5" fill="var(--fig-good)">直冲 cuBLAS 98%–100%!</text>
+      </svg>
+    </div>
+  </div>
+  <div class="c-pitfall"><b>新人最常搞混：</b>以为 1 个线程自己就能调 Tensor Core。<code>wmma</code> 和 <code>mma.sync</code> 都是 <b>Warp 级协同指令</b>，必须 32 个线程全部参与且严格按 PTX 文档规定的线程-元素映射把数据装好。</div>
+  <div class="c-foot"><span>对应 LeetGPU：GEMM FP16 · LeetCUDA：<code>hgemm/wmma</code> &amp; <code>hgemm/mma</code></span><a href="07-tensor-core-hgemm.html#s-mech">去 Ch07 →</a></div>
+</article>
+
+<!-- ══════════ 17. cp.async 与多级流水线 ══════════ -->
+<article class="c-card" id="c-async-pipeline" data-g="p2" data-kw="cp.async double buffering dbuf stages pipeline 异步拷贝 多级流水">
+  <div class="c-top"><h2>17. <code>cp.async</code> 与多级流水线（Stages） <span class="en">Async Copy &amp; Multi-Stage Pipeline</span></h2><span class="c-badge p2">Phase 2 · Ch07</span></div>
+  <div class="c-step">
+    <span class="c-step-k">① 一句大白话</span>
+    <p class="c-intuition">普通搬数据是「HBM → 寄存器 → Shared Memory」两步走且算完才搬下一块；Ampere/Ada 的 <b><code>cp.async</code></b> 让硬件绕过寄存器把数据<b>直接后台异步塞进 Shared Memory</b>，于是 Tensor Core 算第 <i>k</i> 块的同时，显存已经在偷偷预取第 <i>k</i>+1 和 <i>k</i>+2 块！</p>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">② 具体数字对比（3-Stage 环形缓冲）</span>
+    <div class="c-box">
+      · 同步单缓冲（1 Stage）：循环体 = <code>[搬 Tile k (400 周期)] → [算 Tile k (150 周期)]</code>，总耗时 <b>550 周期/块</b><br>
+      · 异步 3-Stage 流水：在循环前先预发 Tile 0 和 Tile 1，进入主循环后 <code>算 Tile k</code> 与 <code>搬 Tile k+2</code> <b>完全重叠</b>，同时省下中转寄存器！
+    </div>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">③ 同步停顿 vs 3-Stage 异步重叠时间线</span>
+    <div class="c-svg">
+      <svg viewBox="0 0 720 162" role="img" aria-label="单缓冲同步停顿时间线对比 3-Stage cp.async 搬运与计算完全重叠">
+        <text x="18" y="24" font-size="11.5" fill="var(--fig-bad)" font-weight="600">单缓冲同步（搬完才能算，算完才能搬）：</text>
+        <rect x="18" y="34" width="110" height="24" rx="4" fill="var(--fig-b)" opacity="0.32" stroke="var(--fig-b)"/><text x="73" y="50" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">搬 K0</text>
+        <rect x="132" y="34" width="90" height="24" rx="4" fill="var(--fig-a)" opacity="0.35" stroke="var(--fig-a)"/><text x="177" y="50" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">算 K0</text>
+        <rect x="226" y="34" width="110" height="24" rx="4" fill="var(--fig-b)" opacity="0.32" stroke="var(--fig-b)"/><text x="281" y="50" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">搬 K1</text>
+        <rect x="340" y="34" width="90" height="24" rx="4" fill="var(--fig-a)" opacity="0.35" stroke="var(--fig-a)"/><text x="385" y="50" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">算 K1</text>
+        <rect x="434" y="34" width="110" height="24" rx="4" fill="var(--fig-b)" opacity="0.32" stroke="var(--fig-b)"/><text x="489" y="50" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">搬 K2</text>
+        <rect x="548" y="34" width="90" height="24" rx="4" fill="var(--fig-a)" opacity="0.35" stroke="var(--fig-a)"/><text x="593" y="50" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">算 K2</text>
+
+        <text x="18" y="84" font-size="11.5" fill="var(--fig-good)" font-weight="600">3-Stage cp.async 流水（搬运引擎与 Tensor Core 两条轨道并行！）：</text>
+        <text x="18" y="109" font-size="10.5" fill="var(--fig-muted)">搬运轨</text>
+        <rect x="70" y="94" width="104" height="22" rx="4" fill="var(--fig-c)" opacity="0.32" stroke="var(--fig-c)"/><text x="122" y="109" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">预取 K0</text>
+        <rect x="178" y="94" width="104" height="22" rx="4" fill="var(--fig-c)" opacity="0.32" stroke="var(--fig-c)"/><text x="230" y="109" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">预取 K1</text>
+        <rect x="286" y="94" width="104" height="22" rx="4" fill="var(--fig-c)" opacity="0.32" stroke="var(--fig-c)"/><text x="338" y="109" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">异步搬 K2</text>
+        <rect x="394" y="94" width="104" height="22" rx="4" fill="var(--fig-c)" opacity="0.32" stroke="var(--fig-c)"/><text x="446" y="109" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">异步搬 K3</text>
+
+        <text x="18" y="139" font-size="10.5" fill="var(--fig-muted)">算力轨</text>
+        <rect x="178" y="124" width="104" height="22" rx="4" fill="var(--fig-good)" opacity="0.4" stroke="var(--fig-good)"/><text x="230" y="139" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">算 K0</text>
+        <rect x="286" y="124" width="104" height="22" rx="4" fill="var(--fig-good)" opacity="0.4" stroke="var(--fig-good)"/><text x="338" y="139" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">算 K1</text>
+        <rect x="394" y="124" width="104" height="22" rx="4" fill="var(--fig-good)" opacity="0.4" stroke="var(--fig-good)"/><text x="446" y="139" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">算 K2</text>
+        <rect x="502" y="124" width="104" height="22" rx="4" fill="var(--fig-good)" opacity="0.4" stroke="var(--fig-good)"/><text x="554" y="139" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">算 K3</text>
+      </svg>
+    </div>
+  </div>
+  <div class="c-pitfall"><b>新人最常搞混：</b>以为 <code>stages</code> 越多越好。每多加 1 级流水，Shared Memory 占用就成倍膨胀（3 级 = 3 倍 SMEM）；一旦撑破每 SM 上限，驻留 Block 数掉到 1，反而更慢！工程甜区通常在 <b>2–4 级</b>。</div>
+  <div class="c-foot"><span>对应 LeetCUDA：<code>dbuf</code> / <code>stages</code> 后缀</span><a href="07-tensor-core-hgemm.html#s-quant">去 Ch07 →</a></div>
+</article>
+
+<!-- ══════════ 18. CuTe Layout 代数（互动 8） ══════════ -->
+<article class="c-card" id="c-cute-layout" data-g="p2" data-kw="cute cutlass layout shape stride 代数 tiledcopy tiledmma 分块">
+  <div class="c-top"><h2>18. CuTe Layout 函数代数 <code>(Shape):(Stride)</code> <span class="en">CuTe Layout Algebra</span></h2><span class="c-badge p2">Phase 2 · Ch08 · 互动</span></div>
+  <div class="c-step">
+    <span class="c-step-k">① 一句大白话</span>
+    <p class="c-intuition">写高层分块 GEMM 时手算坐标偏移（<code>((by*BM + wy*WM + ...) * N + ...)</code>）迟早写疯。<b>CuTe</b> 把任何多维切块、转置、交错全部抽象成一个简单数学函数：<b>逻辑坐标点乘 Stride = 1D 内存偏移</b>。</p>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">② 亲手点一下：切换 CuTe Layout，看 4×2 逻辑矩阵怎么映射到 1D 内存偏移</span>
+    <div class="mini-play">
+      <div class="mp-h">点选不同 (Shape):(Stride)，查看每个 (row, col) 对应的物理地址偏移 offset = row·s0 + col·s1</div>
+      <div class="mp-btns" id="cute-btns">
+        <button type="button" class="mp-btn on" data-l="0">(4, 2) : (1, 4) 列主序</button>
+        <button type="button" class="mp-btn" data-l="1">(4, 2) : (2, 1) 行主序</button>
+        <button type="button" class="mp-btn" data-l="2">(4, 2) : (2, 8) 隔行跨步</button>
+        <button type="button" class="mp-btn" data-l="3">((2,2), 2) : ((1,4), 2) 嵌套分块</button>
+      </div>
+      <div class="mp-svg-wrap"><svg id="cute-svg" viewBox="0 0 640 132" role="img" aria-label="CuTe Layout 将逻辑二维坐标映射到物理一维偏移的可视化矩阵"></svg></div>
+      <p class="mp-note" id="cute-note"></p>
+    </div>
+  </div>
+  <div class="c-pitfall"><b>新人最常搞混：</b>把 CuTe 当成一个“只能算 GEMM 的黑盒库”。CuTe 本质是一套<b>零运行期开销的编译期坐标代数</b>——在 LeetGPU 的 <b>CuTe DSL</b> 赛道和 LeetCUDA 的 <code>hgemm/cutlass/</code> 里，它把 TiledCopy、Swizzle、TiledMMA 统统收成几行声明式代码。</div>
+  <div class="c-foot"><span>对应 LeetGPU：CuTe DSL 赛道 · LeetCUDA：<code>hgemm/cutlass/</code></span><a href="08-cute-layout-algebra.html#s-mech">去 Ch08 →</a></div>
+</article>
+
+<!-- ══════════ 19. Hopper / Blackwell 现代硬件 ══════════ -->
+<article class="c-card" id="c-hopper-blackwell" data-g="p2" data-kw="hopper blackwell tma wgmma warp specialization tmem sm90 sm100">
+  <div class="c-top"><h2>19. Hopper TMA / WGMMA 与 Blackwell TMEM <span class="en">SM 9.0 &amp; SM 10.0 Evolution</span></h2><span class="c-badge p2">Phase 2 · Ch09</span></div>
+  <div class="c-step">
+    <span class="c-step-k">① 一句大白话</span>
+    <p class="c-intuition">Ampere/Ada（SM 8.x）还要 32 个线程自己算地址发 <code>cp.async</code>；到了 Hopper（SM 9.0），芯片专门焊了一块硬件搬运引擎 <b>TMA</b>（1 个线程发 1 条指令搬整块 2D/5D Tile）+ 4 个 Warp 抱团算超大矩阵的 <b>WGMMA</b>；Blackwell（SM 10.0）更在 SM 里新添了 256 KB 专用 <b>Tensor Memory（TMEM）</b>存累加器，解放宝贵寄存器。</p>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">② 三代架构演进速览</span>
+    <div class="c-box">
+      · <b>Ampere / Ada (SM 8.0 / 8.9 · RTX 4070 / A100)</b>：<code>cp.async</code> + <code>ldmatrix</code> + Warp 级 <code>mma.m16n8k16</code><br>
+      · <b>Hopper (SM 9.0 · H100)</b>：硬件 <b>TMA</b> + 128 线程 Warp Group <b>WGMMA</b> + <b>Warp Specialization</b>（1 组专职搬数 Producer，2 组专职算矩阵 Consumer）<br>
+      · <b>Blackwell (SM 10.0 · B200)</b>：单线程发射 <b>UMMA (tcgen05)</b> + 256 KB 专用 <b>TMEM</b> + 硬件原生块缩放 <b>NVFP4</b>
+    </div>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">③ Warp Specialization 生产者–消费者流水</span>
+    <div class="c-svg">
+      <svg viewBox="0 0 720 140" role="img" aria-label="Hopper Warp Specialization：Producer Warp 用 TMA 异步搬 Tile，Consumer Warp Group 专心跑 WGMMA">
+        <rect x="18" y="18" width="212" height="104" rx="8" fill="var(--fig-c)" opacity="0.16" stroke="var(--fig-c)" stroke-width="1.4"/>
+        <text x="124" y="44" text-anchor="middle" font-size="12" fill="var(--fig-c)" font-weight="600">Producer Warp（专职搬运）</text>
+        <text x="124" y="68" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">仅需极少寄存器（可让给算力组!）</text>
+        <text x="124" y="90" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">1 线程发 TMA 搬整块 2D Tile</text>
+        <text x="124" y="110" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">硬件 mbarrier 通知到位</text>
+
+        <line x1="234" y1="70" x2="274" y2="70" stroke="var(--fig-a)" stroke-width="2"/>
+        <rect x="278" y="34" width="138" height="72" rx="8" fill="var(--fig-warn)" opacity="0.2" stroke="var(--fig-warn)"/>
+        <text x="347" y="64" text-anchor="middle" font-size="11.5" fill="var(--fig-warn)" font-weight="600">SMEM 环形队列</text>
+        <text x="347" y="86" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">Zero-Wait 交接</text>
+
+        <line x1="420" y1="70" x2="460" y2="70" stroke="var(--fig-a)" stroke-width="2"/>
+        <rect x="464" y="18" width="238" height="104" rx="8" fill="var(--fig-good)" opacity="0.16" stroke="var(--fig-good)" stroke-width="1.4"/>
+        <text x="583" y="44" text-anchor="middle" font-size="12" fill="var(--fig-good)" font-weight="600">Consumer Warp Groups（专职计算）</text>
+        <text x="583" y="68" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">吃下更多寄存器（setmaxnreg）</text>
+        <text x="583" y="90" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">直接从 SMEM 喂给 WGMMA</text>
+        <text x="583" y="110" text-anchor="middle" font-size="10.5" fill="var(--fig-good)">Tensor Core 几乎零气泡满转</text>
+      </svg>
+    </div>
+  </div>
+  <div class="c-pitfall"><b>新人最常搞混：</b>把 Hopper 专属的 TMA/WGMMA 代码拿到本地 RTX 4070（SM 8.9）或 A100（SM 8.0）上编译运行——直接报 PTX 架构不兼容。本地 RTX 4070 应练透 SM 8.x 的 <code>cp.async + mma.m16n8k16</code>，把 Hopper/Blackwell 作为架构视野与云端进阶。</div>
+  <div class="c-foot"><span>主要依据：Aleksa Gordić Matmul &amp; Colfax Research CUTLASS</span><a href="09-hopper-blackwell-streamk.html#s-mech">去 Ch09 →</a></div>
+</article>
+
+<!-- ══════════ 20. FlashAttention ══════════ -->
+<article class="c-card" id="c-flashattention" data-g="p3" data-kw="flashattention attention split-q split-kv sram mhsa 注意力">
+  <div class="c-top"><h2>20. FlashAttention 与 Split-Q / Split-KV <span class="en">IO-Aware Exact Attention</span></h2><span class="c-badge p3">Phase 3 · Ch10</span></div>
+  <div class="c-step">
+    <span class="c-step-k">① 一句大白话</span>
+    <p class="c-intuition">标准注意力算出 <i>N</i>×<i>N</i> 分数矩阵后要先写回慢吞吞的显存、再读回来做 Softmax、再写回去乘 V；<b>FlashAttention</b> 把「Online Softmax + 分块矩阵乘」熔进同一个片上循环，<b>那张巨大的 <i>N</i>×<i>N</i> 中间矩阵从未在显存里存在过！</b></p>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">② 具体数字对比（序列长度 <i>N</i> = 4096，FP16，单头 <i>d</i> = 128）</span>
+    <div class="c-box">
+      · 朴素注意力：中间矩阵 <i>S</i> 和 <i>P</i> 各占 4096 × 4096 × 2 B = <b>32 MB / 头</b>（32 个头峰值临时显存 <b>2.0 GB</b>，写 <i>S</i> + 读 <i>S</i> + 写 <i>P</i> + 读 <i>P</i> 总 HBM 流量 <b>&gt; 4.2 GB!</b>）<br>
+      · FlashAttention：切成 64×64 小块留在片上 SRAM，<b>额外 HBM 显存占用</b>从 <i>O</i>(<i>N</i>²) 降到 <b><i>O</i>(<i>N</i>)</b>；每块 Q 循环扫 K/V 的总 <b>HBM IO 复杂度</b>为 <b>Θ(<i>N</i>²<i>d</i>² / <i>M</i>)</b>（分母 <i>M</i> 为片上 SRAM 字节容量，典型配置下比朴素版省 8×–16× 显存流量！）<br>
+      · <b>FA-1 (Outer-KV) vs FA-2 (Split-Q)</b>：FA-2 让每个 Block 守着一块 <i>Q</i> 循环扫 <i>K/V</i>，输出累加器 <i>O</i> 全程留在寄存器里不反复读写 HBM！
+    </div>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">③ 片上 SRAM 融合主循环图解</span>
+    <div class="c-svg">
+      <svg viewBox="0 0 720 150" role="img" aria-label="FlashAttention-2 Split-Q 循环：Q 块常驻寄存器，K 和 V 分块流过 SMEM，在片上完成 QK、Online Softmax 和带缩放因子 α 的 PV 累加">
+        <rect x="18" y="20" width="136" height="108" rx="8" fill="var(--fig-a)" fill-opacity="0.18" stroke="var(--fig-a)" stroke-width="1.5"/>
+        <text x="86" y="54" text-anchor="middle" font-size="12" fill="var(--fig-a)" font-weight="600">Qᵢ + Oᵢ 块</text>
+        <text x="86" y="76" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">常驻寄存器 / SRAM</text>
+        <text x="86" y="98" text-anchor="middle" font-size="10.5" fill="var(--fig-good)">全程不回写 HBM!</text>
+
+        <rect x="172" y="20" width="380" height="108" rx="8" fill="var(--fig-surface)" stroke="var(--fig-c)" stroke-width="1.5"/>
+        <text x="362" y="42" text-anchor="middle" font-size="11.5" fill="var(--fig-c)" font-weight="600">内循环 j = 1..T_c（Kⱼ, Vⱼ 逐块流进 SMEM）</text>
+        <rect x="184" y="56" width="96" height="52" rx="5" fill="var(--fig-c)" fill-opacity="0.2"/><text x="232" y="78" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">① GEMM 1</text><text x="232" y="96" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">Sᵢⱼ = QᵢKⱼᵀ</text>
+        <line x1="284" y1="82" x2="298" y2="82" stroke="var(--fig-muted)" stroke-width="1.5"/>
+        <rect x="302" y="56" width="108" height="52" rx="5" fill="var(--fig-warn)" fill-opacity="0.2"/><text x="356" y="78" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">② Online</text><text x="356" y="96" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">α=e^(m_old−m)</text>
+        <line x1="414" y1="82" x2="428" y2="82" stroke="var(--fig-muted)" stroke-width="1.5"/>
+        <rect x="432" y="56" width="108" height="52" rx="5" fill="var(--fig-good)" fill-opacity="0.22"/><text x="486" y="78" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">③ GEMM 2</text><text x="486" y="96" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">Oᵢ = αOᵢ + PᵢⱼVⱼ</text>
+
+        <line x1="556" y1="74" x2="574" y2="74" stroke="var(--fig-good)" stroke-width="2"/>
+        <rect x="578" y="20" width="124" height="108" rx="8" fill="var(--fig-good)" fill-opacity="0.16" stroke="var(--fig-good)" stroke-width="1.4"/>
+        <text x="640" y="56" text-anchor="middle" font-size="12" fill="var(--fig-good)" font-weight="600">循环结束</text>
+        <text x="640" y="78" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">Oᵢ /= lᵢ 归一化</text>
+        <text x="640" y="98" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">写回 HBM 1 次</text>
+      </svg>
+    </div>
+  </div>
+  <div class="c-pitfall"><b>新人最常搞混：</b>以为 FlashAttention 是近似算法所以才快。它算出的结果与标准注意力<b>数学上完全等价</b>（仅差浮点舍入顺序），快 2–4 倍全靠消灭 <i>N</i>×<i>N</i> 显存读写！</div>
+  <div class="c-foot"><span>对应 LeetGPU：Hard MHSA · LeetCUDA：<code>kernels/flash-attn/</code></span><a href="10-flashattention.html#s-mech">去 Ch10 →</a></div>
+</article>
+
+<!-- ══════════ 21. 低精度格式（BF16 / FP8 / FP4） ══════════ -->
+<article class="c-card" id="c-low-precision" data-g="p3" data-kw="bf16 fp16 fp8 e4m3 e5m2 fp4 nvfp4 量化 scale factor">
+  <div class="c-top"><h2>21. 低精度格式与块缩放（BF16 / FP8 / FP4） <span class="en">Low-Precision &amp; Block Scaling</span></h2><span class="c-badge p3">Phase 3 · Ch11</span></div>
+  <div class="c-step">
+    <span class="c-step-k">① 一句大白话</span>
+    <p class="c-intuition">位宽砍半 = 显存搬运砍半 + Tensor Core 吞吐翻倍！为了防止 8-bit 甚至 4-bit 装不下大数或精度崩塌，现代硬件把每 16–128 个数打包共用一个缩放因子（<b>Block Scaling Factor</b>），在喂给 Tensor Core 时实时缩放。</p>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">② 浮点数位分配一眼看懂（符号 S · 指数 E 管范围 · 尾数 M 管精度）</span>
+    <div class="c-svg">
+      <svg viewBox="0 0 720 170" role="img" aria-label="FP16、BF16、FP8 E4M3、FP4 E2M1 的符号位、指数位和尾数位宽度对比">
+        <text x="20" y="34" font-size="11.5" fill="var(--fig-ink)" font-weight="600">FP16 (16b)</text>
+        <rect x="130" y="18" width="24" height="24" rx="3" fill="var(--fig-c)" opacity="0.5"/><text x="142" y="34" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">1</text>
+        <rect x="158" y="18" width="110" height="24" rx="3" fill="var(--fig-warn)" opacity="0.45"/><text x="213" y="34" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">E: 5b (易溢出)</text>
+        <rect x="272" y="18" width="220" height="24" rx="3" fill="var(--fig-a)" opacity="0.35"/><text x="382" y="34" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">M: 10b（精度高）</text>
+        <text x="508" y="34" font-size="10.5" fill="var(--fig-muted)">最大 ~65,504</text>
+
+        <text x="20" y="70" font-size="11.5" fill="var(--fig-ink)" font-weight="600">BF16 (16b)</text>
+        <rect x="130" y="54" width="24" height="24" rx="3" fill="var(--fig-c)" opacity="0.5"/><text x="142" y="70" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">1</text>
+        <rect x="158" y="54" width="176" height="24" rx="3" fill="var(--fig-warn)" opacity="0.45"/><text x="246" y="70" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">E: 8b（与 FP32 同范围!）</text>
+        <rect x="338" y="54" width="154" height="24" rx="3" fill="var(--fig-a)" opacity="0.35"/><text x="415" y="70" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">M: 7b</text>
+        <text x="508" y="70" font-size="10.5" fill="var(--fig-good)">LLM 默认稳健主力</text>
+
+        <text x="20" y="106" font-size="11.5" fill="var(--fig-ink)" font-weight="600">FP8 E4M3</text>
+        <rect x="130" y="90" width="24" height="24" rx="3" fill="var(--fig-c)" fill-opacity="0.5"/><text x="142" y="106" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">1</text>
+        <rect x="158" y="90" width="96" height="24" rx="3" fill="var(--fig-warn)" fill-opacity="0.45"/><text x="206" y="106" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">E: 4b</text>
+        <rect x="258" y="90" width="84" height="24" rx="3" fill="var(--fig-a)" fill-opacity="0.35"/><text x="300" y="106" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">M: 3b</text>
+        <text x="356" y="106" font-size="10.5" fill="var(--fig-ink)">最大 448 · RTX 4070 (SM 8.9) / H100 原生!</text>
+
+        <text x="20" y="142" font-size="11.5" fill="var(--fig-ink)" font-weight="600">FP4 E2M1</text>
+        <rect x="130" y="126" width="24" height="24" rx="3" fill="var(--fig-c)" fill-opacity="0.5"/><text x="142" y="142" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">1</text>
+        <rect x="158" y="126" width="54" height="24" rx="3" fill="var(--fig-warn)" fill-opacity="0.45"/><text x="185" y="142" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">E: 2b</text>
+        <rect x="216" y="126" width="44" height="24" rx="3" fill="var(--fig-a)" fill-opacity="0.35"/><text x="238" y="142" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">1b</text>
+        <text x="274" y="142" font-size="10.5" fill="var(--fig-b)">16 离散值（1×16 UE4M3 + 全局 FP32 双级缩放）</text>
+      </svg>
+    </div>
+  </div>
+  <div class="c-pitfall"><b>新人最常搞混：</b>把 FP8 存成低位宽却忘了用 <b>FP32 累加器</b>，或者在 Kernel 里逐元素反量化再写回显存——一定要在加载到寄存器的瞬间反量化/缩放，或者直接送进原生 FP8 Tensor Core！</div>
+  <div class="c-foot"><span>对应 LeetCUDA：FP8 / NVFP4 块缩放扩展</span><a href="11-low-precision-quant.html#s-mech">去 Ch11 →</a></div>
+</article>
+
+<!-- ══════════ 22. Triton Block 编程模型 ══════════ -->
+<article class="c-card" id="c-triton-block" data-g="p3" data-kw="triton tl.load tl.dot block program dsl 编译器">
+  <div class="c-top"><h2>22. Triton：Block 抽象 vs CUDA 线程抽象 <span class="en">Block-Level DSL vs SIMT</span></h2><span class="c-badge p3">Phase 3 · Ch12</span></div>
+  <div class="c-step">
+    <span class="c-step-k">① 一句大白话</span>
+    <p class="c-intuition">写 CUDA 像用筷子一根根指挥 <b>1 个线程</b>搬 1 个数、自己操心 Bank Conflict 和同步；写 <b>Triton</b> 直接对<b>一整块（Block / Tile）</b>写向量化逻辑（<code>tl.load</code> / <code>tl.dot</code>），把合并访存、Shared Memory 调度和寄存器分配全交给编译器自动生成。</p>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">② 同一道 Fused Softmax 的代码量与抽象对比</span>
+    <div class="c-svg">
+      <svg viewBox="0 0 720 144" role="img" aria-label="CUDA 线程级手动控制对比 Triton Block 级自动编排">
+        <rect x="18" y="16" width="328" height="112" rx="8" fill="var(--fig-surface)" stroke="var(--fig-c)" stroke-width="1.4"/>
+        <text x="182" y="40" text-anchor="middle" font-size="12" fill="var(--fig-c)" font-weight="600">CUDA C++（线程级控制）</text>
+        <text x="34" y="64" font-size="10.5" fill="var(--fig-ink)">• 手算 threadIdx / Warp Shuffle / __syncthreads</text>
+        <text x="34" y="84" font-size="10.5" fill="var(--fig-ink)">• 手写 Padding / Swizzle / cp.async 流水</text>
+        <text x="34" y="108" font-size="10.5" fill="var(--fig-c)">优势：能压榨最后 5%–10% 硬件极限与前沿特性</text>
+
+        <rect x="374" y="16" width="328" height="112" rx="8" fill="var(--fig-a)" opacity="0.12" stroke="var(--fig-a)" stroke-width="1.4"/>
+        <text x="538" y="40" text-anchor="middle" font-size="12" fill="var(--fig-a)" font-weight="600">OpenAI Triton（Block / Tile 级抽象）</text>
+        <text x="390" y="64" font-size="10.5" fill="var(--fig-ink)">• 1 个 Program 管 1 整块（如 128×128 Tile）</text>
+        <text x="390" y="84" font-size="10.5" fill="var(--fig-ink)">• 编译器自动搞定 Coalescing、SMEM 与流水</text>
+        <text x="390" y="108" font-size="10.5" fill="var(--fig-good)">优势：40 行 Python 拿 85%–95% 性能，迭代快 5×!</text>
+      </svg>
+    </div>
+  </div>
+  <div class="c-pitfall"><b>新人最常搞混：</b>以为学了 Triton 就不用懂 CUDA 硬件。恰恰相反，Triton 的 <code>BLOCK_SIZE</code>、<code>num_warps</code>、<code>num_stages</code> 和 L2 Swizzle 调参，每一项都在直接映射 Ch00–Ch07 的底层硬件机制！</div>
+  <div class="c-foot"><span>对应 LeetGPU：Triton 赛道 · OpenAI Triton 官方教程</span><a href="12-triton-from-zero.html#s-mech">去 Ch12 →</a></div>
+</article>
+
+<!-- ══════════ 23. Nsight Profiling & Register Spill ══════════ -->
+<article class="c-card" id="c-profiling-sol" data-g="p3" data-kw="nsys ncu nsight compute systems sol speed of light register spill cuda graphs">
+  <div class="c-top"><h2>23. Nsight 读图：SOL%、Register Spill 与 CUDA Graphs <span class="en">Profiling &amp; Bottleneck Diagnosis</span></h2><span class="c-badge p3">Phase 3 · Ch13</span></div>
+  <div class="c-step">
+    <span class="c-step-k">① 一句大白话</span>
+    <p class="c-intuition"><code>nsys</code> 是宏观秒表（看 CPU 启动间隙和流并发），<code>ncu</code> 是单 Kernel 显微镜——打开它先盯 <b>Speed-of-Light（Compute% vs Memory%）</b>：俩都低于 65% 说明卡在 <b>Latency / Stall / Register Spill</b>（寄存器塞爆溢到慢速显存里了）。</p>
+  </div>
+  <div class="c-step">
+    <span class="c-step-k">② 一张四象限图 30 秒诊断任何慢 Kernel</span>
+    <div class="c-svg">
+      <svg viewBox="0 0 720 192" role="img" aria-label="Nsight Compute Compute% 与 Memory% 四象限瓶颈诊断图">
+        <rect x="20" y="14" width="330" height="74" rx="7" fill="var(--fig-warn)" fill-opacity="0.14" stroke="var(--fig-warn)"/>
+        <text x="34" y="38" font-size="11.5" fill="var(--fig-warn)" font-weight="600">高 Memory% (≥65%) + 低 Compute%</text>
+        <text x="34" y="59" font-size="10.5" fill="var(--fig-ink)">→ 带宽已吃满！下一步：算子融合 / 降精度 / Tiling</text>
+        <text x="34" y="77" font-size="10.5" fill="var(--fig-muted)">（Elementwise / Softmax 跑到这里就算通关）</text>
+
+        <rect x="370" y="14" width="330" height="74" rx="7" fill="var(--fig-good)" fill-opacity="0.14" stroke="var(--fig-good)"/>
+        <text x="384" y="38" font-size="11.5" fill="var(--fig-good)" font-weight="600">高 Compute% (≥65%) + 高/中 Memory%</text>
+        <text x="384" y="59" font-size="10.5" fill="var(--fig-ink)">→ 接近硬件物理极限！恭喜毕业</text>
+        <text x="384" y="77" font-size="10.5" fill="var(--fig-muted)">（HGEMM / FlashAttention 追求落在这个象限）</text>
+
+        <rect x="20" y="100" width="330" height="78" rx="7" fill="var(--fig-bad)" fill-opacity="0.14" stroke="var(--fig-bad)"/>
+        <text x="34" y="124" font-size="11.5" fill="var(--fig-bad)" font-weight="600">双低（Compute &amp; Memory 都 &lt; 65%）</text>
+        <text x="34" y="145" font-size="10.5" fill="var(--fig-ink)">→ 查 Top Warp Stall！常见元凶：</text>
+        <text x="34" y="164" font-size="10.5" fill="var(--fig-muted)">Occupancy 过低 / Bank Conflict / Register Spill</text>
+
+        <rect x="370" y="100" width="330" height="78" rx="7" fill="var(--fig-c)" fill-opacity="0.14" stroke="var(--fig-c)"/>
+        <text x="384" y="124" font-size="11.5" fill="var(--fig-c)" font-weight="600">先看 nsys 时间线：Kernel 间全是空白</text>
+        <text x="384" y="145" font-size="10.5" fill="var(--fig-ink)">→ 卡在 CPU Launch 发射开销或隐式同步！</text>
+        <text x="384" y="164" font-size="10.5" fill="var(--fig-muted)">上 CUDA Graphs 静态录制重放，一拍连发</text>
+      </svg>
+    </div>
+  </div>
+  <div class="c-pitfall"><b>新人最常搞混：</b>用 <code>nvcc --ptxas-options=-v</code> 编译时，只要看到 <code>spill stores &gt; 0</code> 或 <code>spill loads &gt; 0</code>，说明你的局部变量/数组溢出了寄存器（Local Memory 其实住在 <b>400 周期的 HBM 里!</b>）——数组下标不是编译期常量（忘了写 <code>#pragma unroll</code>）是最常见诱因。</div>
+  <div class="c-foot"><span>工具链：<code>nsys profile</code> &amp; <code>ncu --set full</code></span><a href="13-nsight-profiling.html#s-mech">去 Ch13 →</a></div>
+</article>
+
+</div>
+</main>
+
+<script src="../app/toc.js"></script>
+<script src="../app/tutorial.js"></script>
+<script src="../app/concepts-play.js"></script>
+</body>
+</html>

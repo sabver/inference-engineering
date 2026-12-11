@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ch00 · GPU 为什么这样设计</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../app/tutorial.css">
+</head>
+<body>
+<nav id="site-nav"></nav>
+
+<main class="chapter wrap" data-ch="00">
+
+<header class="ch-head">
+  <p class="ch-kicker">Ch00 · Phase 0 · 硬件心智与性能坐标系</p>
+  <h1>GPU 为什么这样设计：吞吐优先与延迟隐藏</h1>
+  <p class="ch-question">同样写一段数组加法，为什么 CPU 拼命用大缓存降单线程延迟，GPU 却宁愿牺牲单线程速度也要把几万个线程塞满芯片？</p>
+  <div class="ch-targets">
+    <span class="pill mm">主模型：Whole Game · 全局坐标系</span>
+    <span class="pill lg">LeetGPU：环境熟悉 · Simple Inference · Vector Add 初探</span>
+    <span class="pill lc">LeetCUDA：仓库结构与 Benchmark 读法</span>
+    <span class="pill">实验：labs/ch00_device_query.cu</span>
+  </div>
+</header>
+
+<div class="scoreboard">
+  <h3>本章硬件坐标系（本地基准卡：RTX 4070 · Ada Lovelace SM 8.9）</h3>
+  <div class="sb-grid">
+    <div class="sb-cell"><span class="lbl">CUDA Core FP32 算力</span><b>46 SM × 128 × 2 × 2.475 GHz</b> <span class="delta">= 29.15 TF</span></div>
+    <div class="sb-cell"><span class="lbl">Tensor Core FP16（Dense · FP32 累加）</span><b>58.3 TFLOPS</b> <span class="delta">拐点 115.7 ops/B（FP16 累加翻倍 116.6 TF）</span></div>
+    <div class="sb-cell"><span class="lbl">GDDR6X 显存带宽</span><b>504 GB/s</b> <span class="bad">单次访存延迟 ~400 周期</span></div>
+    <div class="sb-cell"><span class="lbl">Vector Add 算术强度</span><b>1 FLOP / 12 Byte = 0.083</b> <span class="bad">绝对 Memory-bound</span></div>
+  </div>
+</div>
+
+<!-- ══ 01 全局现象与坐标系 ══ -->
+<section class="s-scene" id="s-scene" data-eyebrow="01 · 全局坐标系">
+  <h2>为什么你写的第一个 CUDA Kernel 比 CPU 还慢？</h2>
+  <p>在 CUDA 里，你写一份 C++ 函数（称为 <b>Kernel</b>），然后用尖括号语法 <b><code>my_kernel&lt;&lt;&lt;Grid块数, 每块Thread数&gt;&gt;&gt;(...)</code></b> 把它一次性派发给成千上万个线程<strong>同时执行同一份代码</strong>（这种模式叫 <b>SPMD：单程序多数据</b>，每个线程凭自己的编号处理不同的数组元素）。</p>
+  <p>几乎每个刚接触 CUDA 的工程师都会踩进同一个坑：把一段处理 10 万个元素的循环搬到 GPU 上，却只启动了 <code>&lt;&lt;&lt;1, 32&gt;&gt;&gt;</code>（1 个 Block、32 个线程），结果发现比单核 CPU 慢了十几倍。哪怕开足线程，只要数组只有几千个元素，GPU 依然输给 CPU。</p>
+  <p>这不是显卡坏了，而是你把一台<strong>集装箱货轮（GPU）</strong>当成<strong>跑车（CPU）</strong>在开。CPU 的晶体管预算绝大部分花在了“让单条指令流越快结束越好”——超大 L1/L2/L3 缓存、复杂的分支预测器、深度的乱序执行窗口；而 GPU 把这些全部砍掉，把 80% 以上的芯片面积拿去铺设密密麻麻的算术单元和庞大的片上寄存器堆<sup><a class="fn" href="#s-basis">[1]</a></sup>。</p>
+
+  <div class="crux">
+    <span class="k">核心难题（The Crux）</span>
+    <p>GPU 访问一次显存（HBM / GDDR）依然要等 <b>400 多个时钟周期</b>，而且它没有 CPU 那套庞大的乱序执行与超大容量缓存——它是怎么在 400 周期的漫长等待里，把芯片算力喂到接近 100% 的？</p>
+  </div>
+</section>
+
+<!-- ══ 02 硬件与机制 ══ -->
+<section class="s-mech" id="s-mech">
+  <h2>吞吐优先机器的两大支柱：SM 阵列与零开销延迟隐藏</h2>
+  <p>答案只有一个词：<a class="concept" href="F-concepts.html#c-latency-hiding">延迟隐藏（Latency Hiding）</a>。GPU 根本不指望单束线程跑得快；相反，它在每个 <a class="concept" href="F-concepts.html#c-sm-warp">SM（流多处理器）</a> 内部塞进一大块 <b>256 KB 的物理寄存器堆</b>，同时常驻几十束 32 线程的 <b>Warp</b><sup><a class="fn" href="#s-basis">[2]</a></sup>。当 Warp 0 发出显存读取指令开始干等 400 周期时，Warp 调度器在<strong>下一个时钟周期零开销</strong>切到 Warp 1 发射指令，再切 Warp 2、Warp 3……等轮完一圈回到 Warp 0，数据恰好从显存回来了。</p>
+
+  <figure class="fig" id="fig-00-1">
+    <svg viewBox="0 0 720 260" role="img" aria-label="CPU 低延迟芯片面积配比对比 GPU 高吞吐芯片面积配比">
+      <!-- CPU 侧 -->
+      <rect x="20" y="20" width="315" height="218" rx="10" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1.5"/>
+      <text x="177" y="45" text-anchor="middle" font-size="13" fill="var(--fig-ink)" font-weight="600">CPU：低延迟优先（少量强核心）</text>
+      <rect x="38" y="60" width="132" height="58" rx="6" fill="var(--fig-warn)" opacity="0.24" stroke="var(--fig-warn)" stroke-width="1.2"/>
+      <text x="104" y="85" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)">复杂控制逻辑</text>
+      <text x="104" y="103" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">分支预测 / 乱序执行</text>
+
+      <rect x="182" y="60" width="135" height="58" rx="6" fill="var(--fig-a)" opacity="0.22" stroke="var(--fig-a)" stroke-width="1.2"/>
+      <text x="249" y="85" text-anchor="middle" font-size="11.5" fill="var(--fig-ink)">少量重型 ALU</text>
+      <text x="249" y="103" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">单线程 IPC 极高</text>
+
+      <rect x="38" y="130" width="279" height="88" rx="6" fill="var(--fig-c)" opacity="0.2" stroke="var(--fig-c)" stroke-width="1.2"/>
+      <text x="177" y="168" text-anchor="middle" font-size="12.5" fill="var(--fig-c)" font-weight="600">超大 L1 / L2 / L3 缓存</text>
+      <text x="177" y="190" text-anchor="middle" font-size="11" fill="var(--fig-muted)">用海量面积挡住内存访问延迟</text>
+
+      <!-- GPU 侧 -->
+      <rect x="365" y="20" width="335" height="218" rx="10" fill="var(--fig-surface)" stroke="var(--fig-a)" stroke-width="1.8"/>
+      <text x="532" y="45" text-anchor="middle" font-size="13" fill="var(--fig-a)" font-weight="600">GPU：高吞吐优先（几十–上百个 SM）</text>
+
+      <!-- 4 行 SM 阵列 -->
+      <g>
+        <rect x="382" y="58" width="56" height="24" rx="4" fill="var(--fig-warn)" opacity="0.28"/><text x="410" y="74" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">调度</text>
+        <rect x="444" y="58" width="238" height="24" rx="4" fill="var(--fig-a)" opacity="0.32" stroke="var(--fig-a)"/><text x="563" y="74" text-anchor="middle" font-size="11" fill="var(--fig-ink)">大量 CUDA Core + Tensor Core</text>
+
+        <rect x="382" y="88" width="56" height="24" rx="4" fill="var(--fig-warn)" opacity="0.28"/><text x="410" y="104" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">调度</text>
+        <rect x="444" y="88" width="238" height="24" rx="4" fill="var(--fig-a)" opacity="0.32" stroke="var(--fig-a)"/><text x="563" y="104" text-anchor="middle" font-size="11" fill="var(--fig-ink)">大量 CUDA Core + Tensor Core</text>
+
+        <rect x="382" y="118" width="56" height="24" rx="4" fill="var(--fig-warn)" opacity="0.28"/><text x="410" y="134" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">调度</text>
+        <rect x="444" y="118" width="238" height="24" rx="4" fill="var(--fig-a)" opacity="0.32" stroke="var(--fig-a)"/><text x="563" y="134" text-anchor="middle" font-size="11" fill="var(--fig-ink)">大量 CUDA Core + Tensor Core</text>
+      </g>
+
+      <rect x="382" y="152" width="300" height="32" rx="5" fill="var(--fig-c)" opacity="0.24" stroke="var(--fig-c)"/>
+      <text x="532" y="172" text-anchor="middle" font-size="11" fill="var(--fig-ink)">每 SM 256 KB 寄存器堆 + 128 KB SMEM/L1</text>
+
+      <rect x="382" y="192" width="300" height="30" rx="5" fill="var(--fig-b)" opacity="0.22" stroke="var(--fig-b)"/>
+      <text x="532" y="211" text-anchor="middle" font-size="11" fill="var(--fig-ink)">GDDR6X 504 GB/s · HBM3 3.35 TB/s</text>
+    </svg>
+    <figcaption>
+      <b>图 0-1</b> CPU 与 GPU 晶体管面积分配的根本差异
+      <span class="fig-read">这张图在说：GPU 舍弃了让单线程变快的重型控制逻辑，换来海量的计算单元与超大寄存器堆，专门用来靠“海量并发线程切换”隐藏显存延迟。</span>
+    </figcaption>
+  </figure>
+
+  <p>下面亲手拖动滑块，体会为什么一个 SM 上只驻留 1–2 个 Warp 时发射槽全是空泡，而只要驻留足够的就绪 Warp，显存的 400 周期延迟就会被完全“藏”在计算背后：</p>
+
+  <div data-widget="W1"></div>
+
+  <p>记住 GPU 的<strong>四级存储金字塔</strong>——本书后面 13 章的所有优化技巧（向量化、共享内存分块、寄存器分块、Warp Shuffle、FlashAttention）本质上都在干同一件事：<b>把数据尽可能留在金字塔上三层，少碰最底下那层 HBM/GDDR</b><sup><a class="fn" href="#s-basis">[3]</a></sup>：</p>
+
+  <figure class="fig" id="fig-00-2">
+    <svg viewBox="0 0 720 250" role="img" aria-label="GPU 四级存储金字塔：寄存器、共享内存、L2 缓存与全局显存的延迟与容量">
+      <rect x="30" y="24" width="150" height="38" rx="6" fill="var(--fig-good)" opacity="0.34" stroke="var(--fig-good)" stroke-width="1.5"/>
+      <text x="105" y="48" text-anchor="middle" font-size="12" fill="var(--fig-ink)" font-weight="600">寄存器 Register</text>
+      <text x="200" y="40" font-size="11.5" fill="var(--fig-ink)">每 SM 恒定 256 KB（65,536 个 32-bit 寄存器）</text>
+      <text x="200" y="57" font-size="11" fill="var(--fig-good)">延迟 ~1 周期 · 线程私有 · Ch06 寄存器分块主战场</text>
+
+      <rect x="30" y="76" width="230" height="38" rx="6" fill="var(--fig-a)" opacity="0.28" stroke="var(--fig-a)" stroke-width="1.5"/>
+      <text x="145" y="100" text-anchor="middle" font-size="12" fill="var(--fig-ink)" font-weight="600">Shared Memory / L1</text>
+      <text x="280" y="92" font-size="11.5" fill="var(--fig-ink)">每 SM 128 KB (4070) / 256 KB (H100)</text>
+      <text x="280" y="109" font-size="11" fill="var(--fig-a)">延迟 ~25 周期 · Block 内共享 · Ch02 防 Bank 冲突</text>
+
+      <rect x="30" y="128" width="320" height="38" rx="6" fill="var(--fig-c)" opacity="0.22" stroke="var(--fig-c)" stroke-width="1.5"/>
+      <text x="190" y="152" text-anchor="middle" font-size="12" fill="var(--fig-ink)" font-weight="600">L2 缓存（整卡所有 SM 共享）</text>
+      <text x="368" y="144" font-size="11.5" fill="var(--fig-ink)">36 MB (4070) / 50 MB (H100)</text>
+      <text x="368" y="161" font-size="11" fill="var(--fig-c)">延迟 ~200 周期 · 硬件自动 · Ch07 L2 Swizzle 目标</text>
+
+      <rect x="30" y="180" width="520" height="38" rx="6" fill="var(--fig-b)" opacity="0.22" stroke="var(--fig-b)" stroke-width="1.5"/>
+      <text x="290" y="204" text-anchor="middle" font-size="12" fill="var(--fig-ink)" font-weight="600">全局显存 HBM / GDDR（12 GB @ 504 GB/s · H100 80 GB @ 3.35 TB/s）</text>
+      <text x="565" y="204" font-size="11.5" fill="var(--fig-b)" font-weight="600">~400+ 周期</text>
+
+      <text x="30" y="238" font-size="11.5" fill="var(--fig-muted)">记住比例尺：每少访问 1 次 HBM、多在寄存器或共享内存复用 1 次，延迟直接省下 15×–400×。</text>
+    </svg>
+    <figcaption>
+      <b>图 0-2</b> GPU 四级存储金字塔与延迟阶梯
+      <span class="fig-read">这张图在说：CUDA 优化不是玄学，全部围绕如何把热数据从 400 周期的显存搬上 ~25 周期的共享内存与 ~1 周期的寄存器。</span>
+    </figcaption>
+  </figure>
+</section>
+
+<!-- ══ 03 Roofline 定量速算 ══ -->
+<section class="s-quant" id="s-quant" data-eyebrow="03 · Roofline 定量速算与硬件查验">
+  <h2>先算后写：用 Roofline 一眼判死刑——你的算子卡带宽还是卡算力？</h2>
+  <p>拿到任何一道 LeetGPU 题目，动笔写第一行代码前先花 15 秒算两个数：<a class="concept" href="F-concepts.html#c-roofline-ai"><b>硬件拐点（Ridge Point）</b>和<b>算子算术强度（Arithmetic Intensity）</b></a><sup><a class="fn" href="#s-basis">[4]</a></sup>。</p>
+
+  <div class="calc">
+    0) 算力公式里的「× 2」从哪来？1 个 CUDA Core 每周期执行 1 条 <b>FMA（乘加融合 <code>a*b + c</code>）= 2 FLOPs</b>，故 46 SM × 128 Core × 2 × 2.475 GHz = <b>29.15 TFLOPS</b> <span class="mk mk-calc">[算]</span><br>
+    1) RTX 4070 硬件拐点（FP32 CUDA Core） = 29,150 GFLOP/s ÷ 504 GB/s ≈ <b>57.8 FLOP / Byte</b> <span class="mk mk-calc">[算]</span><br>
+    2) RTX 4070 硬件拐点（FP16 Tensor Core · FP32 累加）= 58,300 GFLOP/s ÷ 504 GB/s ≈ <b>115.7 FLOP / Byte</b>（消费级 GeForce 对 FP32 累加做了半速限流；若换 FP16 累加则峰值翻倍至 116.6 TF，拐点 231.3） <span class="mk mk-calc">[算]</span><br>
+    3) Vector Addition（<code>C[i] = A[i] + B[i]</code>，FP32）：<br>
+       每个元素：读 A (4B) + 读 B (4B) + 写 C (4B) = <b>12 Bytes</b>，计算 = <b>1 FLOP</b><br>
+       算术强度 = 1 ÷ 12 = <b>0.083 FLOP / Byte</b> ≪ 57.8 → <b>彻底的 Memory-bound！</b> <span class="mk mk-calc">[算]</span><br>
+    4) 理论最快极限（N = 16,777,216，即 16M 个 float）：<br>
+       总搬运量 = 16.78M × 12 B = <b>201.3 MB</b>　→　理论下限时间 = 201.3 MB ÷ 504 GB/s ≈ <b>0.40 ms</b> <span class="mk mk-calc">[算]</span>
+  </div>
+
+  <details class="self-check">
+    <summary>30 秒手算自测：FP32 线性缩放 Y[i] = a * X[i] + b（a, b 是标量常量）的算术强度是多少？卡带宽还是卡算力？</summary>
+    <div class="sc-body">
+      <p>每个元素：算 1 次乘 + 1 次加 = <b>2 FLOPs</b>；显存搬运只需读 <code>X[i]</code> (4 B) + 写 <code>Y[i]</code> (4 B) = <b>8 Bytes</b>（标量 <code>a, b</code> 走寄存器常量）。</p>
+      <p>算术强度 = <code>2 ÷ 8 = <b>0.25 FLOP / Byte</b></code>，远小于 RTX 4070 的拐点 57.8 → <b>绝对 Memory-bound！</b>优化重点只应在合并访存和 <code>float4</code> 向量化。</p>
+    </div>
+  </details>
+
+  <p>这条公式立刻告诉你一条写算子的铁律：对 <b>Vector Add / ReLU / Softmax / RMSNorm / Transpose</b> 这类算术强度 &lt; 1 的算子，花心思省掉几条加法指令毫无意义，你的唯一目标就是<b>把有效显存带宽压榨到 504 GB/s 的 85%–92%</b>；只有到了 <b>GEMM（矩阵乘）</b> 和 <b>FlashAttention</b>，算术强度才能突破拐点进入 Compute-bound，此时才轮到 Tensor Core 与指令流水发威。</p>
+
+  <p>下面是每个 CUDA 工程师必写的“第 0 号程序”：直接向驱动程序查询你机器上真实 GPU 的硬件参数，算出它的峰值显存带宽与每 SM 线程上限（完整可编译版见 <code>labs/ch00_device_query.cu</code>）：</p>
+
+  <div class="code-file">cuda-tutorial/labs/ch00_device_query.cu（核心片段）</div>
+  <pre><code class="lang-cuda">#include &lt;cuda_runtime.h&gt;
+#include &lt;cstdio&gt;
+
+int main() {
+    cudaDeviceProp p{};
+    cudaGetDeviceProperties(&amp;p, 0);
+
+    // 显存带宽 (GB/s) = 显存等效频率(kHz) * 2(DDR) * 位宽(bits) / 8 / 1e6
+    // 注：CUDA 13 起 memoryClockRate 已从 cudaDeviceProp 移除，需改用 cudaDeviceGetAttribute
+    int memClockKHz = 0;
+<span class="code-add">    cudaDeviceGetAttribute(&amp;memClockKHz, cudaDevAttrMemoryClockRate, 0);</span>
+<span class="code-add">    double bw_gbs = 2.0 * memClockKHz * (p.memoryBusWidth / 8.0) / 1e6;</span>
+
+    std::printf("GPU: %s (SM %d.%d)\n", p.name, p.major, p.minor);
+    std::printf("SM 数量: %d | 每 SM 最大线程: %d | 每 SM 最大 Block: %d\n",
+                p.multiProcessorCount, p.maxThreadsPerMultiProcessor,
+                p.maxBlocksPerMultiProcessor);
+    std::printf("每 SM 寄存器: %d (%.0f KB) | 每 SM 最大共享内存: %.0f KB\n",
+                p.regsPerMultiprocessor, p.regsPerMultiprocessor * 4.0 / 1024.0,
+                p.sharedMemPerMultiprocessor / 1024.0);
+    std::printf("显存总容量: %.2f GB | 理论显存带宽: %.1f GB/s\n",
+                p.totalGlobalMem / (1024.0 * 1024.0 * 1024.0), bw_gbs);
+    return 0;
+}</code></pre>
+</section>
+
+<!-- ══ 04 权衡与失效边界 ══ -->
+<section class="s-limits" id="s-limits">
+  <h2>GPU 优化的三堵墙与失效边界</h2>
+  <p>Horace He 在 <em>Making Deep Learning Go Brrrr</em> 中把 GPU 性能瓶颈总结为三堵墙：<b>Compute（算力墙）</b>、<b>Memory（带宽墙）</b> 和 <b>Overhead（启动开销墙）</b><sup><a class="fn" href="#s-basis">[5]</a></sup>。很多初学者死活调不快，是因为撞在第三堵墙上却以为自己在撞前两堵：</p>
+
+  <figure class="fig" id="fig-00-3">
+    <svg viewBox="0 0 720 236" role="img" aria-label="随着张量规模与算术强度变化，GPU 瓶颈从启动开销墙过渡到带宽墙与算力墙">
+      <!-- 坐标轴 -->
+      <line x1="64" y1="190" x2="684" y2="190" stroke="var(--fig-ink)" stroke-width="1.5"/>
+      <line x1="64" y1="24" x2="64" y2="190" stroke="var(--fig-ink)" stroke-width="1.5"/>
+      <text x="374" y="220" text-anchor="middle" font-size="11" fill="var(--fig-muted)">算术强度 FLOP/Byte（注：①区受极小张量 Launch 开销主导，并非纯横轴函数）</text>
+      <text x="24" y="108" text-anchor="middle" font-size="11.5" fill="var(--fig-muted)" transform="rotate(-90 24 108)">有效吞吐 (TFLOPS)</text>
+
+      <!-- 三块区域 -->
+      <rect x="65" y="30" width="160" height="159" fill="var(--fig-bad)" opacity="0.09"/>
+      <text x="145" y="50" text-anchor="middle" font-size="11.5" fill="var(--fig-bad)" font-weight="600">① 启动开销主导区</text>
+      <text x="145" y="68" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">Launch ~5–10 μs</text>
+      <text x="145" y="84" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">小张量跑不满 SM</text>
+
+      <rect x="225" y="30" width="235" height="159" fill="var(--fig-warn)" opacity="0.09"/>
+      <text x="342" y="50" text-anchor="middle" font-size="11.5" fill="var(--fig-warn)" font-weight="600">② 显存带宽受限区</text>
+      <text x="342" y="68" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">Elementwise / Softmax</text>
+      <text x="342" y="84" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">Transpose / Reduce</text>
+
+      <rect x="460" y="30" width="224" height="159" fill="var(--fig-good)" opacity="0.09"/>
+      <text x="572" y="50" text-anchor="middle" font-size="11.5" fill="var(--fig-good)" font-weight="600">③ 算力受限区</text>
+      <text x="572" y="68" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">大尺寸 GEMM / FlashAttn</text>
+      <text x="572" y="84" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">Tensor Core 火力全开</text>
+
+      <!-- 屋顶线（避开顶部三区说明文字，零压字） -->
+      <polyline points="65,184 225,176 460,104 676,104" fill="none" stroke="var(--fig-a)" stroke-width="2.6"/>
+      <circle cx="460" cy="104" r="5" fill="var(--fig-a)"/>
+      <text x="480" y="130" text-anchor="start" font-size="11" fill="var(--fig-a)" font-weight="600">拐点 Ridge Point</text>
+    </svg>
+    <figcaption>
+      <b>图 0-3</b> GPU 三堵墙与屋顶线（Roofline）分区
+      <span class="fig-read">这张图在说：不同区域要用完全不同的武器——①区靠算子融合和 CUDA Graphs 消启动开销，②区靠合并访存与 <code>float4</code> 榨干带宽，③区靠分块与 Tensor Core 吃满算力。</span>
+    </figcaption>
+  </figure>
+
+  <ul>
+    <li><b>失效边界 1 · 数据规模太小</b>：发射一次 CUDA Kernel 的 CPU 侧固定开销通常在 5–10 μs 量级 <span class="mk mk-judge">[判断]</span>。如果你的计算本身只要 1 μs（比如 4096 个 float 加法），优化 Kernel 内部毫无用处——必须做<strong>算子融合（Kernel Fusion）</strong>或 <a class="concept" href="F-concepts.html#c-profiling-sol"><strong>CUDA Graphs</strong></a>。</li>
+    <li><b>失效边界 2 · 忽略 PCIe 搬运成本</b>：PCIe 4.0 ×16 带宽仅约 25–32 GB/s，不到 RTX 4070 显存带宽（504 GB/s）的 1/16。如果每算一步就把结果 <code>cudaMemcpy</code> 回 CPU，GPU 永远比 CPU 慢。</li>
+    <li><b>失效边界 3 · 盲目追求 100% Occupancy</b>：Occupancy 只要高到能填满指令发射空泡就够了（通常 40%–60% 即可打满带宽）；为了凑 100% 硬减寄存器，反而会触发 Local Memory 寄存器溢出，速度腰斩。</li>
+  </ul>
+</section>
+
+<!-- ══ 05 实战：LeetGPU / LeetCUDA / 本地验证 ══ -->
+<section class="s-lab" id="s-lab">
+  <h2>双轨实战：跑通第一个环境与硬件核查</h2>
+  <div class="lab-meta">
+    <span class="plat">轨 1：LeetGPU 浏览器（零配置）</span>
+    <span class="plat">轨 2：本地 RTX 4070 / Colab</span>
+    <span>预估耗时：15 分钟</span>
+  </div>
+
+  <div class="track lg-track">
+    <h3>LeetGPU 起步任务 <em>Easy · 熟悉评测框架</em></h3>
+    <ol>
+      <li>先按 <a href="E-env-setup.html">附录 E · 环境指南</a> 打开 <a href="https://leetgpu.com/challenges" target="_blank" rel="noopener">LeetGPU 题库</a>，试做 <b>Simple Inference</b> 和 <a href="https://leetgpu.com/challenges/vector-addition" target="_blank" rel="noopener"><b>Vector Addition</b></a>（朴素版即可，Ch01 会带你把它拉到 90% 硬件带宽上限）。</li>
+      <li>观察 LeetGPU 的默认编辑器骨架：输入/输出指针已在显存中，你的 <code>solve()</code> 只需算好 <code>grid</code>/<code>block</code> 并呼叫 <code>&lt;&lt;&lt;grid, block&gt;&gt;&gt;</code> 与 <code>cudaDeviceSynchronize()</code>。</li>
+    </ol>
+  </div>
+
+  <div class="track lc-track">
+    <h3>LeetCUDA 仓库导览 <em>建立源码地图</em></h3>
+    <p>打开 <a href="C-leetcuda-guide.html">附录 C · LeetCUDA 导读与命名黑话词典</a>，快速记住 <code>FLOAT4</code>、<code>div_ceil</code> 与 <code>kernels/</code> 四阶段目录顺序。不需要今天克隆整个仓库，先看懂它的 <code>.cu + .py (PyTorch load JIT)</code> 结构。</p>
+  </div>
+
+  <div class="verify">
+    <b>本章验证点（有本地 <code>nvcc</code> 或 Colab 时执行）：</b>编译运行 <a href="../labs/ch00_device_query.cu">labs/ch00_device_query.cu</a>：
+    <pre><code class="lang-bash">nvcc -O3 -arch=sm_89 cuda-tutorial/labs/ch00_device_query.cu -o ch00_device_query
+./ch00_device_query</code></pre>
+    核对两件事：① 程序打印的 <code>理论显存带宽</code> 是否接近你的显卡标称值（RTX 4070 ≈ 504 GB/s）；② <code>每 SM 寄存器</code> 是否为 <b>65,536（256 KB）</b>。记住这个 256 KB——从 Ch01 到 Ch13 算 Occupancy 全靠它。
+  </div>
+</section>
+
+<!-- ══ 折叠考据抽屉 ══ -->
+<details class="ref-drawer">
+  <summary>展开本章参考资料与依据核查（5 份一手源 · 1 处 [判断]）</summary>
+  <div class="ref-inner">
+    <section class="s-basis" id="s-basis">
+      <ul>
+        <li>[1] Modal GPU Glossary 词条直达：<a href="https://modal.com/gpu-glossary/device-hardware/streaming-multiprocessor" target="_blank" rel="noopener">Streaming Multiprocessor (SM)</a> · <a href="https://modal.com/gpu-glossary/device-software/warp" target="_blank" rel="noopener">Warp</a> · <a href="https://modal.com/gpu-glossary/perf/occupancy" target="_blank" rel="noopener">Occupancy</a>。</li>
+        <li>[2] NVIDIA 官方文档：<a href="https://docs.nvidia.com/cuda/cuda-programming-guide/1-introduction-to-cuda.html" target="_blank" rel="noopener">CUDA Programming Guide (13.5) · Part 1: Introduction to CUDA</a> &amp; <a href="https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#occupancy" target="_blank" rel="noopener">Best Practices Guide · Occupancy</a>。</li>
+        <li>[3] Google DeepMind Scaling Book：<a href="https://jax-ml.github.io/scaling-book/gpus/" target="_blank" rel="noopener">Part 2: GPUs（在线排版版）</a> · <a href="../../books/web-books/scaling-book/gpus.md">本地 Markdown 副本</a> —— SM 内部与存储金字塔数字。</li>
+        <li>[4] Google DeepMind Scaling Book：<a href="https://jax-ml.github.io/scaling-book/roofline/" target="_blank" rel="noopener">Part 1: All About Rooflines（在线排版版）</a> · <a href="../../books/web-books/scaling-book/roofline.md">本地 Markdown 副本</a> —— 算术强度与拐点推导。</li>
+        <li>[5] <a href="https://horace.io/brrr_intro.html" target="_blank" rel="noopener">Horace He · Making Deep Learning Go Brrrr From First Principles</a> —— Compute / Memory / Overhead 三堵墙分类。</li>
+      </ul>
+      <p class="basis-note">本章有 <b>1</b> 处 <code>[判断]</code>（Kernel 启动开销典型量级 5–10 μs），已于正文标出。</p>
+    </section>
+  </div>
+</details>
+
+<div class="ch-next">
+  <h2>下一章预告 · Ch01：SIMT 执行模型、线程索引与合并访存</h2>
+  <p>看懂了为什么 GPU 需要海量线程，下一章我们直接动手写代码——用 3 个渐进 Diff 把朴素 Kernel 的带宽从 13% 拉到 88%+，一口气横扫 LeetGPU 10 道 Easy 题并看懂 LeetCUDA 的 <code>kernels/elementwise/</code>。</p>
+</div>
+
+</main>
+<script src="../app/toc.js"></script>
+<script src="../app/widgets/w1.js"></script>
+<script src="../app/tutorial.js"></script>
+<script src="../app/code-hl.js"></script>
+</body>
+</html>

@@ -1,0 +1,321 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ch10 · 从 Softmax Attention 到手写 FlashAttention</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../app/tutorial.css">
+</head>
+<body>
+<nav id="site-nav"></nav>
+
+<main class="chapter wrap" data-ch="10">
+
+<header class="ch-head">
+  <p class="ch-kicker">Ch10 · Phase 3 · 3Blue1Brown 直觉推导 + 活代码融合：攻克 LeetGPU Hard MHSA &amp; 读穿 LeetCUDA flash-attn/</p>
+  <h1>从 Softmax Attention 到手写 FlashAttention</h1>
+  <p class="ch-question">标准 Attention 只要调两次 GEMM 和一次 Softmax 就能写完——为什么它一碰到 4K/32K 长上下文就直接爆显存、掉带宽？怎样把 Ch05 的 Online Softmax 与 Phase 2 的分块矩阵乘熔进同一个片上循环，让 <i>N</i>×<i>N</i> 分数矩阵在显存里从未存在过？</p>
+  <div class="ch-targets">
+    <span class="pill mm">主模型：3Blue1Brown（Concrete → Visual → Formal）+ 融合演进</span>
+    <span class="pill lg">LeetGPU：Softmax Attention · Hard MHSA</span>
+    <span class="pill lc">LeetCUDA：kernels/flash-attn/</span>
+    <span class="pill">实验：labs/ch10_flashattention_minimal.cu</span>
+  </div>
+</header>
+
+<div class="scoreboard">
+  <h3>Attention 显存流量与演进记分牌 · <i>N</i> = 4096, <i>H</i> = 32, <i>d</i> = 128, FP16</h3>
+  <div class="sb-grid">
+    <div class="sb-cell"><span class="lbl">v0 · 标准三段 Attention</span><b>~2.0 GB 临时显存 · ~4.2 GB 读写</b> <span class="bad">O(N²) 显存读写彻底窒息!</span></div>
+    <div class="sb-cell"><span class="lbl">v1 · FlashAttention-1 (Outer-KV)</span><b>0 B 中间 N×N 落地</b> <span class="delta">消除 O(N²)，但反复读写 O</span></div>
+    <div class="sb-cell"><span class="lbl">v2 · FlashAttention-2 (Split-Q)</span><b>O(Nd) 显存 · Θ(N²d²/M) 流量</b> <span class="delta">0 中间 N×N · O 驻寄存器提速 2×!</span></div>
+    <div class="sb-cell"><span class="lbl">v3 · FlashAttention-3 (Hopper)</span><b>TMA + WGMMA + FP8 重叠</b> <span class="delta">隐藏 exp2 延迟 · 75% H100 峰值</span></div>
+  </div>
+</div>
+
+<!-- ══ 01 起点：具体算账，看标准 Attention 的 O(N²) 显存黑洞 ══ -->
+<section class="s-scene" id="s-scene" data-eyebrow="01 · 起点：为什么标准 Attention 慢成蜗牛？">
+  <h2>先算一笔具体账：128 MB 的输入输出，竟生造了 2 GB 临时显存与 4.2 GB 读写流量！</h2>
+  <p>拿一个极普通的 Llama-8B Prefill 场景来手算：序列长度 <b><i>N</i> = 4,096</b>，头数 <b><i>H</i> = 32</b>，单头维度 <b><i>d</i> = 128</b>，FP16（2 字节）。输入 <i>Q, K, V</i> 加输出 <i>O</i> 四张大矩阵加起来一共才 <code>4 × 32 × 4096 × 128 × 2 B = 128 MB</code>。</p>
+  <p>可如果你按教科书公式 <code>O = softmax(QKᵀ / √d) · V</code> 分三步调用三个独立 Kernel，每一头都会在 HBM 里生造出两张巨大的 <code>4096 × 4096</code> 中间矩阵 <b><i>S</i></b> 和 <b><i>P</i></b>：单张占 <code>32 × 4096 × 4096 × 2 B = 1,024 MB</code>（<b>峰值中间显存 ~2.0 GB</b>）！GEMM1 写 <i>S</i>（1 GB）、Softmax 读 <i>S</i> 写 <i>P</i>（2 GB）、GEMM2 读 <i>P</i>（1 GB），连同输入输出共产生 <b>~4.2 GB 显存读写流量</b>（是真实输入输出的 33 倍！）；如果上下文拉到 32K，单层中间矩阵直接飙到 <b>64 GB 当场 OOM</b><sup><a class="fn" href="#s-basis">[1]</a></sup>。</p>
+
+  <figure class="fig" id="fig-10-1">
+    <svg viewBox="0 0 720 176" role="img" aria-label="标准三段注意力把巨大的 N×N 矩阵 S 和 P 反复写回 HBM 对比 FlashAttention 在片上 SRAM 一次性融合计算">
+      <rect x="18" y="14" width="684" height="66" rx="8" fill="var(--fig-bad)" opacity="0.09" stroke="var(--fig-bad)" stroke-width="1.3"/>
+      <text x="34" y="34" font-size="11.5" fill="var(--fig-bad)" font-weight="600">标准三段 Attention：三次往返慢速 HBM，生造巨大的 N×N 中间矩阵 S 与 P！</text>
+      <rect x="34" y="44" width="84" height="24" rx="4" fill="var(--fig-a)" opacity="0.24"/><text x="76" y="60" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">GEMM 1</text>
+      <text x="150" y="60" text-anchor="middle" font-size="10.5" fill="var(--fig-bad)">写 HBM →</text>
+      <rect x="184" y="44" width="110" height="24" rx="4" fill="var(--fig-bad)" opacity="0.3" stroke="var(--fig-bad)"/><text x="239" y="60" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">S [N×N] 1 GB!</text>
+      <text x="329" y="60" text-anchor="middle" font-size="10.5" fill="var(--fig-bad)">→ Softmax →</text>
+      <rect x="364" y="44" width="110" height="24" rx="4" fill="var(--fig-bad)" opacity="0.3" stroke="var(--fig-bad)"/><text x="419" y="60" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">P [N×N] 1 GB!</text>
+      <text x="506" y="60" text-anchor="middle" font-size="10.5" fill="var(--fig-bad)">读 HBM →</text>
+      <rect x="540" y="44" width="84" height="24" rx="4" fill="var(--fig-a)" opacity="0.24"/><text x="582" y="60" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">GEMM 2</text>
+      <text x="664" y="60" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">→ O</text>
+
+      <rect x="18" y="94" width="684" height="68" rx="8" fill="var(--fig-good)" opacity="0.1" stroke="var(--fig-good)" stroke-width="1.5"/>
+      <text x="34" y="114" font-size="11.5" fill="var(--fig-good)" font-weight="600">FlashAttention（片上融合）：S 与 P 切成 64×64 小块留在 SRAM/寄存器，用完即焚！</text>
+      <rect x="34" y="124" width="112" height="26" rx="4" fill="var(--fig-b)" opacity="0.26"/><text x="90" y="141" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">读 Q, K, V 块</text>
+      <line x1="150" y1="137" x2="178" y2="137" stroke="var(--fig-good)" stroke-width="2"/>
+      <rect x="182" y="122" width="356" height="30" rx="5" fill="var(--fig-good)" opacity="0.28" stroke="var(--fig-good)"/>
+      <text x="360" y="141" text-anchor="middle" font-size="11" fill="var(--fig-ink)" font-weight="600">单个 Fused Kernel：QKᵀ → Online Softmax → ×V（全在片上!）</text>
+      <line x1="542" y1="137" x2="570" y2="137" stroke="var(--fig-good)" stroke-width="2"/>
+      <rect x="574" y="124" width="112" height="26" rx="4" fill="var(--fig-good)" opacity="0.34"/><text x="630" y="141" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)" font-weight="600">仅写回 O 1 次!</text>
+    </svg>
+    <figcaption>
+      <b>图 10-1</b> 标准三段 Attention 的 HBM 显存黑洞 vs FlashAttention 片上 SRAM 融合
+      <span class="fig-read">这张图在说：<a class="concept" href="F-concepts.html#c-flashattention">FlashAttention</a> 不是近似算法，它用与标准版<strong>完全相同的总 FLOPs</strong>，把<b>额外显存占用</b>从 <i>O</i>(<i>N</i>²) 降到 <b><i>O</i>(<i>Nd</i>)</b>（0 中间 <i>S</i>/<i>P</i> 缓存），并把总 <b>HBM IO 流量复杂度</b>压缩到 <b>Θ(<i>N</i>²<i>d</i>² / <i>M</i>)</b>（<i>M</i> 为片上 SRAM 容量——SRAM 越大，<i>K/V</i> 重读次数越少，实测相比朴素版直省 8×–16× 显存流量！）。</span>
+    </figcaption>
+  </figure>
+
+  <div class="crux">
+    <span class="k">核心难题（The Crux）</span>
+    <p>把 Softmax 切块算并不难（Ch05 的 Online Softmax 已经解决）——难的是 <b>Softmax 后面紧跟着第二次矩阵乘 <code>P · V</code></b>！当你还没看到后面所有 <i>K</i> 块、不知道整行真正最大值 <i>m</i> 和总分母 <i>l</i> 时，凭什么敢提前把前一块的 <code>P₀ · V₀</code> 累加进输出 <i>O</i>，而且事后不用回头重算？</p>
+  </div>
+</section>
+
+<!-- ══ 02 机制：2-Token 恒等证明 + W9 步进推演 + FA-1 vs FA-2 循环反转 ══ -->
+<section class="s-mech" id="s-mech" data-eyebrow="02 · 数学证明与直觉：Online 输出缩放与 FA-2 双重提速">
+  <h2>4 行代数证明：把 Ch05 的 <code>α = e^(m_old − m_new)</code> 同步乘给 <code>O_acc</code>！</h2>
+  <p>拿最极简的 <b>2 个 Token（分数 <i>s</i><sub>0</sub>, <i>s</i><sub>1</sub>，值 <i>v</i><sub>0</sub>, <i>v</i><sub>1</sub>）</b> 亲手展一次等式，从此彻底信服它 100% 精确无近似：</p>
+
+  <div class="calc">
+    · 看完第 0 个 Token：<code>m₀ = s₀</code>，<code>l₀ = e^(s₀−m₀)</code>，未归一化分子 <code>O₀ = e^(s₀−m₀) · v₀</code>。<br>
+    · 第 1 个 Token 来了，新高 <code>m₁ = max(m₀, s₁)</code>，修正因子 <b><code>α = e^(m₀ − m₁)</code></b>：<br>
+      新分母：<code>l₁ = α · l₀ + e^(s₁−m₁) = e^(m₀−m₁)·e^(s₀−m₀) + e^(s₁−m₁) = <b>e^(s₀−m₁) + e^(s₁−m₁)</b></code><br>
+      新分子：<code>O₁ = α · O₀ + e^(s₁−m₁)·v₁ = <b>e^(s₀−m₁)·v₀ + e^(s₁−m₁)·v₁</b></code><br>
+    · 循环彻底结束后仅除 1 次分母：<code>O₁ / l₁</code> → <b>与一次性知道 <i>m</i><sub>1</sub> 后重算的标准 Attention 一字不差！</b> <span class="mk mk-calc">[算]</span>
+  </div>
+
+  <p>亲手点下面的 <b>W9 步进推演器</b>，盯着最后一步 <code>O / l</code> 的 5 位小数核对——它和标准 3-Pass Attention 误差精确为 <b>0</b>：</p>
+
+  <div data-widget="W9"></div>
+
+  <details class="self-check">
+    <summary>30 秒自测：如果第 2 块的最大分数 m_blk = 2.2 小于之前见过的 m_old = 3.0，修正因子 α 等于多少？旧 O_acc 要变吗？</summary>
+    <div class="sc-body">
+      <p>新最大值 <code>m_new = max(3.0, 2.2) = <b>3.0</b></code>，所以 <code>α = exp(3.0 − 3.0) = exp(0) = <b>1.0</b></code>！</p>
+      <p>旧分母 <code>l</code> 和旧分子 <code>O_acc</code> 原封不动，直接加上新块的 <code>exp(s − 3.0) · v</code> 即可！去 W9 点「块 j=2」立刻验证！</p>
+    </div>
+  </details>
+
+  <h3 style="font-size:1.16rem;margin:1.7rem 0 .65rem">为什么 FlashAttention-2 比 FlashAttention-1 凭空快了整整 2 倍？</h3>
+  <p>论文作者 Tri Dao 在 <a href="../../papers/02-attention-kernels/flashattention-2.pdf">FlashAttention-2</a><sup><a class="fn" href="#s-basis">[1]</a></sup> 里只改了两个结构决策，就把 GPU 算力利用率从 30%–40% 直接拉到 70%+：</p>
+
+  <figure class="fig" id="fig-10-2">
+    <svg viewBox="0 0 720 184" role="img" aria-label="FlashAttention-1 外循环遍历 KV 且 Warp 切 K 导致反复读写 O 对比 FlashAttention-2 外循环并行 Q 且 Warp 切 Q 零通信">
+      <rect x="18" y="16" width="328" height="152" rx="8" fill="var(--fig-bad)" opacity="0.09" stroke="var(--fig-bad)" stroke-width="1.4"/>
+      <text x="182" y="38" text-anchor="middle" font-size="11.5" fill="var(--fig-bad)" font-weight="600">FA-1：外循环 K/V（Outer-KV）+ Warp 切 K</text>
+      <text x="34" y="64" font-size="10.5" fill="var(--fig-ink)">• 外层固定 Kⱼ, Vⱼ，内层轮流扫所有 Qᵢ 块</text>
+      <text x="34" y="86" font-size="10.5" fill="var(--fig-bad)">× 每换一块 Kⱼ 都要把全部 Oᵢ 从 HBM 读出再写回!</text>
+      <text x="34" y="108" font-size="10.5" fill="var(--fig-ink)">• 4 个 Warp 横着切 K 维（Split-K），每人算 1/4 O</text>
+      <text x="34" y="130" font-size="10.5" fill="var(--fig-bad)">× 算完必须写进 SMEM 跨 Warp 归约求和，同步惨重!</text>
+      <text x="182" y="154" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">且循环内每步反复乘除 l_old / l_new</text>
+
+      <rect x="374" y="16" width="328" height="152" rx="8" fill="var(--fig-good)" opacity="0.1" stroke="var(--fig-good)" stroke-width="1.5"/>
+      <text x="538" y="38" text-anchor="middle" font-size="11.5" fill="var(--fig-good)" font-weight="600">FA-2：外循环并行 Q（Outer-Q）+ Warp 切 Q</text>
+      <text x="390" y="64" font-size="10.5" fill="var(--fig-ink)">• 1 个 Block 锁死 1 块 Qᵢ，内循环流过全部 Kⱼ, Vⱼ</text>
+      <text x="390" y="86" font-size="10.5" fill="var(--fig-good)">✓ 累加器 Oᵢ 全程驻留寄存器，末尾只写 HBM 1 次!</text>
+      <text x="390" y="108" font-size="10.5" fill="var(--fig-ink)">• 4 个 Warp 竖着切 Qᵢ（Split-Q），共享同一块 K/V</text>
+      <text x="390" y="130" font-size="10.5" fill="var(--fig-good)">✓ 各 Warp 独立写出自己的 O 行，0 跨 Warp 归约!</text>
+      <text x="538" y="154" text-anchor="middle" font-size="10.5" fill="var(--fig-good)">同时砍掉非 Matmul 除法（只在末尾除 1 次 l）</text>
+    </svg>
+    <figcaption>
+      <b>图 10-2</b> FlashAttention-1 vs FlashAttention-2 的两大核心结构反转（注：<code>Split-K / Split-Q</code> 指块内 Warp 分区，而跨 Block 切分 KV 称 <code>Split-KV / FlashDecoding</code>）
+      <span class="fig-read">这张图在说：写 LeetGPU Hard MHSA 请直接从 <b>FA-2（Outer-Q + Warp Split-Q）</b>骨架起步，彻底省掉 <i>O</i> 的反复读写与跨 Warp 归约！</span>
+    </figcaption>
+  </figure>
+</section>
+
+<!-- ══ 03 活代码：完整 FA-2 Forward + Warp 协作大 D 改法 + Tensor Core 衔接 ══ -->
+<section class="s-quant" id="s-quant" data-eyebrow="03 · 活代码实战：手写 FlashAttention-2 与大 head_dim Warp 协作">
+  <h2>60 行写穿完整可运行的 FlashAttention-2（Outer-Q + 因果掩码跳过 + 0 Register Spill）</h2>
+  <p>下面这段代码直接就是 <a href="../labs/ch10_flashattention_minimal.cu">labs/ch10_flashattention_minimal.cu</a> 的核心骨架：把 <code>Grid</code> 映射为 <code>(ceil(N / Br), H, B)</code>，每个 Block 守着 <code>Br</code> 行 Query，把 <code>K_j / V_j</code> 逐块搬进 Shared Memory，在寄存器里做完 <code>QKᵀ → Online Rescale → PV</code>；注意内层循环故意采用<b>编译期常量上界 <code>c &lt; Bc</code> + <code>#pragma unroll</code></b>，确保 <code>s_blk[Bc]</code> 彻底留在寄存器、零 Local Memory Spill！</p>
+
+  <div class="code-file">FlashAttention-2 极简精确实现（Split-Q · 支持 Causal Mask · D ≤ 64 起步版）</div>
+  <pre><code class="lang-cuda">template &lt;int Br, int Bc, int D&gt;
+__global__ void flash_attn_v2_fwd(
+    const float* __restrict__ Q, const float* __restrict__ K,
+    const float* __restrict__ V, float* __restrict__ O,
+    int N, float scale, bool causal) {
+
+    int bh = blockIdx.z * gridDim.y + blockIdx.y;
+    int q_row = blockIdx.x * Br + threadIdx.x;
+    const float* Qb = Q + (size_t)bh * N * D;
+    const float* Kb = K + (size_t)bh * N * D;
+    const float* Vb = V + (size_t)bh * N * D;
+    float*       Ob = O + (size_t)bh * N * D;
+
+    extern __shared__ float smem[];
+    float* Ks = smem;            // [Bc × D]
+    float* Vs = smem + Bc * D;   // [Bc × D]
+
+    float q_reg[D], o_acc[D];
+    bool valid_q = (q_row &lt; N);
+    #pragma unroll
+    for (int d = 0; d &lt; D; ++d) {
+        q_reg[d] = valid_q ? Qb[q_row * D + d] : 0.0f;
+        o_acc[d] = 0.0f;
+    }
+    float m_i = -INFINITY, l_i = 0.0f;
+
+    int max_kv = causal ? min(N, (blockIdx.x + 1) * Br) : N;
+    for (int j0 = 0; j0 &lt; max_kv; j0 += Bc) {
+        for (int idx = threadIdx.x; idx &lt; Bc * D; idx += blockDim.x) {
+            int r = idx / D, c = idx % D, g_r = j0 + r;
+            Ks[idx] = (g_r &lt; N) ? Kb[g_r * D + c] : 0.0f;
+            Vs[idx] = (g_r &lt; N) ? Vb[g_r * D + c] : 0.0f;
+        }
+        __syncthreads();
+
+        if (valid_q) {
+            float s_blk[Bc], m_blk = -INFINITY;
+            // 关键：用编译期常量 Bc + #pragma unroll 索引 s_blk，严防运行期变量 tile_len 触发 Register Spill!
+            #pragma unroll
+            for (int c = 0; c &lt; Bc; ++c) {
+                int kv_idx = j0 + c;
+                if (kv_idx &gt;= N || (causal &amp;&amp; kv_idx &gt; q_row)) { s_blk[c] = -INFINITY; continue; }
+                float dot = 0.0f;
+                #pragma unroll
+                for (int d = 0; d &lt; D; ++d) dot += q_reg[d] * Ks[c * D + d];
+                s_blk[c] = dot * scale;
+                m_blk = fmaxf(m_blk, s_blk[c]);
+            }
+<span class="code-add">            float m_new = fmaxf(m_i, m_blk);</span>
+<span class="code-add">            float alpha = (m_i == -INFINITY) ? 0.0f : expf(m_i - m_new);</span>
+<span class="code-add">            l_i *= alpha;</span>
+<span class="code-add">            #pragma unroll</span>
+<span class="code-add">            for (int d = 0; d &lt; D; ++d) o_acc[d] *= alpha;</span>
+
+            #pragma unroll
+            for (int c = 0; c &lt; Bc; ++c) {
+                float p = (s_blk[c] == -INFINITY) ? 0.0f : expf(s_blk[c] - m_new);
+                l_i += p;
+                #pragma unroll
+                for (int d = 0; d &lt; D; ++d) o_acc[d] += p * Vs[c * D + d];
+            }
+            m_i = m_new;
+        }
+        __syncthreads();
+    }
+
+    if (valid_q) {
+<span class="code-add">        float inv_l = (l_i == 0.0f) ? 0.0f : (1.0f / l_i);</span>
+<span class="code-add">        #pragma unroll</span>
+<span class="code-add">        for (int d = 0; d &lt; D; ++d) Ob[q_row * D + d] = o_acc[d] * inv_l;</span>
+    }
+}</code></pre>
+
+  <h3 style="font-size:1.15rem;margin:1.8rem 0 .6rem">实战关键升级：当 <code>D = 128</code> 时如何避免寄存器溢出？（1 个 Warp 协作管 1 行！）</h3>
+  <p>上面为了直观，让 1 个线程扛了整行 <code>q_reg[D]</code> 和 <code>o_acc[D]</code>——当 <i>D</i> = 128 时，单线程光这两个数组就吃掉 <b>256 个寄存器</b>，直接触发 Register Spill！只需把线程块改为 <b><code>blockDim.x = Br * 32</code>（每 Warp 32 线程平分 1 行 Q/O）</b>，每人只拿 <code>ceil(D / 32) = <b>4 个 float</b></code>，寄存器瞬间压回 32 个，且任意 <i>D</i> 都不丢尾：</p>
+
+  <div class="code-file">Warp 协作管 1 行 Query（blockDim.x = Br * 32 · 彻底解决 D=128/256 溢出并安全支持非 32 整除 D）</div>
+  <pre><code class="lang-cuda">// 启动配置：blockDim.x = Br * 32（例如 Br = 4 → 128 线程 = 4 Warps，每 Warp 独占 1 行 Q!）
+int warp_in_blk = threadIdx.x &gt;&gt; 5;          // 0 .. Br-1
+int lane        = threadIdx.x &amp; 31;          // 0 .. 31
+int q_row       = blockIdx.x * Br + warp_in_blk;
+
+constexpr int PER_LANE = (D + 31) / 32;      // D=128 → 4；D=96 → 3；非 32 整除也全覆盖！
+float q_part[PER_LANE], o_part[PER_LANE] = {0.0f};
+#pragma unroll
+for (int i = 0; i &lt; PER_LANE; ++i) {
+    int dim = lane + i * 32;
+    q_part[i] = (q_row &lt; N &amp;&amp; dim &lt; D) ? Qb[q_row * D + dim] : 0.0f;
+}
+
+// 算单列 K_c 的点积：32 Lane 先各算自己的局部点积，再 5 步蝴蝶 Shuffle 广播给同 Warp 全部 32 线程！
+<span class="code-add">float dot = 0.0f;</span>
+<span class="code-add">#pragma unroll</span>
+<span class="code-add">for (int i = 0; i &lt; PER_LANE; ++i) {</span>
+<span class="code-add">    int dim = lane + i * 32;</span>
+<span class="code-add">    if (dim &lt; D) dot += q_part[i] * Ks[c * D + dim];</span>
+<span class="code-add">}</span>
+<span class="code-add">for (int off = 16; off &gt; 0; off &gt;&gt;= 1) dot += __shfl_xor_sync(0xffffffff, dot, off);</span>
+// 此时同 Warp 全部 32 线程都拿到了完整的标量分数 s = dot * scale，各自只更新自己负责的 o_part[0..PER_LANE-1]！</code></pre>
+
+  <h3 style="font-size:1.15rem;margin:1.7rem 0 .6rem">打通 LeetCUDA Tensor Core 版（<code>flash-attn/</code>）的最后一块拼图</h3>
+  <p>读 <a href="https://github.com/xlite-dev/LeetCUDA/tree/main/kernels/flash-attn" target="_blank" rel="noopener"><code>LeetCUDA/kernels/flash-attn/</code></a> 时，你一定会问：“把 <code>QKᵀ</code> 换成 Ch07 的 <code>mma.m16n8k16</code> 后，算出来的分数矩阵 <code>S[16×8]</code> 散在 32 个线程的寄存器里，怎么做行内 Softmax？”回想 <b>Ch07 的 W7 探针</b>——<code>groupID = lane &gt;&gt; 2</code>、<code>tid = lane &amp; 3</code>：<strong>同一行的 8 个分数恰好就躺在相邻 4 个线程（<code>tid = 0, 1, 2, 3</code>）手里！</strong>因此不需要任何 Shared Memory，只需 <b>2 条蝴蝶指令</b>（<code>__shfl_xor_sync(0xffffffff, m, 1)</code> 和 <code>__shfl_xor_sync(0xffffffff, m, 2)</code>）就能在 4 线程内秒算整行 Max 与 Sum，再原地转回 <code>half2</code> 喂给第二次 <code>mma</code> 算 <code>P · V</code>！</p>
+
+  <details class="self-check">
+    <summary>30 秒自测：在 Tensor Core mma.m16n8k16 的输出碎片里，为什么只需要 offset = 1 和 2 两次 __shfl_xor_sync 就能求完行内 Max？</summary>
+    <div class="sc-body">
+      <p>回顾 Ch07 W7：<code>mma.m16n8k16</code> 的输出 <code>S[16×8]</code> 按 <code>g = lane / 4</code> 分行、<code>t = lane % 4</code> 分列——每一行恰好由 <b>连续的 4 个 Lane</b>（如 Lane 0,1,2,3 共扛第 0 行和第 8 行）持有！4 个数做蝴蝶归约只需 <code>log₂(4) = <b>2 步</b></code>（<code>offset = 1, 2</code>），绝不会串到其他行！</p>
+    </div>
+  </details>
+</section>
+
+<!-- ══ 04 权衡与失效边界 ══ -->
+<section class="s-limits" id="s-limits" data-eyebrow="04 · 工程失效边界：Decode 困局、SFU 墙与负载不均">
+  <h2>FlashAttention 的四条硬核失效边界</h2>
+  <ul>
+    <li><b>边界 1 · LLM Decode 阶段（<code>seq_q = 1</code>）FA-2 严重吃不满 SM！</b>：Prefill 时 <i>N</i> = 4096 可以切出几百个 Q 块喂饱整张 GPU；但 Decode 每次只生成 1 个 Token（<code>seq_q = 1</code>），若 Batch=1、Head=32，Split-Q 总共只能启动 32 个 Block——在 H100（132 SM）上 75% 的 SM 都在睡觉！工程解法是 <b>FlashDecoding</b>（沿超长 KV 轴额外拆分成多 Block 并行，末尾用 Ch05 的 <code>md_combine</code> 归约合并！）<span class="mk mk-judge">[判断]</span>。</li>
+    <li><b>边界 2 · <code>expf</code> 非矩阵乘单元（SFU）成为新天花板</b>：在 H100 上，FP16 Tensor Core 吞吐比 FP32 CUDA Core 快 ~15×，比特殊函数单元 SFU（<code>MUFU.EX2</code>）更是快约 <b>256×</b>！工程实战务必把 <code>scale</code> 预先乘以 <code>log₂(e) ≈ 1.44269504f</code>，循环内用 <b><code>exp2f(x)</code></b>（配合 <code>--use_fast_math</code> 或 <code>__expf</code> 发射单指令 <code>MUFU.EX2</code>）替换 <code>expf(x)</code>，免费提速 10%–20%；在 Hopper <b>FlashAttention-3</b><sup><a class="fn" href="#s-basis">[2]</a></sup> 里更进一步用 Ch09 的 Warp Specialization 乒乓调度让一组算 <code>WGMMA</code> 时另一组算 <code>exp2</code> 彻底隐藏气泡，并引入 <b>Incoherent Processing（随机正交 Hadamard 旋转）</b>压低 FP8 注意力异常值量化误差！</li>
+    <li><b>边界 3 · 大 <code>head_dim</code>（<i>d</i> = 128 / 256）必须改用上面的 Warp 协作行</b>，切勿把 <code>q_reg[128] + o_acc[128]</code> 全塞给单线程触发 Register Spill。</li>
+    <li><b>边界 4 · Causal Mask 导致的严重尾波不均</b>：前几个 Q 块只算几列 K 就结束了，最后几个 Q 块要扫完整条 <i>N</i>！生产库常把 <code>blockIdx.x</code> 逆序排布（让最重的工作最先上 SM）缓解尾波拖尾 <span class="mk mk-judge">[判断]</span>。</li>
+  </ul>
+</section>
+
+<!-- ══ 05 实战：LeetGPU + LeetCUDA ══ -->
+<section class="s-lab" id="s-lab">
+  <h2>双轨实战：拿下 LeetGPU Hard MHSA + 精读 LeetCUDA <code>kernels/flash-attn/</code></h2>
+  <div class="lab-meta">
+    <span class="plat">主轨：LeetGPU（Softmax Attention + Hard MHSA）</span>
+    <span class="plat">本地验证：RTX 4070 / Colab</span>
+    <span>预估耗时：75 分钟</span>
+  </div>
+
+  <div class="track lg-track">
+    <h3>LeetGPU 本章通关清单（去 <a href="B-leetgpu-map.html">附录 B</a> 打勾）</h3>
+    <ol>
+      <li><b><a href="https://leetgpu.com/challenges/softmax-attention" target="_blank" rel="noopener">Softmax Attention（Medium）</a></b>：用本章 <code>flash_attn_v2_fwd</code> + 上面的 10 行 Warp 协作大 <i>D</i> 改法，直接拿到 <i>O</i>(<i>N</i>) 显存全测试 AC！</li>
+      <li><b><a href="https://leetgpu.com/challenges/multi-head-attention" target="_blank" rel="noopener">Multi-Head Attention（Hard · 终极 Boss）</a></b>：注意输入布局通常是 <code>[N, d_model]</code>（所有头交错拼接在最后一维，步幅 <code>d_model = H × d_head</code>），只需加载时行跨步用 <code>d_model</code>、头偏移用 <code>h * d_head</code>，复用 Split-Q 主循环一举通关！顺手还可挑战 <b>Grouped Query Attention (GQA)</b>（多 Q 头映射同一 KV 头 <code>kv_h = q_h / (H_q / H_kv)</code>）。</li>
+    </ol>
+  </div>
+
+  <div class="track lc-track">
+    <h3>LeetCUDA 源码精读指路 · <a href="https://github.com/xlite-dev/LeetCUDA/tree/main/kernels/flash-attn" target="_blank" rel="noopener"><code>kernels/flash-attn/</code></a></h3>
+    <p>有了刚才的「4 线程行内 Shuffle 解密」，打开 <a href="https://github.com/xlite-dev/LeetCUDA/tree/main/kernels/flash-attn" target="_blank" rel="noopener"><code>LeetCUDA/kernels/flash-attn/</code></a> 按 3 阶通读毫无阻碍<sup><a class="fn" href="#s-basis">[3]</a></sup>：</p>
+    <ul>
+      <li><b>第 1 阶（<code>mma/basic/</code>）</b>：重点盯住 <code>S = QKᵀ</code> 算完后，它正是用 <code>__shfl_xor_sync(..., 1)</code> 和 <code>2</code> 在 4 线程间做原地行 Max / Sum！</li>
+      <li><b>第 2 阶（<code>mma/swizzle/</code> &amp; <code>shared_kv</code>）</b>：看它怎么让 <code>K</code> 和 <code>V</code> 复用同一段动态共享内存 + <code>cp.async</code> + Swizzle 消冲突；</li>
+      <li><b>第 3 阶（<code>cutlass/</code> &amp; Triton 对照）</b>：对照 <a href="https://triton-lang.org/main/getting-started/tutorials/06-fused-attention.html" target="_blank" rel="noopener">OpenAI Triton Tutorial 06: Fused Attention</a><sup><a class="fn" href="#s-basis">[4]</a></sup>（结合 Ch12 Triton 一起看）。</li>
+    </ul>
+  </div>
+
+  <div class="verify">
+    <b>本章验证点：</b>编译运行 <a href="../labs/ch10_flashattention_minimal.cu">labs/ch10_flashattention_minimal.cu</a>：
+    <pre><code class="lang-bash">nvcc -O3 -arch=sm_89 --ptxas-options=-v cuda-tutorial/labs/ch10_flashattention_minimal.cu -o ch10_fa
+./ch10_fa</code></pre>
+    预期观察：① 编译日志显示 <code>0 bytes spill stores, 0 bytes spill loads</code>；② 在非整除长度 <code>B=2, H=8, N=1000, D=64</code>（不被 <code>Br=64/Bc=32</code> 整除）下，<code>flash_attn_v2_fwd</code>（非因果与因果双模式）与朴素三段 Attention 最大绝对误差均 <b>&lt; <code>1e-5</code></b>；③ 中间 <code>N×N</code> 显存占用彻底归零！
+  </div>
+</section>
+
+<!-- ══ 折叠考据抽屉 ══ -->
+<details class="ref-drawer">
+  <summary>展开本章参考资料与依据核查（5 份一手源 · 2 处 [判断]）</summary>
+  <div class="ref-inner">
+    <section class="s-basis" id="s-basis">
+      <ul>
+        <li>[1] 本地原始论文：<a href="../../papers/02-attention-kernels/flashattention.pdf">FlashAttention-1 (Dao et al. 2022)</a> · <a href="../../papers/02-attention-kernels/flashattention-2.pdf">FlashAttention-2 (Dao 2023 · Split-Q 与延迟归一化)</a>。</li>
+        <li>[2] 本地原始论文：<a href="../../papers/02-attention-kernels/flashattention-3.pdf">FlashAttention-3 (Shah et al. 2024 · Hopper 异步 Ping-Pong 与 FP8)</a>。</li>
+        <li>[3] LeetCUDA 源码直达：<a href="https://github.com/xlite-dev/LeetCUDA/tree/main/kernels/flash-attn" target="_blank" rel="noopener"><code>LeetCUDA/kernels/flash-attn/</code></a>（MMA Split-KV / Split-Q / Swizzle / CuTe 全阶实现）。</li>
+        <li>[4] OpenAI Triton 官方教程：<a href="https://triton-lang.org/main/getting-started/tutorials/06-fused-attention.html" target="_blank" rel="noopener">Tutorial 06: Fused Attention</a>。</li>
+        <li>[5] LeetGPU 实战题直达：<a href="https://leetgpu.com/challenges/softmax-attention" target="_blank" rel="noopener">Softmax Attention (Medium)</a> · <a href="https://leetgpu.com/challenges/multi-head-attention" target="_blank" rel="noopener">Multi-Head Attention (Hard)</a>。</li>
+      </ul>
+      <p class="basis-note">本章有 <b>2</b> 处 <code>[判断]</code>（① Decode 阶段 <code>seq_q = 1</code> 时 Split-Q 导致 SM 闲置必须切 FlashDecoding 的调度边界；② Causal Mask 下逆序调度缓解尾波不均的工程经验），均已在正文标出。</p>
+    </section>
+  </div>
+</details>
+
+<div class="ch-next">
+  <h2>下一章预告 · Ch11：低精度浮点（BF16 / FP8 / NVFP4）与块缩放算子</h2>
+  <p>当你把 FlashAttention 的 <i>O</i>(<i>N</i>²) 访存压到极致后，下一个 2×–4× 提速藏在「每个数字占几个比特」里！下一章我们将从<strong>手算 1 个二进制浮点数</strong>起手，拆穿 <code>448</code> 和 <code>6.0</code> 的来历，推导出块缩放矩阵乘核心恒等式，并亲手写出 1×128 在线 FP8 量化内核！</p>
+</div>
+
+</main>
+<script src="../app/toc.js"></script>
+<script src="../app/widgets/w9.js"></script>
+<script src="../app/tutorial.js"></script>
+<script src="../app/code-hl.js"></script>
+</body>
+</html>

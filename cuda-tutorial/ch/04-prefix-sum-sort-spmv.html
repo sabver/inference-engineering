@@ -1,0 +1,362 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ch04 · 前缀和（Scan）、排序与 Top-K / SpMV</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../app/tutorial.css">
+</head>
+<body>
+<nav id="site-nav"></nav>
+
+<main class="chapter wrap" data-ch="04">
+
+<header class="ch-head">
+  <p class="ch-kicker">Ch04 · Phase 1 · 通关 LeetGPU Prefix Sum / Sorting / Top-K / SpMV</p>
+  <h1>前缀和（Scan）、排序与 Top-K / SpMV</h1>
+  <p class="ch-question"><code>out[i] = out[i-1] + in[i]</code> 每一项都死死依赖前一项，这种“天生串行”的递推怎么在几千个 GPU 线程上并行？它又为什么是 GPU 排序和稀疏筛选的幕后发动机？</p>
+  <div class="ch-targets">
+    <span class="pill mm">主模型：3Blue1Brown（Concrete → Visual → Formal）</span>
+    <span class="pill lg">LeetGPU：Prefix Sum · Sorting · Top-K · SpMV</span>
+    <span class="pill lc">LeetCUDA：kernels/embedding/ 与不规则访存</span>
+    <span class="pill">实验：labs/ch04_scan_sort_spmv.cu</span>
+  </div>
+</header>
+
+<div class="scoreboard">
+  <h3>本章认知跃迁记分牌（从串行依赖到并行原语家族）</h3>
+  <div class="sb-grid">
+    <div class="sb-cell"><span class="lbl">Prefix Sum 步数复杂度</span><b>串行 <i>N</i>−1 步 → 并行 log₂(<i>N</i>) 步</b> <span class="delta">1M 元素仅需 20 步!</span></div>
+    <div class="sb-cell"><span class="lbl">Blelloch vs Hillis-Steele</span><b>总加法 <i>O</i>(<i>N</i>) vs <i>O</i>(<i>N</i> log <i>N</i>)</b> <span class="delta">N=1024 省 4.5× 工作量</span></div>
+    <div class="sb-cell"><span class="lbl">Radix Sort 核心秘密</span><b>1 趟按位分裂 = 1 次 Exclusive Scan</b> <span class="delta">32 趟即可排任意整数</span></div>
+    <div class="sb-cell"><span class="lbl">偏斜矩阵 CSR SpMV</span><b>Thread/Row → Warp-per-Row</b> <span class="delta">消除长行拖拽 + 合并读</span></div>
+  </div>
+</div>
+
+<!-- ══ 01 具体小例子（3Blue1Brown 起手：绝不先扔定义！） ══ -->
+<section class="s-scene" id="s-scene" data-eyebrow="01 · 最小具体例子（8 个数字）">
+  <h2>先别写代码：把 <code>[3, 1, 7, 0, 4, 1, 6, 3]</code> 折成 3 步并行</h2>
+  <p>给定 8 个数 <code>in = [3, 1, 7, 0, 4, 1, 6, 3]</code>，我们要算出每个位置“包含自己在内的前面所有数之和”（<b>Inclusive Prefix Sum</b> = <code>[3, 4, 11, 11, 15, 16, 22, 25]</code>），或者“不含自己的前面之和”（<b>Exclusive Prefix Sum</b> = <code>[0, 3, 4, 11, 11, 15, 16, 22]</code>）。</p>
+  <p>在 CPU 上写一个 <code>for</code> 循环需要 7 次首尾相连的串行加法，仿佛彻底没法并行。但现在换个问法：<strong>如果 8 个工人并排站好，每一轮同时向左看 <i>d</i> 格相加，而且步距每轮翻倍（<i>d</i> = 1 → 2 → 4）呢？</strong></p>
+
+  <div class="calc">
+    初始：<code>[ 3,  1,  7,  0,  4,  1,  6,  3 ]</code><br>
+    步 1（<i>d</i>=1，每人加左 1 格）：<code>[ 3,  <b>4</b>,  <b>8</b>,  <b>7</b>,  <b>4</b>,  <b>5</b>,  <b>7</b>,  <b>9</b> ]</code> ← 每格已是 2 个数的局部和 <span class="mk mk-calc">[算]</span><br>
+    步 2（<i>d</i>=2，每人加左 2 格）：<code>[ 3,  4, <b>11</b>, <b>11</b>, <b>12</b>, <b>12</b>, <b>11</b>, <b>14</b> ]</code> ← 每格已是 4 个数的局部和 <span class="mk mk-calc">[算]</span><br>
+    步 3（<i>d</i>=4，每人加左 4 格）：<code>[ 3,  4, 11, 11, <b>15</b>, <b>16</b>, <b>22</b>, <b>25</b> ]</code> ← <b>全部 8 格同时完工!</b> <span class="mk mk-calc">[算]</span>
+  </div>
+
+  <p>只用 <b>3 步（log₂ 8）</b>就打破了表面上的串行魔咒！你可以去 <a class="concept" href="F-concepts.html#c-prefix-sum">附录 F · #12 并行前缀和交互实验</a> 亲手点一遍这个倍增过程。</p>
+
+  <div class="crux">
+    <span class="k">核心难题（The Crux）</span>
+    <p>刚才的倍增法（Hillis-Steele）虽然只花 log₂<i>N</i> 步，但当 <i>N</i> = 1,024 时总加法次数膨胀到 9,217 次（是串行的 9 倍、Blelloch 的 4.5 倍，大数组会吃光算力/共享内存带宽）。怎么既保持并行步数极少、又把总工作量压回严格的 <b><i>O</i>(<i>N</i>)</b>？而且数组大到跨越几千个 Block（<i>N</i> = 10⁷）时怎么接起来？</p>
+  </div>
+</section>
+
+<!-- ══ 02 视觉几何（Hillis-Steele vs Blelloch + 跨 Block 三趟） ══ -->
+<section class="s-mech" id="s-mech" data-eyebrow="02 · 视觉几何与算法直觉">
+  <h2>两棵并行树：Warp 内用 Hillis-Steele，大块用 Blelloch</h2>
+  <p><b>Blelloch 算法</b>（Work-Efficient Scan）像折一张双向折纸，把任务拆成两趟树遍历<sup><a class="fn" href="#s-basis">[1]</a></sup><sup><a class="fn" href="#s-basis">[2]</a></sup>：</p>
+  <ul>
+    <li><b>上行树（Up-Sweep / Reduce）</b>：像 Ch03 归约一样成对两两相加，保留每棵子树的总和，整趟只做 <i>N</i> − 1 次加法；</li>
+    <li><b>根清零 + 下行树（Down-Sweep）</b>：把树根（总和）替换成单位元 <code>0</code>，然后逐层向下拆解——每个节点把<strong>左孩子的旧值</strong>送给右孩子相加、把<strong>自己收到的值</strong>直接传给左孩子！整趟同样只做 <i>N</i> − 1 次加法，落地直接得到 <b>Exclusive Prefix Sum</b>！</li>
+  </ul>
+
+  <div class="calc">
+    拿刚才同样的 8 个数 <code>[3, 1, 7, 0, 4, 1, 6, 3]</code> 走一遍 <b>Blelloch 双向折纸</b>（只改局部位置，总加法仅 14 次!）：<br>
+    <b>Up-Sweep（造子树和）</b>：<br>
+    · 步 1 (两两合)：<code>[3, <b>4</b>, 7, <b>7</b>, 4, <b>5</b>, 6, <b>9</b>]</code><br>
+    · 步 2 (四四合)：<code>[3, 4, 7, <b>11</b>, 4, 5, 6, <b>14</b>]</code><br>
+    · 步 3 (全树根)：<code>[3, 4, 7, 11, 4, 5, 6, <b>25</b>]</code>　← 根清零 <code>25 → <b>0</b></code>！<br>
+    <b>Down-Sweep（左传父值、右加左旧值）</b>：<br>
+    · 步 1 (跨距 4)：根 <code>0</code> 传给左半根，旧左值 <code>11</code> 加到右根 <code>0+11=11</code> → <code>[3, 4, 7, <b>0</b>, 4, 5, 6, <b>11</b>]</code><br>
+    · 步 2 (跨距 2)：两子树同时拆 → <code>[3, <b>0</b>, 7, <b>4</b>, 4, <b>11</b>, 6, <b>16</b>]</code><br>
+    · 步 3 (跨距 1)：四对叶子同时拆 → <code>[<b>0, 3, 4, 11, 11, 15, 16, 22</b>]</code> ← <b>精确 Exclusive Scan!</b> <span class="mk mk-calc">[算]</span>
+  </div>
+
+  <figure class="fig" id="fig-04-1">
+    <svg viewBox="0 0 720 226" role="img" aria-label="对比 Hillis-Steele 倍增扫描与 Blelloch Up-Sweep 和 Down-Sweep 双趟扫描的工作量与适用场景">
+      <!-- 左：Hillis-Steele -->
+      <rect x="16" y="16" width="330" height="194" rx="9" fill="var(--fig-c)" opacity="0.09" stroke="var(--fig-c)" stroke-width="1.4"/>
+      <text x="181" y="40" text-anchor="middle" font-size="12" fill="var(--fig-c)" font-weight="600">Hillis-Steele（步距倍增 d=1,2,4...）</text>
+      <text x="34" y="66" font-size="11" fill="var(--fig-ink)">• 步数最少：仅 log₂(N) 步（32 线程 = 5 步）</text>
+      <text x="34" y="88" font-size="11" fill="var(--fig-bad)">• 总工作量 O(N log N)：N 大时浪费严重</text>
+      <text x="34" y="110" font-size="11" fill="var(--fig-ink)">• 原语绝配：__shfl_up_sync(mask, val, d)</text>
+      <rect x="34" y="128" width="294" height="64" rx="6" fill="var(--fig-surface)" stroke="var(--fig-c)"/>
+      <text x="181" y="152" text-anchor="middle" font-size="11" fill="var(--fig-c)" font-weight="600">★ 最佳落点：32 线程 Warp 内 Scan</text>
+      <text x="181" y="174" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">寄存器内 5 行代码搞定，0 共享内存！</text>
+
+      <!-- 右：Blelloch -->
+      <rect x="374" y="16" width="330" height="194" rx="9" fill="var(--fig-a)" opacity="0.09" stroke="var(--fig-a)" stroke-width="1.4"/>
+      <text x="539" y="40" text-anchor="middle" font-size="12" fill="var(--fig-a)" font-weight="600">Blelloch（Up-Sweep + Down-Sweep）</text>
+      <text x="392" y="66" font-size="11" fill="var(--fig-ink)">• 步数：2 log₂(N) 步（先归约造树，再下行广播）</text>
+      <text x="392" y="88" font-size="11" fill="var(--fig-good)">• 总工作量严格 O(N) ≈ 2N 次加法（Work-Efficient!）</text>
+      <text x="392" y="110" font-size="11" fill="var(--fig-ink)">• 根清零后自然产出 Exclusive Prefix Sum</text>
+      <rect x="392" y="128" width="294" height="64" rx="6" fill="var(--fig-surface)" stroke="var(--fig-a)"/>
+      <text x="539" y="152" text-anchor="middle" font-size="11" fill="var(--fig-a)" font-weight="600">★ 最佳落点：大 Block 级共享内存 Scan</text>
+      <text x="539" y="174" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">或「Warp Scan + Block Warp-Sums Scan」层次结合!</text>
+    </svg>
+    <figcaption>
+      <b>图 4-1</b> 两种并行 Scan 算法的甜区划分
+      <span class="fig-read">这张图在说：现代 CUDA 最优雅的 Block Scan 是混血儿——底层 32 线程用 Hillis-Steele（<code>__shfl_up_sync</code> 零 SMEM），把 8 个 Warp 总和写进 SMEM 再做一次小 Scan，省掉繁琐的 Blelloch 下行树和 Bank 偏移！</span>
+    </figcaption>
+  </figure>
+
+  <p>当数组长达 <i>N</i> = 1,000 万、跨越几万个 Block 时，怎么把每个 Block 各自算好的局部前缀和拼成全局前缀和？答案是极其工整的<strong>三趟分解（Scan-Then-Fan）</strong><sup><a class="fn" href="#s-basis">[2]</a></sup>：</p>
+
+  <figure class="fig" id="fig-04-2">
+    <svg viewBox="0 0 720 186" role="img" aria-label="超大数组三趟跨 Block 前缀和：各块独立 Scan 产出块总和，对块总和递归 Scan，最后每块加上前置块偏置">
+      <rect x="18" y="20" width="204" height="118" rx="8" fill="var(--fig-a)" opacity="0.14" stroke="var(--fig-a)" stroke-width="1.4"/>
+      <text x="120" y="44" text-anchor="middle" font-size="12" fill="var(--fig-a)" font-weight="600">Pass 1 · 块内独立 Scan</text>
+      <text x="120" y="68" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">每个 Block 算完局部 Scan</text>
+      <text x="120" y="88" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">本块总和写入 block_sums[bid]</text>
+      <text x="120" y="118" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">10M → 缩成 ~10K 个块和</text>
+
+      <line x1="226" y1="79" x2="254" y2="79" stroke="var(--fig-muted)" stroke-width="1.8"/>
+
+      <rect x="258" y="20" width="204" height="118" rx="8" fill="var(--fig-c)" opacity="0.14" stroke="var(--fig-c)" stroke-width="1.4"/>
+      <text x="360" y="44" text-anchor="middle" font-size="12" fill="var(--fig-c)" font-weight="600">Pass 2 · 扫描块总和</text>
+      <text x="360" y="68" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">复用同一 Inclusive Scan</text>
+      <text x="360" y="88" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">（若仍超 1 块则递归一层）</text>
+      <text x="360" y="118" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">block_offsets[k−1] 即前 k 块和</text>
+
+      <line x1="466" y1="79" x2="494" y2="79" stroke="var(--fig-muted)" stroke-width="1.8"/>
+
+      <rect x="498" y="20" width="204" height="118" rx="8" fill="var(--fig-good)" opacity="0.16" stroke="var(--fig-good)" stroke-width="1.4"/>
+      <text x="600" y="44" text-anchor="middle" font-size="12" fill="var(--fig-good)" font-weight="600">Pass 3 · Uniform Add</text>
+      <text x="600" y="68" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">Block k (k&gt;0) 并行加上</text>
+      <text x="600" y="88" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">block_offsets[k − 1]</text>
+      <text x="600" y="118" text-anchor="middle" font-size="10.5" fill="var(--fig-good)">零死锁 · 任意大 N 全通!</text>
+
+      <text x="360" y="166" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">工业库 CUB 用 Decoupled Look-back 压成单趟；LeetGPU 上清晰无死锁的 3-Pass 足以稳拿高分。</text>
+    </svg>
+    <figcaption>
+      <b>图 4-2</b> 超长数组跨 Block 三趟前缀和（Scan-Then-Fan）
+      <span class="fig-read">这张图在说：靠把每块总和抽成短数组递归扫描，我们可以用 100% 标准 Kernel 组合处理任意长度的 Prefix Sum，绝不碰高危的跨 Block 自旋等待。</span>
+    </figcaption>
+  </figure>
+</section>
+
+<!-- ══ 03 公式与代码落地：Scan → Sort → Top-K → SpMV ══ -->
+<section class="s-quant" id="s-quant" data-eyebrow="03 · 代码落地：从 Scan 衍生出排序、Top-K 与 SpMV">
+  <h2>落地 1：层次化 Warp + Block Prefix Sum（比纯 Blelloch 短一半、零 Bank Conflict！）</h2>
+  <p>把刚才的混血直觉写成 CUDA 代码，干净得令人惊叹：用 <b>5 行 <code>__shfl_up_sync</code></b> 做完每个 Warp 内的前缀和，只把 8 个（或 32 个）Warp 的尾元素写进 <code>smem</code> 供 Warp 0 再扫一遍，全程彻底避开 Blelloch 的共享内存 Bank Conflict！</p>
+
+  <div class="code-file">层次化 Block Inclusive Scan（__shfl_up_sync + 仅 32B SMEM [BLOCK=256]，支持 3-Pass 扩到任意 N）</div>
+  <pre><code class="lang-cuda"><span class="code-add">__device__ __forceinline__ float warp_inclusive_scan(float val) {</span>
+<span class="code-add">    int lane = threadIdx.x &amp; 31;</span>
+<span class="code-add">    #pragma unroll</span>
+<span class="code-add">    for (int d = 1; d &lt; 32; d &lt;&lt;= 1) {</span>
+<span class="code-add">        float up = __shfl_up_sync(0xffffffff, val, d);</span>
+<span class="code-add">        if (lane &gt;= d) val += up; // 只有右边的通道加上左边的传值</span>
+<span class="code-add">    }</span>
+<span class="code-add">    return val;</span>
+<span class="code-add">}</span>
+
+template&lt;int BLOCK = 256&gt;
+__global__ void block_scan_pass1(const float* __restrict__ in,
+                                 float* __restrict__ out,
+                                 float* __restrict__ block_sums, int N) {
+    __shared__ float warp_totals[BLOCK / 32]; // BLOCK=256 时仅 8 个 float = 32 字节!
+    int tid = threadIdx.x;
+    int gid = blockIdx.x * BLOCK + tid;
+    int lane = tid &amp; 31, wid = tid &gt;&gt; 5;
+
+    float val = (gid &lt; N) ? in[gid] : 0.0f;
+    // ① Warp 内 5 条指令完成局部 Inclusive Scan
+    val = warp_inclusive_scan(val);
+    if (lane == 31) warp_totals[wid] = val; // 每个 Warp 末尾元素即本 Warp 总和
+    __syncthreads();
+
+<span class="code-add">    // ② Warp 0 把 8 个 Warp 总和扫一遍（全 32 Lane 齐进 Shuffle，但写回必须加 lane 保护防越界！）</span>
+<span class="code-add">    if (wid == 0) {</span>
+<span class="code-add">        float w = (lane &lt; BLOCK / 32) ? warp_totals[lane] : 0.0f;</span>
+<span class="code-add">        float scanned = warp_inclusive_scan(w);</span>
+<span class="code-add">        if (lane &lt; BLOCK / 32) warp_totals[lane] = scanned;</span>
+<span class="code-add">    }</span>
+    __syncthreads();
+
+    // ③ 加上前面所有 Warp 的总和 → 得到整个 Block 的精确 Inclusive Scan！
+    float warp_offset = (wid &gt; 0) ? warp_totals[wid - 1] : 0.0f;
+    float res = val + warp_offset;
+    if (gid &lt; N) out[gid] = res;
+    if (block_sums &amp;&amp; tid == BLOCK - 1) block_sums[blockIdx.x] = res;
+}
+
+// Pass 3（Uniform Add）：Pass 2 复用 Inclusive Scan 扫出 block_offsets，故第 bid 块加 block_offsets[bid - 1]
+// （注：若 Pass 2 输出的是 Exclusive Scan，则改为直接加 block_offsets[blockIdx.x]！）
+__global__ void add_block_offsets_pass3(float* __restrict__ out,
+                                        const float* __restrict__ block_offsets, int N) {
+    int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (blockIdx.x &gt; 0 &amp;&amp; gid &lt; N) {
+        out[gid] += block_offsets[blockIdx.x - 1];
+    }
+}</code></pre>
+
+  <details class="self-check">
+    <summary>30 秒自测：上面第 ③ 步为什么加的是 warp_totals[wid - 1]，而不是 warp_totals[wid]？</summary>
+    <div class="sc-body">
+      <p>因为第 ② 步对 <code>warp_totals</code> 做的是 <b>Inclusive Scan</b>！所以 <code>warp_totals[0]</code> 存的是「Warp 0 的总和」，<code>warp_totals[1]</code> 存的是「Warp 0 + Warp 1 的总和」。</p>
+      <p>Warp 1（<code>wid = 1</code>）里的元素已经包含了 Warp 1 自己前面的数，只需要补上它<strong>左边所有 Warp（即 Warp 0）的总和</strong>，正好就是 <code>warp_totals[wid - 1] = warp_totals[0]</code>！</p>
+    </div>
+  </details>
+
+  <h3 style="font-size:1.18rem;margin:2rem 0 .75rem">落地 2：为什么学会 Scan，就打通了 GPU 排序（Radix / Bitonic）与 Top-K？</h3>
+  <p>看 4 个 2-bit 数字 <code>[2 (10₂), 0 (00₂), 3 (11₂), 1 (01₂)]</code> 按最低位（bit 0）稳定拆分成“偶数放左、奇数放右”——这正是 <b>Radix Sort（基数排序）</b> 的一趟核心操作：</p>
+  <div class="calc">
+    原数组：<code>[ 2, 0, 3, 1 ]</code> → 最低位 bit0：<code>[ 0, 0, 1, 1 ]</code><br>
+    ① 标出 0 掩码 <code>is_zero = [ 1, 1, 0, 0 ]</code> → 做一次 <b>Exclusive Scan</b> 得 <code>dst0 = [ 0, 1, 2, 2 ]</code>（0 的目标下标！） <span class="mk mk-calc">[算]</span><br>
+    ② 总共 0 的个数 <code>total_zeros = 2</code> → 对 1 的元素，目标下标直接算出来：<code>dst1[i] = i - dst0[i] + total_zeros</code>！ <span class="mk mk-calc">[算]</span><br>
+    ③ 全部 4 个线程并行写回目标位置 → 1 趟完成拆分！对 32-bit 整数（或经符号位翻转映射后的 IEEE-754 float）循环 32 趟（或每次 4-bit 仅 8 趟），即得全局线性复杂度 <b><i>O</i>(<i>N</i>) GPU 排序</b>！
+  </div>
+  <p>而当数组不大（或每个 Block 内部排序 / 挑局部 <b>Top-K</b>）时，<b>Bitonic Sort（双调排序）</b> 更加直接：核心只有下面 <b>10 行固定拓扑的异或配对比较交换</b>——每轮把 <code>tid</code> 与 <code>ixj = tid ^ j</code> 配对比较，按 <code>(tid &amp; k) == 0</code> 决定升序还是降序，全部在 Shared Memory 内 0 动态分支完成：</p>
+
+  <div class="code-file">Block 内 Shared Memory Bitonic Sort 核心 10 行（N_POW2 ≤ 1024 单块满速，LeetGPU Sorting / 局部 Top-K 引擎）</div>
+  <pre><code class="lang-cuda">// 设 sdata[N_POW2] 已载入共享内存（N_POW2 为 2 的幂次且 ≤ 1024；升序越界位填 +INFINITY）
+for (int k = 2; k &lt;= N_POW2; k &lt;&lt;= 1) {               // 子序列长度 2 → 4 → 8 → ...
+    for (int j = k &gt;&gt; 1; j &gt; 0; j &gt;&gt;= 1) {           // 比较跨距 k/2 → ... → 1
+        int ixj = tid ^ j;                           // 与自己配对比较的搭档下标！
+        if (ixj &gt; tid) {                             // 每对只由较小下标线程执行一次交换
+            bool asc = ((tid &amp; k) == 0);             // 左半升序、右半降序，形成双调序列
+            bool need_swap = asc ? (sdata[tid] &gt; sdata[ixj]) : (sdata[tid] &lt; sdata[ixj]);
+            if (need_swap) {
+                float tmp = sdata[tid]; sdata[tid] = sdata[ixj]; sdata[ixj] = tmp;
+            }
+        }
+        __syncthreads();
+    }
+}</code></pre>
+
+  <p><b>顺带解锁 Top-K Selection（大数组绝不全局全排序！）</b>：例如从 1,000 万个 logit 里挑最大的 <i>K</i> = 64 个（LLM 采样与检索高频算子），若全排序耗时是 <i>O</i>(<i>N</i> log <i>N</i>)。工业做法是 <b>两级块内剪枝（Block Top-K → Tree Merge）</b>：Pass 1 每个 Block 负责一块数据（如 1024 个元素），在共享内存里用上面的 Bitonic Sort（或每线程维护极小堆 + Warp Top-K）只保留本块最大的 <i>K</i> 个写出，瞬间把候选集压缩 <code>1024 / K = 16×</code>；Pass 2 再把所有块吐出的候选集递归归并 1–2 轮即得精确全局 Top-K！</p>
+
+  <details class="self-check">
+    <summary>30 秒手算自测：在上面 Radix Sort 里，若原数组 [2, 0, 3, 1] 中 i = 3（元素 1，bit0=1），dst1[3] 算出来是多少？</summary>
+    <div class="sc-body">
+      <p>已知 <code>i = 3</code>，<code>dst0[3] = 2</code>（它前面有 2 个 bit0=0 的数），<code>total_zeros = 2</code>。</p>
+      <p>那么它前面有多少个 bit0=1 的数？正好就是 <code>i - dst0[i] = 3 - 2 = <b>1</b></code> 个！再加上全部 <code>total_zeros = 2</code> 个排在前面的 0，目标下标 <code>dst1[3] = 1 + 2 = <b>3</b></code>！这就是那条公式的几何含义。</p>
+    </div>
+  </details>
+
+  <h3 style="font-size:1.18rem;margin:2rem 0 .75rem">落地 3：CSR 稀疏矩阵乘向量（SpMV）——为什么 Thread-per-Row 会被长行拖死？</h3>
+  <p>稀疏矩阵用 <b>CSR（Compressed Sparse Row）</b> 三数组紧凑存储：<code>values[]</code> 存非零元，<code>col_idx[]</code> 存列号，<code>row_ptr[r]..row_ptr[r+1]</code> 指出第 <i>r</i> 行的起止范围。直觉写法是“1 个线程管 1 行”，但在真实图谱与稀疏权重里，行长分布极度偏斜：</p>
+
+  <figure class="fig" id="fig-04-3">
+    <svg viewBox="0 0 720 184" role="img" aria-label="CSR SpMV 中 Thread-per-Row 导致同 Warp 31 线程干等长行对比 Warp-per-Row 32 线程齐力合并扫同一行">
+      <rect x="18" y="16" width="328" height="150" rx="8" fill="var(--fig-bad)" opacity="0.09" stroke="var(--fig-bad)" stroke-width="1.4"/>
+      <text x="182" y="40" text-anchor="middle" font-size="12" fill="var(--fig-bad)" font-weight="600">朴素：Thread-per-Row（1 线程管 1 行）</text>
+      <text x="34" y="64" font-size="10.5" fill="var(--fig-ink)">T0（行 0，2000 非零元）：</text>
+      <rect x="182" y="53" width="150" height="14" rx="3" fill="var(--fig-bad)" opacity="0.7"/>
+      <text x="34" y="88" font-size="10.5" fill="var(--fig-muted)">T1（行 1，仅 3 非零元）：</text>
+      <rect x="182" y="77" width="10" height="14" rx="3" fill="var(--fig-a)" opacity="0.6"/>
+      <text x="200" y="88" font-size="10.5" fill="var(--fig-bad)">← 干等 1997 步!</text>
+      <text x="34" y="112" font-size="10.5" fill="var(--fig-muted)">T2..T31（同样干等）</text>
+      <text x="182" y="146" text-anchor="middle" font-size="10.5" fill="var(--fig-bad)">负载严重发散 + 同 Warp 跨行读非合并！</text>
+
+      <rect x="374" y="16" width="328" height="150" rx="8" fill="var(--fig-good)" opacity="0.1" stroke="var(--fig-good)" stroke-width="1.4"/>
+      <text x="538" y="40" text-anchor="middle" font-size="12" fill="var(--fig-good)" font-weight="600">工业标准：Warp-per-Row（32 线程合扫 1 行）</text>
+      <text x="390" y="66" font-size="10.5" fill="var(--fig-ink)">第 r 行：[row_ptr[r] .. row_ptr[r+1])</text>
+      <rect x="390" y="76" width="294" height="24" rx="4" fill="var(--fig-good)" opacity="0.3" stroke="var(--fig-good)"/>
+      <text x="537" y="92" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">Lane 0..31 连续步进 32 合并读 values &amp; col_idx</text>
+      <text x="537" y="124" text-anchor="middle" font-size="11" fill="var(--fig-a)" font-weight="600">扫完后调用 Ch03 warp_reduce_sum(sum)</text>
+      <text x="537" y="148" text-anchor="middle" font-size="10.5" fill="var(--fig-good)">合并访存 + 行内完美均衡，直接复用 Ch03 代码！</text>
+    </svg>
+    <figcaption>
+      <b>图 4-3</b> CSR SpMV：Thread-per-Row vs Warp-per-Row（与 Ch03 SGEMV 同构！）
+      <span class="fig-read">这张图在说：CSR SpMV 的 Warp-per-Row 写法和 Ch03 的 SGEMV 几乎一模一样——32 线程齐力合并扫一行非零元，最后 5 条 Shuffle 汇总写回 <code>y[row]</code>。</span>
+    </figcaption>
+  </figure>
+
+  <div class="code-file">CSR SpMV · Warp-per-Row 核心内核（每个 Warp 负责稀疏矩阵的一行）</div>
+  <pre><code class="lang-cuda">__global__ void spmv_csr_warp(int num_rows, const int* __restrict__ row_ptr,
+                              const int* __restrict__ col_idx,
+                              const float* __restrict__ values,
+                              const float* __restrict__ x, float* __restrict__ y) {
+<span class="code-add">    int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) &gt;&gt; 5; // 每 32 线程管 1 行</span>
+    int lane    = threadIdx.x &amp; 31;
+    if (warp_id &gt;= num_rows) return;
+
+    int start = row_ptr[warp_id];
+    int end   = row_ptr[warp_id + 1];
+    float sum = 0.0f;
+<span class="code-add">    for (int j = start + lane; j &lt; end; j += 32) {</span>
+<span class="code-add">        sum += values[j] * __ldg(&amp;x[col_idx[j]]); // 读 values/col_idx 天然合并！</span>
+<span class="code-add">    }</span>
+    #pragma unroll
+    for (int off = 16; off &gt; 0; off &gt;&gt;= 1)
+        sum += __shfl_down_sync(0xffffffff, sum, off);
+    if (lane == 0) y[warp_id] = sum;
+}</code></pre>
+</section>
+
+<!-- ══ 04 权衡与失效边界 ══ -->
+<section class="s-limits" id="s-limits">
+  <h2>Scan、排序与 SpMV 的失效边界</h2>
+  <ul>
+    <li><b>边界 1 · IEEE-754 浮点数不能直接拿二进制做 Radix Sort</b>：正浮点数的二进制位字典序恰好和数值升序一致，但<strong>负浮点数的符号位是 1 且尾数按原码递增</strong>（越小的负数二进制反而越大！）。对 <code>float</code> 跑 Radix Sort 前必须做可逆的位映射：正数翻转最高符号位（<code>u ^ 0x80000000u</code>），负数翻转全部 32 位（<code>~u</code>），排完再逆映射回来！</li>
+    <li><b>边界 2 · 极度稀疏矩阵（平均每行 &lt; 4 个非零元）别用 32 线程 Warp-per-Row</b>：一行只有 2 个元素却派 32 个线程去扫，30 条车道全程空转！此时把组大小从 32 缩成 <b>Sub-Warp</b>：4 线程/行时 Shuffle 跑 <code>offset = 2, 1</code>，8 线程/行时跑 <code>offset = 4, 2, 1</code>（漏掉 <code>4</code> 会丢掉半行数据！），吞吐立涨 4× <span class="mk mk-judge">[判断]</span>。</li>
+    <li><b>边界 3 · 大数组 Prefix Sum 精度漂移</b>：LeetGPU 上如果给 1,000 万个 FP32 做 Prefix Sum，单精度尾数只有 24 位（有效十进制约 7 位），累加到后面必然出现明显舍入误差——核对题目要求精度，必要时内部累加用 <code>double</code>。</li>
+    <li><b>边界 4 · Exclusive vs Inclusive 别写反</b>：Exclusive Scan 首位是 <code>0</code>、末尾丢弃原数组最后一项；对整数加法可用 <code>exc = inc - in[gid]</code> 快捷互转，但对<strong>浮点数存在大数减法精度抵消</strong>，且对 <code>max / min</code> 等不可逆运算彻底失效——最通用的转换是在共享内存/Warp 内整体右移 1 位（<code>__shfl_up_sync</code>）或直接走 Blelloch 下行树！</li>
+  </ul>
+</section>
+
+<!-- ══ 05 实战：LeetGPU + LeetCUDA ══ -->
+<section class="s-lab" id="s-lab">
+  <h2>双轨实战：拿下 LeetGPU 4 道经典算法 Medium 题</h2>
+  <div class="lab-meta">
+    <span class="plat">主轨：LeetGPU（4 题）</span>
+    <span class="plat">本地验证：RTX 4070 / Colab</span>
+    <span>预估耗时：60 分钟</span>
+  </div>
+
+  <div class="track lg-track">
+    <h3>LeetGPU 本章通关清单（去 <a href="B-leetgpu-map.html">附录 B</a> 打勾）</h3>
+    <ol>
+      <li><b><a href="https://leetgpu.com/challenges/prefix-sum" target="_blank" rel="noopener">Prefix Sum（Medium）</a></b>：直接套用本章 <code>block_scan_pass1</code> + 递归 3-Pass 即可过任意大 <i>N</i>（记住检查题目要的是 Inclusive 还是 Exclusive！）。</li>
+      <li><b>Sorting（Medium）</b>：按 4-bit 或 1-bit 做 Radix Sort（底层复用你的 Prefix Sum！）即可 <i>O</i>(<i>N</i>) 稳过任意长度；若为浮点数组，套用边界 1 的 IEEE-754 位翻转技巧。</li>
+      <li><b>Top-K Selection（Medium）</b>：当 <i>K</i> 较小时（如 <i>K</i> ≤ 256），切忌全局全排序——让每个 Block 先挑出局部 Top-K，再递归归并成最终 Top-K。</li>
+      <li><b>Sparse Matrix-Vector Multiplication / SpMV（Medium）</b>：先看题目给定矩阵格式是稠密转稀疏还是 CSR；如果是 CSR，直接交本章 <code>spmv_csr_warp</code>（行特别短时调成 8 线程 Sub-Warp 冲榜）。</li>
+    </ol>
+  </div>
+
+  <div class="track lc-track">
+    <h3>LeetCUDA 衔接 · <code>kernels/embedding/</code> 与不规则访存</h3>
+    <p>打开 LeetCUDA 的 <a href="https://github.com/xlite-dev/LeetCUDA/blob/main/kernels/embedding/embedding.cu" target="_blank" rel="noopener"><code>kernels/embedding/embedding.cu</code></a>，观察它在处理 <code>idx[i]</code> 查表（Gather 操作）时怎么处理不规则索引：虽然查表行地址跳跃，但每条 Embedding 向量内部（如 <code>dim = 4096</code>）是连续的——所以把 <b>Warp / Block 绑到整条向量上做 <code>FLOAT4</code> 合并拷贝</b>，这和 SpMV 的 Warp-per-Row 如出一辙！</p>
+  </div>
+
+  <div class="verify">
+    <b>本章验证点：</b>编译运行 <a href="../labs/ch04_scan_sort_spmv.cu">labs/ch04_scan_sort_spmv.cu</a>：
+    <pre><code class="lang-bash">nvcc -O3 -arch=sm_89 cuda-tutorial/labs/ch04_scan_sort_spmv.cu -o ch04_lab
+./ch04_lab</code></pre>
+    预期观察：① 长度 <code>N = 2,000,003</code>（非 2 的幂次）的 3-Pass Inclusive Prefix Sum 与 CPU 误差为 <code>0</code>（整数验证）；② 1024 元素 Shared Memory Bitonic Sort 排序完全正确；③ 极不均衡 CSR 矩阵（含多条超长热点行）上，<code>Warp-per-Row</code> 比 <code>Thread-per-Row</code> 快 <b>3× 以上</b>。
+  </div>
+</section>
+
+<!-- ══ 折叠考据抽屉 ══ -->
+<details class="ref-drawer">
+  <summary>展开本章参考资料与依据核查（4 份一手源 · 1 处 [判断]）</summary>
+  <div class="ref-inner">
+    <section class="s-basis" id="s-basis">
+      <ul>
+        <li>[1] <a href="https://developer.nvidia.com/gpugems/gpugems3/part-vi-gpu-computing/chapter-39-parallel-prefix-sum-scan-cuda" target="_blank" rel="noopener">NVIDIA GPU Gems 3 · Chapter 39: Parallel Prefix Sum (Scan) with CUDA</a> —— Hillis-Steele vs Blelloch 双趟树、Bank Conflict 偏移与跨 Block 3-Pass 完整推导。</li>
+        <li>[2] NVIDIA Warp Scan 官方原语：<a href="https://docs.nvidia.com/cuda/cuda-programming-guide/2-programming-gpus-in-cuda.html" target="_blank" rel="noopener">CUDA Programming Guide (13.5) · Warp Shuffle（<code>__shfl_up_sync</code>）</a> &amp; <a href="https://developer.nvidia.com/blog/using-cuda-warp-level-primitives/" target="_blank" rel="noopener">Using CUDA Warp-Level Primitives</a>。</li>
+        <li>[3] <a href="https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#coalesced-access-to-global-memory" target="_blank" rel="noopener">NVIDIA Best Practices · Coalesced Access to Global Memory</a> —— CSR SpMV 合并访存与行长负载不均分析。</li>
+        <li>[4] <a href="https://github.com/xlite-dev/LeetCUDA/blob/main/kernels/embedding/embedding.cu" target="_blank" rel="noopener">LeetCUDA · kernels/embedding/embedding.cu</a> —— 不规则索引 Gather 的向量化按行搬运模式。</li>
+      </ul>
+      <p class="basis-note">本章有 <b>1</b> 处 <code>[判断]</code>（超短行 CSR 下 4/8 线程 Sub-Warp 相比 32 线程 Warp-per-Row 的典型吞吐提升倍率），已标出。</p>
+    </section>
+  </div>
+</details>
+
+<div class="ch-next">
+  <h2>下一章预告 · Ch05：Safe Softmax、Online Softmax 与 RMSNorm</h2>
+  <p>现在你手里已经握紧了 Warp Shuffle 与并行归约。下一章我们继续用 <b>3Blue1Brown 直觉推导</b> 揭开大模型最核心的两个非线性归一化算子：只用 4 个数推导 <b>Online Softmax</b> 如何把 3 趟显存扫描压成 1 趟，并顺手把 <b>LeetCUDA <code>softmax/</code> 与 <code>layer-norm/</code></b> 彻底读穿！</p>
+</div>
+
+</main>
+<script src="../app/toc.js"></script>
+<script src="../app/tutorial.js"></script>
+<script src="../app/code-hl.js"></script>
+</body>
+</html>

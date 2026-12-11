@@ -1,0 +1,333 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ch02 · 共享内存、Bank Conflict 与转置 / 卷积</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../app/tutorial.css">
+</head>
+<body>
+<nav id="site-nav"></nav>
+
+<main class="chapter wrap" data-ch="02">
+
+<header class="ch-head">
+  <p class="ch-kicker">Ch02 · Phase 0 · 通关 LeetGPU Transpose &amp; 1D/2D/3D Convolution</p>
+  <h1>共享内存、Bank Conflict 与转置 / 卷积</h1>
+  <p class="ch-question"><code>__shared__</code> 共享内存比显存快十几倍，为什么把矩阵搬进去做转置之后还是卡在半山腰？多加一列看似“浪费空间”的 <code>[32][33]</code> 为什么能瞬间提速 50%？</p>
+  <div class="ch-targets">
+    <span class="pill mm">主模型：OSTEP 试错破案 + 3B1B 图解</span>
+    <span class="pill lg">LeetGPU：Matrix Transpose · 1D/2D/3D Conv</span>
+    <span class="pill lc">LeetCUDA：Padding / Swizzle（bcf 前置基石）</span>
+    <span class="pill">实验：labs/ch02_transpose_conv.cu</span>
+  </div>
+</header>
+
+<div class="scoreboard">
+  <h3>本章演进记分牌 · 4096×4096 FP32 矩阵转置（RTX 4070 · 理论复制带宽 504 GB/s）</h3>
+  <div class="sb-grid">
+    <div class="sb-cell"><span class="lbl">v0 · 朴素转置（读合并、写跨步）</span><b>~115 GB/s（23% 峰值）</b> <span class="bad">写端狂发 32B 零散事务</span></div>
+    <div class="sb-cell"><span class="lbl">v1 · SMEM tile[32][32] 中转</span><b>~295 GB/s（59% 峰值）</b> <span class="bad">撞上 32-way Bank Conflict</span></div>
+    <div class="sb-cell"><span class="lbl">v2 · tile[32][33]（或 XOR Swizzle）</span><b>~430 GB/s（85%+ 峰值）</b> <span class="delta">↑ 3.7×，追平纯拷贝!</span></div>
+    <div class="sb-cell"><span class="lbl">卷积 Halo 共享内存收益</span><b>K=7 2D 卷积降 LDG 请求 ~25.9×</b> <span class="delta">片上复用消除重复全局读</span></div>
+  </div>
+</div>
+
+<!-- ══ 01 场景与撞墙 ══ -->
+<section class="s-scene" id="s-scene">
+  <h2>为什么转置天生不可能靠单步直接合并读写？</h2>
+  <p>看一行最简单的矩阵转置：<code>out[col * M + row] = in[row * N + col]</code>。哪怕你严格遵守了 Ch01 的黄金法则（<code>col</code> 绑 <code>threadIdx.x</code>）：</p>
+  <ul>
+    <li>读端 <code>in[row * N + col]</code>：同一 Warp 的 32 个线程横向读连续的 32 个 float → <b>完美合并</b>；</li>
+    <li>写端 <code>out[col * M + row]</code>：<code>col</code> 在最外层乘以 <code>M</code>，同一 Warp 相邻线程写地址相隔整整 <code>M</code> 个 float → <b>彻底跨步非合并！</b></li>
+  </ul>
+  <p>反过来让写端合并，读端又变成跨步。因为行主序矩阵转置的读方向和写方向<strong>在全局显存里永远互相垂直</strong>。唯一的破局点，就是请出 SM 片上延迟只有 ~25 周期的 <a class="concept" href="F-concepts.html#c-shared-memory">共享内存（<code>__shared__</code>）</a> 当一块“90 度转盘”。</p>
+
+  <div class="crux">
+    <span class="k">核心难题（The Crux）</span>
+    <p>把 32×32 子块搬进 <code>__shared__ float tile[32][32]</code> 后，全局显存读写都合并了——但当你从 <code>tile</code> 里按列取数时，32 个线程全撞进共享内存的同一个 <b>Bank 0</b> 排队串行。怎么既不浪费全局带宽，又让片上 32 个 Bank 全部零冲突并发？</p>
+  </div>
+</section>
+
+<!-- ══ 02 硬件与机制 ══ -->
+<section class="s-mech" id="s-mech">
+  <h2>片上转盘原理与 32-Bank 物理冲突解码</h2>
+  <p>共享内存转置分三步走，把「HBM 跨步」转移到「极快的片上 SRAM」里消化<sup><a class="fn" href="#s-basis">[1]</a></sup>：</p>
+
+  <figure class="fig" id="fig-02-1">
+    <svg viewBox="0 0 720 205" role="img" aria-label="共享内存转置三步流程：合并读入 SMEM、同步、重新映射线程并合并写出">
+      <rect x="18" y="26" width="188" height="142" rx="9" fill="var(--fig-surface)" stroke="var(--fig-a)" stroke-width="1.5"/>
+      <text x="112" y="49" text-anchor="middle" font-size="12" fill="var(--fig-a)" font-weight="600">① 合并读进 SMEM</text>
+      <text x="112" y="72" text-anchor="middle" font-size="11" fill="var(--fig-ink)">线程 (tx, ty) 读 in[y][x]</text>
+      <rect x="32" y="86" width="160" height="22" rx="4" fill="var(--fig-good)" opacity="0.3" stroke="var(--fig-good)"/>
+      <text x="112" y="101" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">tx 沿行读 → tile[ty][tx]</text>
+      <text x="112" y="148" text-anchor="middle" font-size="11" fill="var(--fig-good)">HBM 读端 100% 合并</text>
+
+      <line x1="210" y1="97" x2="250" y2="97" stroke="var(--fig-muted)" stroke-width="2"/>
+
+      <rect x="256" y="26" width="206" height="142" rx="9" fill="var(--fig-surface)" stroke="var(--fig-warn)" stroke-width="1.5"/>
+      <text x="359" y="49" text-anchor="middle" font-size="12" fill="var(--fig-warn)" font-weight="600">② 同步 + 线程角色互换</text>
+      <rect x="282" y="64" width="154" height="26" rx="5" fill="var(--fig-warn)" opacity="0.24" stroke="var(--fig-warn)"/>
+      <text x="359" y="81" text-anchor="middle" font-size="11" fill="var(--fig-warn)" font-weight="600">__syncthreads()</text>
+      <text x="359" y="114" text-anchor="middle" font-size="11" fill="var(--fig-ink)">互换 Block 坐标，读 tile[tx][ty]</text>
+      <text x="359" y="136" text-anchor="middle" font-size="11" fill="var(--fig-muted)">tx 变成第一维 → 竖着取数!</text>
+      <text x="359" y="155" text-anchor="middle" font-size="10.5" fill="var(--fig-bad)">若无 Padding → 32-way 冲突!</text>
+
+      <line x1="466" y1="97" x2="506" y2="97" stroke="var(--fig-muted)" stroke-width="2"/>
+
+      <rect x="512" y="26" width="190" height="142" rx="9" fill="var(--fig-surface)" stroke="var(--fig-c)" stroke-width="1.5"/>
+      <text x="607" y="49" text-anchor="middle" font-size="12" fill="var(--fig-c)" font-weight="600">③ 合并写回转置块</text>
+      <text x="607" y="72" text-anchor="middle" font-size="11" fill="var(--fig-ink)">写到 out[y_out][x_out]</text>
+      <rect x="530" y="86" width="154" height="22" rx="4" fill="var(--fig-good)" opacity="0.3" stroke="var(--fig-good)"/>
+      <text x="607" y="101" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">tx 再次沿目标行连续写出</text>
+      <text x="607" y="148" text-anchor="middle" font-size="11" fill="var(--fig-good)">HBM 写端也 100% 合并!</text>
+    </svg>
+    <figcaption>
+      <b>图 2-1</b> Shared Memory 矩阵转置的“两次合并”数据流
+      <span class="fig-read">这张图在说：转置块在片上完成行列调换后，原本竖着写回 HBM 的操作变回了横向连续写出，读写两端同时吃满 128B 缓存行。</span>
+    </figcaption>
+  </figure>
+
+  <p>那么第二步里的 <a class="concept" href="F-concepts.html#c-bank-conflict">32-Bank 冲突</a> 是怎么发生的？NVIDIA GPU 的共享内存物理上由 <b>32 个独立的 4 字节宽存储体（Bank 0–31）</b>组成<sup><a class="fn" href="#s-basis">[2]</a></sup>：第 <code>i</code> 个 <code>float</code> 永远落在 <code>Bank = i % 32</code>。在 <code>tile[32][32]</code> 里，第 <code>r</code> 行第 <code>c</code> 列的一维索引是 <code>32 * r + c</code>，取模 32 后<strong>只剩 <code>c</code></strong>！于是同一 Warp（<code>tx = 0..31</code> 固定 <code>ty = 0</code>）读 <code>tile[tx][0]</code> 时，32 个线程的 Bank 号全部等于 <code>0</code>，被迫排成 32 周期长队。</p>
+
+  <p>化解它有两种传奇手段——先拿前 4 个线程（<code>tx = 0, 1, 2, 3</code>，固定 <code>ty = 0</code>）手算一遍地址取模，3 秒就能看穿本质：</p>
+  <div class="calc">
+    · <b>无优化 <code>tile[32][32]</code></b>：<code>32×0→B0</code>，<code>32×1→B0</code>，<code>32×2→B0</code>，<code>32×3→B0</code> → <b>全撞进 Bank 0（32-way 冲突!）</b> <span class="mk mk-calc">[算]</span><br>
+    · <b>+1 Padding <code>tile[32][33]</code></b>：<code>33×0→B0</code>，<code>33×1→B1</code>，<code>33×2→B2</code>，<code>33×3→B3</code> → <b>32 线程全错开（0 冲突，仅多 128 B）</b> <span class="mk mk-calc">[算]</span><br>
+    · <b>XOR Swizzle <code>tile[r][c ^ r]</code></b>：<code>0→B0</code>，<code>32+(0^1)→B1</code>，<code>64+(0^2)→B2</code>，<code>96+(0^3)→B3</code> → <b>同样 0 冲突，且 0 额外空间！</b> <span class="mk mk-calc">[算]</span>
+  </div>
+
+  <div data-widget="W3"></div>
+</section>
+
+<!-- ══ 03 逐阶演进与定量 ══ -->
+<section class="s-quant" id="s-quant">
+  <h2>实战演进 1：任意矩形矩阵转置的完整 Diff（v1 → v2）</h2>
+  <p>注意 LeetGPU 的 <b>Matrix Transpose</b> 输入尺寸是任意的 <i>M</i> × <i>N</i>（不一定被 32 整除，且可能是非方阵 <i>M</i> ≠ <i>N</i>）。下面绿色 Diff 展示了从 v1 升级到零冲突 v2 只需要改<strong>一行声明</strong>（或者用 Swizzle 改两处下标），同时给出了绝对安全的越界边界检查——<strong>注意 <code>__syncthreads()</code> 绝对不能放在 <code>if</code> 里面</strong>：</p>
+
+  <div class="code-file">Matrix Transpose（任意 M × N）· v1 (32-way 冲突) → v2 (+1 Padding 零冲突)</div>
+  <pre><code class="lang-cuda">constexpr int TILE = 32;
+
+__global__ void transpose_pad(const float* __restrict__ in,
+                              float* __restrict__ out, int M, int N) {
+<span class="code-add">    // 关键 1 行：从 tile[TILE][TILE] 改为 [TILE][TILE + 1]，32-way 冲突瞬间归零！</span>
+<span class="code-add">    __shared__ float tile[TILE][TILE + 1];</span>
+
+    // ① 按输入坐标系合并读入 Shared Memory
+    int x = blockIdx.x * TILE + threadIdx.x; // 原矩阵列 col ∈ [0, N)
+    int y = blockIdx.y * TILE + threadIdx.y; // 原矩阵行 row ∈ [0, M)
+    if (y &lt; M &amp;&amp; x &lt; N) {
+        tile[threadIdx.y][threadIdx.x] = in[y * N + x];
+    }
+
+    // 铁律：全 Block 必须无条件执行 __syncthreads()，绝不可包在 if 内！
+    __syncthreads();
+
+    // ② 互换 blockIdx.x/y，按输出矩阵 (N × M) 的行主序合并写出
+    int out_x = blockIdx.y * TILE + threadIdx.x; // 转置后列 ∈ [0, M)
+    int out_y = blockIdx.x * TILE + threadIdx.y; // 转置后行 ∈ [0, N)
+    if (out_y &lt; N &amp;&amp; out_x &lt; M) {
+<span class="code-add">        // 此时沿 threadIdx.x 竖读 tile[tx][ty]：stride=33 → Bank 全部错开</span>
+<span class="code-add">        out[out_y * M + out_x] = tile[threadIdx.x][threadIdx.y];</span>
+    }
+}</code></pre>
+
+  <div class="code-file">替代方案 v2b：XOR Swizzle（零额外共享内存，仅改读写两行下标）</div>
+  <pre><code class="lang-cuda">__shared__ float tile[TILE][TILE];                         // 不需要 +1 Padding！
+<span class="code-add">if (y &lt; M &amp;&amp; x &lt; N) tile[threadIdx.y][threadIdx.x ^ threadIdx.y] = in[y * N + x];</span>
+__syncthreads();
+<span class="code-add">if (out_y &lt; N &amp;&amp; out_x &lt; M) out[out_y * M + out_x] = tile[threadIdx.x][threadIdx.y ^ threadIdx.x];</span></code></pre>
+
+  <details class="self-check">
+    <summary>30 秒自测：在上面 XOR Swizzle 里，原矩阵元素 (ty=2, tx=1) 写进了 tile 哪一格？互换后又是谁把它精确读出来的？</summary>
+    <div class="sc-body">
+      <p><b>写入时</b>：线程 <code>(tx=1, ty=2)</code> 把数写进了 <code>tile[2][1 ^ 2] = <b>tile[2][3]</b></code>。</p>
+      <p><b>读出时</b>：由于转置后行列角色互换，原本第 2 行第 1 列的元素现在位于输出块的第 1 行第 2 列（即线程 <code>tx'=2, ty'=1</code> 负责写出），它去读 <code>tile[tx'][ty' ^ tx'] = tile[2][1 ^ 2] = <b>tile[2][3]</b></code>！因为异或满足交换律 <code>a ^ b == b ^ a</code>，读写 100% 精确对位！</p>
+    </div>
+  </details>
+
+  <aside class="misconception">
+    <h3>两个极易翻车的坑（LeetGPU 提交前必查）</h3>
+    <p><b>坑 1 · 网格维度和输出步幅写混：</b>原矩阵是 <i>M</i> 行 <i>N</i> 列，所以启动网格是 <code>dim3 grid((N + 31)/32, (M + 31)/32)</code>（x 管列数 <i>N</i>，y 管行数 <i>M</i>）；转置后变成 <i>N</i> 行 <i>M</i> 列，所以写出索引一定是 <code>out_y * M + out_x</code>（乘的是 <b><i>M</i></b> 不是 <i>N</i>！）。</p>
+    <p><b>坑 2 · Block 尺寸 <code>(32, 32)</code> 还是 <code>(32, 8)</code>？</b>一个 <code>32×32</code> Block 有 1024 个线程（已达 CUDA 单 Block 上限），在某些卡上可能限制并发 Block 数；NVIDIA 官方经典版常用 <code>blockDim = (32, 8)</code>，每个线程用 <code>for (int j = 0; j &lt; 32; j += 8)</code> 循环搬 4 行，减少线程创建与同步开销的同时保持同样 32×32 的 Tile 大小<sup><a class="fn" href="#s-basis">[1]</a></sup>。</p>
+  </aside>
+
+  <h3 style="font-size:1.18rem;margin:2rem 0 .75rem">实战演进 2：1D / 2D 卷积的 Halo 光环复用（3Blue1Brown 几何复用直觉）</h3>
+  <p>卷积是另一个把 Shared Memory 威力发挥到极致的经典模型（对应 LeetGPU 的 <b>1D / 2D / 3D Convolution</b>）。计算输出区间里连续 <i>T</i> 个像素时，相邻两个像素的 <i>K</i> 宽卷积窗口重叠了 <i>K</i> − 1 个元素——如果每个线程都自己去 HBM 读，整块数据被重复读了 <i>K</i> 遍（2D 卷积更是重复 <i>K</i><sup>2</sup> 遍！）：</p>
+
+  <figure class="fig" id="fig-02-2">
+    <svg viewBox="0 0 720 180" role="img" aria-label="valid 模式下 1D 卷积 Block 主数据区与右侧 K-1 光环区载入共享内存">
+      <text x="24" y="26" font-size="12" fill="var(--fig-ink)" font-weight="600">1D 卷积（valid 模式）Shared Memory 布局：总计搬运 BLOCK + K − 1 个输入</text>
+
+      <!-- 主区间 -->
+      <rect x="24" y="44" width="510" height="46" rx="5" fill="var(--fig-a)" opacity="0.25" stroke="var(--fig-a)" stroke-width="1.6"/>
+      <text x="279" y="64" text-anchor="middle" font-size="12" fill="var(--fig-a)" font-weight="600">本 Block 主区间（BLOCK 个输出点起始对齐的输入）</text>
+      <text x="279" y="81" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">所有线程协力把整条 [base, base + BLOCK + K − 1) 搬进 __shared__</text>
+
+      <!-- 右单侧 Halo（valid 模式，same 模式则左右各 R 个） -->
+      <rect x="540" y="44" width="156" height="46" rx="5" fill="var(--fig-warn)" opacity="0.28" stroke="var(--fig-warn)" stroke-width="1.4"/>
+      <text x="618" y="64" text-anchor="middle" font-size="11" fill="var(--fig-warn)" font-weight="600">右 Halo（K − 1 个）</text>
+      <text x="618" y="81" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">same 模式则左右各 R 个</text>
+
+      <rect x="24" y="108" width="672" height="54" rx="7" fill="var(--fig-surface)" stroke="var(--fig-line)"/>
+      <text x="360" y="130" text-anchor="middle" font-size="11" fill="var(--fig-ink)">小卷积核权重放进 __constant__ 内存 → 同 Warp 广播命中常量缓存时近似单周期吞吐</text>
+      <text x="360" y="150" text-anchor="middle" font-size="11" fill="var(--fig-good)">2D valid 卷积同理：共享内存开 (TILE + KH − 1) × (TILE + KW − 1)，协同 1D 循环加载绝不漏角！</text>
+    </svg>
+    <figcaption>
+      <b>图 2-2</b> 卷积共享内存 Tile + Halo 光环布局（与下方 <code>valid</code> 代码严格对应）
+      <span class="fig-read">这张图在说：卷积优化的核心是让相邻线程把重叠窗口只发起 1 次全局加载放进共享内存，再在片上复用 <i>K</i>（或 <i>K</i><sup>2</sup>）次。</span>
+    </figcaption>
+  </figure>
+
+  <div class="calc">
+    以 2D 卷积（<code>TILE = 16</code>，核 <code>K = 7</code>，每个输出需 49 次输入读）为例：<br>
+    · 朴素直读全局内存：每 16×16 输出块需发起 256 × 49 = <b>12,544 次</b> <code>LDG</code> 请求（靠 L1/L2 缓存拦截一部分，但依然承受极高 L1 压力） <span class="mk mk-calc">[算]</span><br>
+    · SMEM Tile + Halo：只需加载 (16 + 6)² = <b>484 个</b>输入元素进共享内存（占 1.9 KB）<br>
+    · <code>LDG</code> 全局访存请求缩减比 = 12,544 ÷ 484 ≈ <b>25.9×</b>！（核越大，Shared Memory 复用红利越惊人） <span class="mk mk-calc">[算]</span>
+  </div>
+
+  <div class="code-file">2D Convolution（valid 模式）· 协同循环加载 (TILE + K - 1)² 零漏角写法</div>
+  <pre><code class="lang-cuda">// 优雅通用的协作加载：不论 K 多大，都不需要手写 4 边 + 4 角的分支判断！
+template&lt;int TILE&gt;
+__global__ void conv2d_smem(const float* __restrict__ in,
+                            const float* __restrict__ kernel,
+                            float* __restrict__ out,
+                            int H, int W, int KH, int KW) {
+    extern __shared__ float smem[]; // 动态共享内存（长度运行期通过 &lt;&lt;&lt;grid, block, bytes&gt;&gt;&gt; 第 3 参数传入！）
+    int sm_h = TILE + KH - 1;
+    int sm_w = TILE + KW - 1;
+    int out_h = H - KH + 1;
+    int out_w = W - KW + 1;
+
+    int base_y = blockIdx.y * TILE;
+    int base_x = blockIdx.x * TILE;
+    int tid = threadIdx.y * blockDim.x + threadIdx.x;
+    int nthreads = blockDim.x * blockDim.y;
+
+<span class="code-add">    // 块内所有线程按 1D 步长协力填满整个 (sm_h × sm_w) 共享内存（天然合并读 + 绝不漏角）</span>
+<span class="code-add">    for (int i = tid; i &lt; sm_h * sm_w; i += nthreads) {</span>
+<span class="code-add">        int sy = i / sm_w, sx = i % sm_w;</span>
+<span class="code-add">        int gy = base_y + sy, gx = base_x + sx;</span>
+<span class="code-add">        smem[i] = (gy &lt; H &amp;&amp; gx &lt; W) ? in[gy * W + gx] : 0.0f;</span>
+<span class="code-add">    }</span>
+    __syncthreads();
+
+    int oy = base_y + threadIdx.y;
+    int ox = base_x + threadIdx.x;
+    if (oy &lt; out_h &amp;&amp; ox &lt; out_w) {
+        float acc = 0.0f;
+        for (int ky = 0; ky &lt; KH; ++ky)
+            for (int kx = 0; kx &lt; KW; ++kx)
+                acc += smem[(threadIdx.y + ky) * sm_w + (threadIdx.x + kx)]
+                     * kernel[ky * KW + kx];
+        out[oy * out_w + ox] = acc;
+    }
+}</code></pre>
+</section>
+
+<!-- ══ 04 权衡与失效边界 ══ -->
+<section class="s-limits" id="s-limits">
+  <h2>Shared Memory 的容量悬崖与 3D 卷积陷阱</h2>
+  <p>共享内存虽快，但要严格区分两个概念：<b>单 Block 默认静态上限是 48 KB</b>（超出必须用 <code>cudaFuncSetAttribute</code> 申请动态扩展），而<b>每 SM 总物理容量</b>在 SM 8.9（RTX 4070）上是 <b>100 KB</b>（最多并发 2 个 48 KB 静态块，单块动态上限 99 KB；A100 为 164 KB，H100 为 228 KB）<sup><a class="fn" href="#s-basis">[2]</a></sup>。每个 Block 申请得越多，同一 SM 上能并发驻留的 Block 数就越少，呈阶梯式断崖：</p>
+
+  <figure class="fig" id="fig-02-3">
+    <svg viewBox="0 0 720 220" role="img" aria-label="每 Block 共享内存申请量与 SM 驻留 Block 数的阶梯权衡曲线">
+      <line x1="66" y1="176" x2="684" y2="176" stroke="var(--fig-ink)" stroke-width="1.5"/>
+      <line x1="66" y1="24" x2="66" y2="176" stroke="var(--fig-ink)" stroke-width="1.5"/>
+      <text x="375" y="208" text-anchor="middle" font-size="11.5" fill="var(--fig-muted)">每 Block 申请的 Shared Memory（KB · 以 SM 可用 96 KB 为例）</text>
+      <text x="24" y="100" text-anchor="middle" font-size="11.5" fill="var(--fig-muted)" transform="rotate(-90 24 100)">SM 最大驻留 Block 数</text>
+
+      <!-- 阶梯线：<=16KB -> 6; 16-19.2 -> 5; 19.2-24 -> 4; 24-32 -> 3; 32-48 -> 2; 48-96 -> 1 -->
+      <polyline points="66,38 158,38 158,60 224,60 224,82 300,82 300,104 388,104 388,128 506,128 506,154 666,154"
+                fill="none" stroke="var(--fig-a)" stroke-width="2.5"/>
+
+      <!-- 刻度与标注（全部位于台阶正中上方，不撞竖线） -->
+      <text x="112" y="32" text-anchor="middle" font-size="10.5" fill="var(--fig-good)" font-weight="600">6 Blks</text>
+      <text x="191" y="54" text-anchor="middle" font-size="10.5" fill="var(--fig-good)">5 Blks</text>
+      <text x="262" y="76" text-anchor="middle" font-size="10.5" fill="var(--fig-a)">4 Blks</text>
+      <text x="344" y="98" text-anchor="middle" font-size="10.5" fill="var(--fig-warn)">3 Blks</text>
+      <text x="447" y="122" text-anchor="middle" font-size="10.5" fill="var(--fig-warn)">2 Blks</text>
+      <text x="592" y="148" text-anchor="middle" font-size="10.5" fill="var(--fig-bad)" font-weight="600">仅 1 Block（延迟隐藏受限!）</text>
+
+      <text x="158" y="191" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">16</text>
+      <text x="224" y="191" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">19.2</text>
+      <text x="300" y="191" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">24</text>
+      <text x="388" y="191" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">32</text>
+      <text x="506" y="191" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">48</text>
+      <text x="666" y="191" text-anchor="middle" font-size="10.5" fill="var(--fig-bad)">96 KB</text>
+    </svg>
+    <figcaption>
+      <b>图 2-3</b> 每 Block 共享内存占用对 SM 驻留 Block 数的阶梯断崖效应
+      <span class="fig-read">这张图在说：在 96 KB/SM 配额下，只要多申请 1 KB（例如从 48 KB 变成 49 KB），驻留 Block 数就会直接从 2 掉成 1——Occupancy 瞬间腰斩。</span>
+    </figcaption>
+  </figure>
+
+  <ul>
+    <li><b>失效边界 1 · 3D Convolution 严禁暴力 3D Shared Memory</b>：三维块不仅线程数暴涨（<code>16×16×16 = 4096</code> 直接超单 Block 1024 线程硬上限！只能开到 <code>8×8×8 = 512</code> 线程），体积也按立方爆炸——例如输出 tile <code>16³</code> 配 <code>K = 9</code> 光环需要 24<sup>3</sup> × 4 B = 54 KB（KiB）直接爆掉默认 48 KB 上限！标准工程解法是 <b>2.5D Tiling</b>：只开 2D 线程块（如 <code>16×16</code>）把当前 Z 层的 2D 平面（X–Y）缓存在 Shared Memory，沿深度 Z 轴在循环里逐片滑窗推进。</li>
+    <li><b>失效边界 2 · 极小卷积核（如 1D <i>K</i> = 3）的边际收益</b>：现代 Ada/Hopper 的 L1 缓存已经很大，极小核的直读版常常也能在 L1 里命中大部分邻域，此时手写复杂 Halo 的净收益可能只有 10%–20% <span class="mk mk-judge">[判断]</span>；核越大（<i>K</i> ≥ 5），Shared Memory 优势越压倒性。</li>
+    <li><b>失效边界 3 · 同地址广播（Broadcast）不是冲突</b>：32 个线程同时读 <code>smem[0]</code> 触发硬件广播机制，1 周期完成，不要误以为这是 Bank Conflict 而乱加 Padding。</li>
+  </ul>
+</section>
+
+<!-- ══ 05 实战：LeetGPU + LeetCUDA ══ -->
+<section class="s-lab" id="s-lab">
+  <h2>双轨实战：攻克 Transpose + 1D/2D/3D Conv，打牢 LeetCUDA <code>bcf</code> 地基</h2>
+  <div class="lab-meta">
+    <span class="plat">主轨：LeetGPU（4 题）</span>
+    <span class="plat">本地验证：RTX 4070 / Colab</span>
+    <span>预估耗时：60 分钟</span>
+  </div>
+
+  <div class="track lg-track">
+    <h3>LeetGPU 本章通关清单（去 <a href="B-leetgpu-map.html">附录 B</a> 打勾）</h3>
+    <ol>
+      <li><b><a href="https://leetgpu.com/challenges/matrix-transpose" target="_blank" rel="noopener">Matrix Transpose（Easy）</a></b>：先交 v0 朴素版测一次基准耗时，再改成本章的 v2（<code>tile[32][33]</code>），亲眼看耗时跳水；最后试着把 <code>tile[32][33]</code> 改成零空间浪费的 <code>tile[32][32]</code> + <code>tile[r][c ^ r]</code>（XOR Swizzle）再交一次！</li>
+      <li><b>1D Convolution（Easy）</b>：核对题目是 <code>valid</code>（输出长 <i>N</i> − <i>K</i> + 1）还是 <code>same</code>（补零对齐），实现 <code>__shared__</code> Halo 加载；小核时可对比 <code>__constant__</code> 效果。</li>
+      <li><b>2D Convolution（Medium）</b>：直接套用本章的协同 1D 循环加载模板，注意动态共享内存字节数要在 <code>&lt;&lt;&lt;grid, block, smem_bytes&gt;&gt;&gt;</code> 第三个参数里传入！</li>
+      <li><b>3D Convolution（Medium）</b>：先算 <code>(TILE + K - 1)³ × 4</code> 是否超 48 KB；用小 Tile（如 <code>8×8×8</code>）或 2.5D Z-轴滑窗通关。</li>
+    </ol>
+  </div>
+
+  <div class="track lc-track">
+    <h3>LeetCUDA 源码衔接 · 为什么 <code>bcf</code> 和 <code>swizzle</code> 到处都是？</h3>
+    <p>在 <a href="C-leetcuda-guide.html">附录 C</a> 你已经看到 <code>sgemm_t_8x8_sliced_k_f32x4_bcf_dbuf</code> 和 <code>hgemm_mma_swizzle</code>。它们的底层机制就是本章学完的这两个武器：<b>Ch06 的 SGEMM</b> 把 <i>A</i> 矩阵转置写进 Shared Memory 时会用到 Padding（<code>bcf</code>）；<b>Ch07 的 HGEMM</b> 在用 <code>ldmatrix</code> 从 Shared Memory 往 Tensor Core 搬数时，因为 128-bit 宽加载更容易触发 Bank Conflict，会直接采用 <b>XOR Swizzle</b>。</p>
+  </div>
+
+  <div class="verify">
+    <b>本章验证点：</b>编译运行 <a href="../labs/ch02_transpose_conv.cu">labs/ch02_transpose_conv.cu</a>（内含非方阵 <code>4099 × 2051</code> 全五版本转置正确性校验、4096×4096 五版本带宽对比［含 32×8 4-Row ILP］+ 1D 卷积 CPU 校验与提速对比）：
+    <pre><code class="lang-bash">nvcc -O3 -arch=sm_89 --ptxas-options=-v cuda-tutorial/labs/ch02_transpose_conv.cu -o ch02_lab
+./ch02_lab</code></pre>
+    预期观察：① 非方阵转置与 1D 卷积的 <code>max_abs_err == 0</code>；② <code>v2 (+1 Padding)</code> 与 <code>v2b (XOR Swizzle)</code> 的有效带宽显著领先 <code>v0 (朴素)</code> <b>2.5×–4×</b>，并接近 Ch01 的纯拷贝上限。
+  </div>
+</section>
+
+<!-- ══ 折叠考据抽屉 ══ -->
+<details class="ref-drawer">
+  <summary>展开本章参考资料与依据核查（5 份一手源 · 1 处 [判断]）</summary>
+  <div class="ref-inner">
+    <section class="s-basis" id="s-basis">
+      <ul>
+        <li>[1] NVIDIA 官方技术博客：<a href="https://developer.nvidia.com/blog/efficient-matrix-transpose-cuda-cc/" target="_blank" rel="noopener">Efficient Matrix Transpose in CUDA C/C++</a>（<code>tile[32][33]</code> 与 <code>32×8</code> 循环经典拆解）· <a href="https://developer.nvidia.com/blog/using-shared-memory-cuda-cc/" target="_blank" rel="noopener">Using Shared Memory in CUDA C/C++</a>。</li>
+        <li>[2] <a href="https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#shared-memory-and-memory-banks" target="_blank" rel="noopener">NVIDIA CUDA C++ Best Practices · Shared Memory and Memory Banks</a> —— 32-Bank 物理冲突、广播机制与 Padding 规范。</li>
+        <li>[3] <a href="https://modal.com/gpu-glossary/device-software/shared-memory" target="_blank" rel="noopener">Modal GPU Glossary · Shared Memory</a> —— SM 片上共享内存架构与 Bank 冲突直觉。</li>
+        <li>[4] <a href="https://github.com/srush/GPU-Puzzles/blob/main/GPU_puzzlers.ipynb" target="_blank" rel="noopener">Sasha Rush · GPU_puzzlers.ipynb</a> —— Puzzle 7–11 Shared Memory、Pooling 与 1D 卷积练习。</li>
+        <li>[5] <a href="https://hpcwiki.io/docs/gpu" target="_blank" rel="noopener">HPC-Wiki · GPU 编程专题文档</a> —— 共享内存 Bank Conflict 消除、Padding 与 XOR Swizzle 推导。</li>
+      </ul>
+      <p class="basis-note">本章有 <b>1</b> 处 <code>[判断]</code>（极小核 <i>K</i> = 3 在现代 L1 缓存下手动 Shared Memory 净收益区间 10%–20%），已标出。</p>
+    </section>
+  </div>
+</details>
+
+<div class="ch-next">
+  <h2>下一章预告 · Ch03：Warp 原语、归约（Reduction）与直方图</h2>
+  <p>到此你已经拿下了 <b>GPU 硬件心智 + 合并访存 + 向量化 + 共享内存 + Bank Conflict</b> 五大基本功。下一章我们进入 <b>Phase 1</b>：看一句全局 <code>atomicAdd</code> 如何把显卡堵死，再用三级 Warp Shuffle 归约与共享内存私有化一举攻克 Reduction、Dot Product、Histogram 与 LeetCUDA <code>sgemv/</code>！</p>
+</div>
+
+</main>
+<script src="../app/toc.js"></script>
+<script src="../app/widgets/w3.js"></script>
+<script src="../app/tutorial.js"></script>
+<script src="../app/code-hl.js"></script>
+</body>
+</html>

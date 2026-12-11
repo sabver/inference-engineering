@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>附录 D · 硬件规格与 PTX 指令速查卡</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../app/tutorial.css">
+</head>
+<body>
+<nav id="site-nav"></nav>
+
+<main class="chapter wrap wide" data-ch="D">
+<header class="ch-head">
+  <p class="ch-kicker">附录 D · Diátaxis Reference · 案头硬件与汇编速查卡</p>
+  <h1>NVIDIA GPU 硬件规格与 PTX 指令速查卡</h1>
+  <p class="ch-question">写 Kernel 算 Occupancy、算 Roofline 拐点、手敲 <code>cp.async / ldmatrix / mma.sync / nvcc / ncu</code> 命令时，直接翻这一页查准数字与语法。</p>
+</header>
+
+<div class="apx-card">
+  <h2>1. 五大代表 GPU 硬件规格与 Roofline 基准卡（Dense 非稀疏峰值）</h2>
+  <p style="font-size:.88rem;color:var(--muted)">注：下表 TFLOPS 均为 <b>Dense（非 2:4 稀疏）</b>理论峰值；真实算子通常以 80%–95% 的实测带宽与算力为工程天花板。</p>
+  <div class="apx-scroll">
+  <table class="apx-table">
+    <thead>
+      <tr>
+        <th>GPU 型号</th>
+        <th>架构 / <code>-arch</code></th>
+        <th>SM 数量</th>
+        <th>SMEM/SM · Regs/SM</th>
+        <th>显存与带宽</th>
+        <th>FP32 / FP16 Dense</th>
+        <th>FP8 / FP4 Dense</th>
+        <th>标志性硬件指令</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><b>RTX 4070</b><br><span style="font-size:.78rem;color:var(--muted)">（本地主力基准）</span></td>
+        <td>Ada Lovelace<br><code>sm_89</code></td>
+        <td>46</td>
+        <td>100 KB · 64K×32b</td>
+        <td>12 GB GDDR6X<br><b>504 GB/s</b></td>
+        <td>29.15 TF / <b>58.3 TF</b> (FP32 累加)<br><span style="font-size:.78rem;color:var(--muted)">FP16 累加 116.6 TF · 拐点 FP32 ~58 / FP16(FP32acc) ~116 / (FP16acc) ~231</span></td>
+        <td><b>116.6 TF</b> (FP32) / <b>233.2 TF</b> (FP16) / —</td>
+        <td><code>cp.async</code> · <code>ldmatrix</code> · <code>mma.m16n8k16</code> · FP8</td>
+      </tr>
+      <tr>
+        <td><b>NVIDIA L4</b><br><span style="font-size:.78rem;color:var(--muted)">（Colab 常用）</span></td>
+        <td>Ada Lovelace<br><code>sm_89</code></td>
+        <td>58</td>
+        <td>100 KB · 64K×32b</td>
+        <td>24 GB GDDR6<br><b>300 GB/s</b></td>
+        <td>30.3 TF / <b>121 TF</b><br><span style="font-size:.78rem;color:var(--muted)">FP32/FP16 累加均满速 · FP16 拐点 ~403</span></td>
+        <td><b>242 TF</b> / —</td>
+        <td>与 RTX 4070 同为 SM 8.9 完整指令集</td>
+      </tr>
+      <tr>
+        <td><b>A100 SXM 80G</b><br><span style="font-size:.78rem;color:var(--muted)">（经典训练卡）</span></td>
+        <td>Ampere<br><code>sm_80</code></td>
+        <td>108</td>
+        <td>164 KB · 64K×32b</td>
+        <td>80 GB HBM2e<br><b>2,039 GB/s</b></td>
+        <td>19.5 TF / <b>312 TF</b><br><span style="font-size:.78rem;color:var(--muted)">FP16 拐点 ~153</span></td>
+        <td>— / —</td>
+        <td>首发 <code>cp.async</code> · <code>mma.m16n8k16</code> · BF16 / TF32</td>
+      </tr>
+      <tr>
+        <td><b>H100 SXM 80G</b><br><span style="font-size:.78rem;color:var(--muted)">（大模型主力）</span></td>
+        <td>Hopper<br><code>sm_90a</code></td>
+        <td>132</td>
+        <td>228 KB · 64K×32b</td>
+        <td>80 GB HBM3<br><b>3,350 GB/s</b></td>
+        <td>67 TF / <b>989 TF</b><br><span style="font-size:.78rem;color:var(--muted)">FP16 拐点 ~295</span></td>
+        <td><b>1,979 TF</b> / —</td>
+        <td><code>TMA</code> · <code>WGMMA</code> · Cluster · <code>setmaxnreg</code></td>
+      </tr>
+      <tr>
+        <td><b>B200 SXM 192G</b><br><span style="font-size:.78rem;color:var(--muted)">（最新一代）</span></td>
+        <td>Blackwell<br><code>sm_100a</code></td>
+        <td>148</td>
+        <td>228 KB · 64K×32b<br>+ <b>256 KB TMEM</b></td>
+        <td>192 GB HBM3e<br><b>8,000 GB/s</b></td>
+        <td>75 TF (HGX；GB200 ~80 TF) / <b>2,250 TF</b><br><span style="font-size:.78rem;color:var(--muted)">拐点 FP16 ~281 · FP8 ~563 · FP4 ~1,125</span></td>
+        <td><b>4,500 TF</b> / <b>9,000 TF (NVFP4)</b></td>
+        <td><code>tcgen05.mma</code> (UMMA) · TMEM · 2-SM CTA · NVFP4</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+</div>
+
+<div class="apx-card">
+  <h2>2. 高频 CUDA 内建原语与内联 PTX 指令速查表</h2>
+  <div class="apx-scroll">
+  <table class="apx-table">
+    <thead>
+      <tr>
+        <th>类别</th>
+        <th>指令 / 原语</th>
+        <th>最低架构</th>
+        <th>核心语义与典型用途</th>
+        <th>精讲章节</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><b>Warp 原语</b></td>
+        <td><code>__shfl_down_sync(0xffffffff, v, delta)</code></td>
+        <td>SM 3.0+（SM 7.0+ 强制 <code>_sync</code>）</td>
+        <td>向下偏移 <code>delta</code> 隔空读队友寄存器，5 步把 32 个数归约到 Lane 0</td>
+        <td><a href="03-warp-reduce-histogram.html">Ch03 →</a></td>
+      </tr>
+      <tr>
+        <td><b>Warp 原语</b></td>
+        <td><code>__shfl_xor_sync(0xffffffff, v, mask)</code></td>
+        <td>SM 3.0+（SM 7.0+ 强制 <code>_sync</code>）</td>
+        <td>蝴蝶交换归约，5 步后全部 32 个 Lane 同时拿到最终总和 / 最大值（Softmax/RMSNorm）</td>
+        <td><a href="05-online-softmax-rmsnorm.html">Ch05 →</a></td>
+      </tr>
+      <tr>
+        <td><b>快速数学</b></td>
+        <td><code>rsqrtf(x)</code> / <code>exp2f(x * 1.44269504f)</code></td>
+        <td>全系</td>
+        <td>配合 <code>--use_fast_math</code>（或 <code>__expf</code> / <code>__frsqrt_rn</code>）直通 SFU 单指令近似倒数开方（RMSNorm）与以 2 为底指数（FlashAttention 省 10%–20%）</td>
+        <td><a href="05-online-softmax-rmsnorm.html">Ch05</a> · <a href="10-flashattention.html">Ch10</a></td>
+      </tr>
+      <tr>
+        <td><b>异步拷贝</b></td>
+        <td><code>cp.async.cg.shared.global [dst], [src], 16;</code></td>
+        <td>SM 8.0+</td>
+        <td>绕过寄存器把 16 字节从 HBM/L2 直接异步搬进 SMEM（<code>.cg</code> 跳过 L1 仅限 16B，防污染）</td>
+        <td><a href="07-tensor-core-hgemm.html">Ch07 →</a></td>
+      </tr>
+      <tr>
+        <td><b>异步同步</b></td>
+        <td><code>cp.async.commit_group;</code> / <code>cp.async.wait_group N;</code></td>
+        <td>SM 8.0+</td>
+        <td>提交异步拷贝批次并仅等待至多 <code>N</code> 组在途（3-Stage 主循环常用 <code>wait_group 1</code>）</td>
+        <td><a href="07-tensor-core-hgemm.html">Ch07 →</a></td>
+      </tr>
+      <tr>
+        <td><b>矩阵加载</b></td>
+        <td><code>ldmatrix.sync.aligned.m8n8.x4.shared.b16</code></td>
+        <td>SM 7.5+</td>
+        <td>Warp 32 线程从 SMEM 一次把 4 块 8×8 FP16 按 MMA 精确布局装进 4 个寄存器（加 <code>.trans</code> 硬件转置）</td>
+        <td><a href="07-tensor-core-hgemm.html">Ch07 →</a></td>
+      </tr>
+      <tr>
+        <td><b>Tensor Core</b></td>
+        <td><code>mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32</code></td>
+        <td>SM 8.0+</td>
+        <td>Warp 级 FP16 矩阵乘累加（FP32 累加器），单条指令完成 4,096 FLOPs</td>
+        <td><a href="07-tensor-core-hgemm.html">Ch07 →</a></td>
+      </tr>
+      <tr>
+        <td><b>Hopper 搬运</b></td>
+        <td><code>cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes</code></td>
+        <td>SM 9.0+</td>
+        <td>TMA 硬件异步搬整块 2D Tile + 自动 Swizzle + 配合 <code>mbarrier</code> 完成字节数通知</td>
+        <td><a href="09-hopper-blackwell-streamk.html">Ch09 →</a></td>
+      </tr>
+      <tr>
+        <td><b>Hopper 计算</b></td>
+        <td><code>wgmma.mma_async.sync.aligned.m64nNk16</code></td>
+        <td>SM 9.0a</td>
+        <td>128 线程 Warp Group 异步大矩阵乘，支持直接从 SMEM 读 A/B 操作数</td>
+        <td><a href="09-hopper-blackwell-streamk.html">Ch09 →</a></td>
+      </tr>
+      <tr>
+        <td><b>Blackwell</b></td>
+        <td><code>tcgen05.mma.cta_group::2.kind::mxf4nvf4.block_scale</code></td>
+        <td>SM 10.0a</td>
+        <td>单线程发射、双 SM 协作、累加器直驻 256 KB TMEM、原生 1×16 微块缩放 NVFP4</td>
+        <td><a href="09-hopper-blackwell-streamk.html">Ch09</a> · <a href="11-low-precision-quant.html">Ch11</a></td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+</div>
+
+<div class="apx-card">
+  <h2>3. 核心公式与命令行案头速查</h2>
+  <div class="apx-scroll">
+  <table class="apx-table">
+    <thead>
+      <tr>
+        <th>速查主题</th>
+        <th>公式 / 标准写法</th>
+        <th>工程要点</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><b>有效显存带宽</b></td>
+        <td><code>BW (GB/s) = (Bytes_Read + Bytes_Write) / (t_ms × 1e6)</code></td>
+        <td>Elementwise / Softmax 跑上峰值 80%+（RTX 4070 ≥ 400 GB/s）即算优秀</td>
+      </tr>
+      <tr>
+        <td><b>GEMM 有效算力</b></td>
+        <td><code>TFLOPS = (2.0 × M × N × K) / (t_ms × 1e9)</code></td>
+        <td>注意 1 次乘加 FMA 计为 2 FLOPs；FlashAttention 前向约 <code>4·B·H·N²·d</code>（Causal 减半）</td>
+      </tr>
+      <tr>
+        <td><b>CuTe Swizzle 公式</b></td>
+        <td><code>swz(idx) = idx ^ ((idx &amp; (((1&lt;&lt;B)-1) &lt;&lt; (M+S))) &gt;&gt; S)</code></td>
+        <td>FP16 128B 行宽标准配置 <code>Swizzle&lt;3, 3, 3&gt;</code>：保低 8 个 half (16B) 连续且 0 Bank 冲突</td>
+      </tr>
+      <tr>
+        <td><b>查寄存器与 Spill</b></td>
+        <td><code>nvcc -O3 -arch=sm_89 --ptxas-options=-v foo.cu -o foo</code></td>
+        <td>盯死 <code>spill stores</code> / <code>spill loads</code> 必须为 <b>0 bytes</b>；单线程常用甜区 ≤ 128 regs</td>
+      </tr>
+      <tr>
+        <td><b>nsys 热点统计</b></td>
+        <td><code>nsys profile -f true -t cuda,nvtx -o rep ./app &amp;&amp; nsys stats rep.nsys-rep</code></td>
+        <td>第一步必跑！先确认没有大段 CPU Launch 气泡或隐藏同步（<code>-f true</code> 允许覆盖旧报告）</td>
+      </tr>
+      <tr>
+        <td><b>ncu 定点精准采数</b></td>
+        <td><code>ncu -f -k "regex:my_kern" --launch-skip 2 --launch-count 1 --set full -o out ./app</code></td>
+        <td>绝不裸扫全循环！只抓 Warmup 后 1 次调用，进 GUI 看 SOL% + Roofline + Top Stall</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+</div>
+</main>
+
+<script src="../app/toc.js"></script>
+<script src="../app/tutorial.js"></script>
+</body>
+</html>

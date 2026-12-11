@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>附录 B · LeetGPU 通关地图</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../app/tutorial.css">
+<style>
+.lg-cb{width:1.05rem;height:1.05rem;accent-color:var(--done);cursor:pointer}
+.lg-row.done td{opacity:.68}
+.lg-row.done td:nth-child(2){text-decoration:line-through}
+.lg-meter{display:flex;align-items:center;gap:.75rem;flex-wrap:wrap;background:var(--surface);border:1px solid var(--line);border-radius:11px;padding:.9rem 1.1rem;margin:1rem 0}
+.lg-bar{flex:1 1 12rem;height:8px;background:var(--surface-2);border-radius:99px;overflow:hidden}
+.lg-bar i{display:block;height:100%;width:0;background:var(--done);transition:width .25s}
+.lg-stat{font:600 .82rem/1 var(--font-m);color:var(--done)}
+.ch-pill{display:inline-block;font:600 .7rem/1 var(--font-m);padding:.22rem .45rem;border-radius:4px;text-decoration:none}
+.ch-pill.live{background:var(--accent-soft);color:var(--accent)}
+.ch-pill.plan{background:var(--surface-2);color:var(--muted)}
+</style>
+</head>
+<body>
+<nav id="site-nav"></nav>
+
+<main class="chapter wrap wide" data-ch="B">
+<header class="ch-head">
+  <p class="ch-kicker">附录 B · 实战刷题主线</p>
+  <h1>LeetGPU 通关地图与进度台</h1>
+  <p class="ch-question">30 道核心题该按什么顺序刷？每一题对应本教程哪一章、考哪项硬件机制、有哪些隐藏边界坑？</p>
+</header>
+
+<div class="lg-meter">
+  <span class="lg-stat" id="lg-stat">已通关 0 / 30</span>
+  <div class="lg-bar"><i id="lg-fill"></i></div>
+  <a href="https://leetgpu.com/challenges" target="_blank" rel="noopener" style="font:600 .8rem/1 var(--font-m);text-decoration:none">打开 LeetGPU 题库 ↗</a>
+</div>
+
+<div class="apx-bar">
+  <input type="search" id="lg-q" placeholder="搜索题名、考点（如 Transpose、Softmax、Scan、GEMM、Bank Conflict…）" autocomplete="off">
+  <select id="lg-diff">
+    <option value="all">全部难度</option>
+    <option value="Easy">Easy</option>
+    <option value="Medium">Medium</option>
+    <option value="Hard">Hard</option>
+  </select>
+  <select id="lg-phase">
+    <option value="all">全部阶段</option>
+    <option value="p0">Phase 0（Ch00–02）</option>
+    <option value="p1">Phase 1（Ch03–05）</option>
+    <option value="p2">Phase 2（Ch06–09）</option>
+    <option value="p3">Phase 3（Ch10–13）</option>
+  </select>
+  <span class="count" id="lg-count">显示 30 / 30 题</span>
+</div>
+
+<div class="apx-scroll">
+<table class="apx-table" id="lg-table">
+  <thead>
+    <tr>
+      <th>通关</th>
+      <th>LeetGPU 题目</th>
+      <th>难度</th>
+      <th>对应章节</th>
+      <th>核心 CUDA 考点与冲榜技巧</th>
+      <th>推荐赛道</th>
+    </tr>
+  </thead>
+  <tbody id="lg-body"></tbody>
+</table>
+</div>
+
+<div class="apx-card" style="margin-top:1.5rem">
+  <h2>刷题策略：先过正确性，再冲性能榜</h2>
+  <ul>
+    <li><b>第一遍（AC 优先）</b>：先把线程边界检查（<code>if (idx &lt; N)</code>）、网格向上取整（<code>(N + block - 1) / block</code>）、非 2 的幂次维度和浮点精度误差处理干净。</li>
+    <li><b>第二遍（冲带宽 / 算力上限）</b>：对访存密集题（Vector Add / ReLU / Softmax / Transpose）加 <code>float4</code> 向量化与 <code>+1</code> Padding；对计算密集题（GEMM / Attention）升级到 Shared Memory Tiling → Register Tiling → Tensor Core。</li>
+    <li><b>第三遍（跨 DSL 视野）</b>：学完 Ch08 / Ch12 后，挑 5 道经典题分别用 <b>CuTe DSL</b> 与 <b>Triton</b> 重刷，感受抽象层级带来的代码量与性能取舍。</li>
+  </ul>
+</div>
+</main>
+
+<script src="../app/toc.js"></script>
+<script src="../app/tutorial.js"></script>
+<script>
+(function () {
+  var KEY = "cuda-tutorial-leetgpu";
+  var done = {};
+  try { done = JSON.parse(localStorage.getItem(KEY) || "{}") || {}; } catch (e) {}
+
+  var PROBLEMS = [
+    { id:"vector-add", name:"Vector Addition", diff:"Easy", phase:"p0", ch:"01", file:"01-simt-coalescing.html", tip:"1D 线程索引、Grid-Stride Loop、float4 128-bit 向量化 + 尾部非对齐处理", track:"CUDA / Triton" },
+    { id:"matrix-add", name:"Matrix Addition", diff:"Easy", phase:"p0", ch:"01", file:"01-simt-coalescing.html", tip:"行主序展平为 1D 连续合并访存，或 2D Grid 让 threadIdx.x 沿列走", track:"CUDA" },
+    { id:"matrix-copy", name:"Matrix Copy", diff:"Easy", phase:"p0", ch:"01", file:"01-simt-coalescing.html", tip:"纯带宽上限测试（HBM 拷贝基准），对比标量拷贝 vs float4 向量化拷贝", track:"CUDA" },
+    { id:"color-inv", name:"Color Inversion", diff:"Easy", phase:"p0", ch:"01", file:"01-simt-coalescing.html", tip:"RGBA 4 字节紧凑布局（uchar4 一次读 1 像素，保持 Alpha 通道不变）", track:"CUDA" },
+    { id:"reverse-arr", name:"Reverse Array", diff:"Easy", phase:"p0", ch:"01", file:"01-simt-coalescing.html", tip:"原地交换只需启动 N/2 个线程；注意避免读写同一位置导致竞态", track:"CUDA" },
+    { id:"relu", name:"ReLU / Leaky ReLU", diff:"Easy", phase:"p0", ch:"01", file:"01-simt-coalescing.html", tip:"fmaxf(0.0f, x) 无分支替代 if/else，避免潜在 Warp 分支发散 + float4 打包", track:"CUDA" },
+    { id:"silu-swiglu", name:"SiLU / SwiGLU", diff:"Easy", phase:"p0", ch:"01", file:"01-simt-coalescing.html", tip:"LLM FFN 门控激活融合（单次 HBM 读写完成 sigmoid + 逐元素乘），对应 LeetCUDA elementwise", track:"CUDA / Triton" },
+    { id:"clipping", name:"Value Clipping", diff:"Easy", phase:"p0", ch:"01", file:"01-simt-coalescing.html", tip:"fminf(hi, fmaxf(lo, x)) 寄存器内完成裁剪 + 向量化", track:"CUDA" },
+    { id:"interleave", name:"Interleave Arrays", diff:"Easy", phase:"p0", ch:"01", file:"01-simt-coalescing.html", tip:"写端步幅为 2 时用 float2 打包写出，保证连续 128B 事务合并", track:"CUDA" },
+    { id:"simple-inf", name:"Simple Inference", diff:"Easy", phase:"p0", ch:"00", file:"00-gpu-architecture.html", tip:"熟悉 Host→Device 搬运与框架调用开销，理解 Roofline 起点", track:"PyTorch / CUDA" },
+    { id:"transpose", name:"Matrix Transpose", diff:"Easy", phase:"p0", ch:"02", file:"02-shared-memory-bank.html", tip:"经典考题：朴素写端跨步 → 32×32 Shared Memory → tile[32][33] 消除 32-way Bank Conflict", track:"CUDA" },
+    { id:"conv1d", name:"1D Convolution", diff:"Easy", phase:"p0", ch:"02", file:"02-shared-memory-bank.html", tip:"Shared Memory 缓存主区间 + 左右 Halo 光环单元，小卷积核放 __constant__ 内存", track:"CUDA" },
+    { id:"matmul-fp32", name:"Matrix Multiplication (FP32)", diff:"Easy", phase:"p2", ch:"06", file:"06-sgemm-optimization.html", tip:"入门可先过 Shared Memory Tiling；冲榜走 Ch06 Simon Boehm 10 阶优化（Register/Warp Tiling + float4）或 Ch08 CuTe DSL", track:"CUDA / CuTe / Triton" },
+
+    { id:"reduction", name:"Reduction", diff:"Medium", phase:"p1", ch:"03", file:"03-warp-reduce-histogram.html", tip:"Warp Shuffle (__shfl_down_sync) + Block Reduce + 多元素网格步长累加 + atomicAdd 收尾", track:"CUDA / Triton" },
+    { id:"dot-product", name:"Dot Product", diff:"Medium", phase:"p1", ch:"03", file:"03-warp-reduce-histogram.html", tip:"向量化加载两个数组并在寄存器做 FMA 累加，再走 Block/Warp Reduce", track:"CUDA" },
+    { id:"histogram", name:"Histogramming", diff:"Medium", phase:"p1", ch:"03", file:"03-warp-reduce-histogram.html", tip:"避免所有线程死磕全局 atomicAdd：每个 Block 在 Shared Memory 建私有直方图，最后归并回全局", track:"CUDA" },
+    { id:"loss-ce", name:"Cross-Entropy / MSE Loss", diff:"Medium", phase:"p1", ch:"05", file:"05-online-softmax-rmsnorm.html", tip:"融合行级 LogSumExp（Online Softmax 技巧）与 Loss 归约，消除中间张量落地", track:"CUDA / Triton" },
+    { id:"conv2d", name:"2D Convolution", diff:"Medium", phase:"p0", ch:"02", file:"02-shared-memory-bank.html", tip:"2D Tile + 四周 Halo 加载（(TILE+K-1)² 共享内存）与边界补零判断", track:"CUDA" },
+    { id:"conv3d", name:"3D Convolution", diff:"Medium", phase:"p0", ch:"02", file:"02-shared-memory-bank.html", tip:"3D 共享内存体积暴涨，学会沿深度 Z 轴用寄存器滑窗（2.5D Tiling）防 SMEM 溢出", track:"CUDA" },
+    { id:"prefix-sum", name:"Prefix Sum (Scan)", diff:"Medium", phase:"p1", ch:"04", file:"04-prefix-sum-sort-spmv.html", tip:"Block 内层次化 Warp Shuffle Scan + 跨 Block 块和 3-Pass 扫描（支持任意大 N）", track:"CUDA" },
+    { id:"sorting", name:"Sorting", diff:"Medium", phase:"p1", ch:"04", file:"04-prefix-sum-sort-spmv.html", tip:"Shared Memory Bitonic Sort（中小数组）或按位基数排序 Radix Sort（依托 Prefix Sum）", track:"CUDA" },
+    { id:"topk", name:"Top-K Selection", diff:"Medium", phase:"p1", ch:"04", file:"04-prefix-sum-sort-spmv.html", tip:"Block 局部 Top-K 剪枝再归并，避免对全数组做全局全排序", track:"CUDA" },
+    { id:"spmv", name:"Sparse Matrix-Vector Mul (SpMV)", diff:"Medium", phase:"p1", ch:"04", file:"04-prefix-sum-sort-spmv.html", tip:"CSR 格式下每行非零元极不均衡：Warp-per-Row 消除线程负载不均与分支发散", track:"CUDA" },
+    { id:"softmax", name:"Softmax", diff:"Medium", phase:"p1", ch:"05", file:"05-online-softmax-rmsnorm.html", tip:"数值稳定（减 max）+ Online Softmax 结合律 MD 结构体 + Warp Shuffle", track:"CUDA / Triton" },
+    { id:"rmsnorm-ln", name:"RMSNorm / LayerNorm", diff:"Medium", phase:"p1", ch:"05", file:"05-online-softmax-rmsnorm.html", tip:"1 Block 管 1 行 + float4 向量化（注意 C % 4 == 0）+ Warp/Block Reduce + rsqrtf / Welford", track:"CUDA / Triton" },
+    { id:"softmax-attn", name:"Softmax Attention", diff:"Medium", phase:"p1", ch:"05", file:"05-online-softmax-rmsnorm.html", tip:"分块计算 QKᵀ + 行内 Online Softmax + 累加 PV，衔接 Ch10 FlashAttention", track:"CUDA / Triton" },
+    { id:"gemm-fp16", name:"GEMM (FP16)", diff:"Medium", phase:"p2", ch:"07", file:"07-tensor-core-hgemm.html", tip:"冲榜必须用 Tensor Core：WMMA 起步 → PTX mma.sync.m16n8k16 + ldmatrix + cp.async 流水", track:"CUDA / CuTe" },
+    { id:"batched-mm", name:"Batched Matrix Multiplication", diff:"Medium", phase:"p2", ch:"06", file:"06-sgemm-optimization.html", tip:"用 gridDim.z 映射 Batch 维度，复用 Ch06/Ch07 的分块 GEMM 核心循环", track:"CUDA" },
+
+    { id:"mhsa", name:"Multi-Head Self-Attention (MHSA)", diff:"Hard", phase:"p3", ch:"10", file:"10-flashattention.html", tip:"终极 Boss：FlashAttention-2（Split-Q 并行 + 多头映射 gridDim.y/z + SRAM 复用 + 因果掩码）", track:"CUDA / Triton" },
+    { id:"fp8-gemm", name:"FP8 Block-Scaled GEMM", diff:"Hard", phase:"p3", ch:"11", file:"11-low-precision-quant.html", tip:"E4M3FN 1×128 细粒度块缩放 + FP32 累加防溢出（SM 8.9 / Hopper / Blackwell 实战进阶）", track:"CUDA / CuTe / Triton" }
+  ];
+
+  function esc(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  function save() { try { localStorage.setItem(KEY, JSON.stringify(done)); } catch (e) {} }
+
+  function updateStats() {
+    var totalDone = PROBLEMS.filter(function (p) { return !!done[p.id]; }).length;
+    document.getElementById("lg-stat").textContent = "已通关 " + totalDone + " / " + PROBLEMS.length;
+    document.getElementById("lg-fill").style.width = Math.round((totalDone / PROBLEMS.length) * 100) + "%";
+  }
+
+  function render() {
+    var q = (document.getElementById("lg-q").value || "").trim().toLowerCase();
+    var df = document.getElementById("lg-diff").value;
+    var ph = document.getElementById("lg-phase").value;
+
+    var shown = PROBLEMS.filter(function (p) {
+      if (df !== "all" && p.diff !== df) return false;
+      if (ph !== "all" && p.phase !== ph) return false;
+      if (q && (p.name + " " + p.tip + " " + p.track + " ch" + p.ch).toLowerCase().indexOf(q) < 0) return false;
+      return true;
+    });
+
+    var body = document.getElementById("lg-body");
+    body.innerHTML = shown.map(function (p) {
+      var isDone = !!done[p.id];
+      var dc = p.diff === "Easy" ? "diff-easy" : p.diff === "Medium" ? "diff-med" : "diff-hard";
+      var chHtml = '<a class="ch-pill live" href="' + esc(p.file) + '">Ch' + esc(p.ch) + " →</a>";
+      return '<tr class="lg-row' + (isDone ? " done" : "") + '">' +
+        '<td><input type="checkbox" class="lg-cb" data-id="' + esc(p.id) + '" aria-label="标记完成 ' + esc(p.name) + '"' + (isDone ? " checked" : "") + "></td>" +
+        "<td><b>" + esc(p.name) + "</b></td>" +
+        '<td><span class="diff-badge ' + dc + '">' + esc(p.diff) + "</span></td>" +
+        "<td>" + chHtml + "</td>" +
+        "<td>" + esc(p.tip) + "</td>" +
+        "<td><code>" + esc(p.track) + "</code></td>" +
+        "</tr>";
+    }).join("");
+
+    document.getElementById("lg-count").textContent = "显示 " + shown.length + " / " + PROBLEMS.length + " 题";
+    updateStats();
+
+    body.querySelectorAll(".lg-cb").forEach(function (cb) {
+      cb.addEventListener("change", function () {
+        var id = this.getAttribute("data-id");
+        if (this.checked) done[id] = 1; else delete done[id];
+        var tr = this.closest("tr");
+        if (tr) tr.classList.toggle("done", this.checked);
+        save();
+        updateStats();
+      });
+    });
+  }
+
+  document.getElementById("lg-q").addEventListener("input", render);
+  document.getElementById("lg-diff").addEventListener("change", render);
+  document.getElementById("lg-phase").addEventListener("change", render);
+  render();
+})();
+</script>
+</body>
+</html>

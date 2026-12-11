@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GPU 与 CUDA 算子工程教程</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="app/tutorial.css">
+<style>
+.idx-hero{padding:2.8rem 0 1.6rem;border-bottom:1px solid var(--line)}
+.idx-kicker{font:600 .74rem/1 var(--font-m);letter-spacing:.1em;text-transform:uppercase;color:var(--accent);margin-bottom:.65rem}
+.idx-hero h1{font-size:clamp(1.95rem,5.2vw,2.75rem);letter-spacing:-.025em}
+.idx-hero .lede{font-size:1.04rem;color:var(--muted);max-width:58ch;margin-top:.95rem}
+.goals{display:grid;grid-template-columns:repeat(auto-fit,minmax(16rem,1fr));gap:.8rem;margin:1.6rem 0 .6rem}
+.goal{background:var(--surface);border:1px solid var(--line);border-radius:11px;padding:1rem 1.1rem}
+.goal b{display:block;font-family:var(--font-d);font-size:.94rem;margin-bottom:.3rem}
+.goal span{font-size:.88rem;color:var(--muted)}
+.goal.key{border-left:3px solid var(--accent)}
+.goal.key2{border-left:3px solid var(--accent-2)}
+.quick-bar{display:grid;grid-template-columns:repeat(auto-fit,minmax(14rem,1fr));gap:.65rem;margin-top:1.3rem}
+.qcard{display:block;text-decoration:none;color:inherit;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:.85rem 1rem}
+.qcard:hover{border-color:var(--accent)}
+.qcard .qn{font:600 .7rem/1 var(--font-m);color:var(--accent);text-transform:uppercase}
+.qcard .qt{font-family:var(--font-d);font-weight:600;font-size:.96rem;margin-top:.28rem}
+.qcard .qs{font-size:.82rem;color:var(--muted);margin-top:.25rem;display:block}
+.sec{padding:2rem 0 .4rem}
+.sec>h2{font-size:1.25rem;margin-bottom:.38rem}
+.sec>.sub{color:var(--muted);font-size:.9rem;margin-bottom:1.15rem;max-width:60ch}
+.ph{margin-bottom:1.7rem}
+.ph-h{display:flex;align-items:baseline;gap:.7rem;margin-bottom:.65rem;flex-wrap:wrap}
+.ph-h h3{font-size:1.02rem}
+.ph-h em{font-style:normal;font:500 .73rem/1 var(--font-m);color:var(--muted)}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(18.5rem,1fr));gap:.68rem}
+.card{display:block;text-decoration:none;color:inherit;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:.88rem 1rem}
+.card:hover{border-color:var(--accent)}
+.card.soon{opacity:.52;pointer-events:none}
+.card.read{border-color:var(--done)}
+.card .top{display:flex;align-items:center;justify-content:space-between;gap:.5rem}
+.card .n{font:600 .72rem/1 var(--font-m);color:var(--muted)}
+.card.read .n{color:var(--done)}
+.card .st{font:500 .68rem/1 var(--font-m);color:var(--muted)}
+.card.read .st{color:var(--done)}
+.card .t{font-family:var(--font-d);font-weight:600;font-size:.96rem;margin-top:.32rem;line-height:1.35}
+.card .tags{margin-top:.5rem;display:flex;gap:.38rem;flex-wrap:wrap}
+.tag-lg,.tag-lc{font:500 .67rem/1 var(--font-m);padding:.22rem .45rem;border-radius:4px}
+.tag-lg{background:var(--accent-soft);color:var(--accent)}
+.tag-lc{background:var(--accent-2-soft);color:var(--accent-2)}
+.panel{background:var(--surface);border:1px solid var(--line);border-radius:11px;padding:1.15rem 1.25rem;margin-bottom:.85rem}
+.panel h3{font-size:.98rem;margin-bottom:.38rem}
+.panel p:last-child{margin-bottom:0}
+</style>
+</head>
+<body>
+<nav id="site-nav"></nav>
+
+<div class="wrap wide">
+  <header class="idx-hero">
+    <div class="idx-kicker">Standalone Track · 与推理工程教程独立并行</div>
+    <h1>GPU 与 CUDA 算子工程教程</h1>
+    <p class="lede">零废话的现代 GPU Kernel 实战路线：从 SM 延迟隐藏与合并访存出发，逐阶用代码 Diff 打通共享内存、Warp 原语、GEMM、Tensor Core、CuTe 与 FlashAttention——目标直指<strong>通关 LeetGPU</strong> 与<strong>读懂 LeetCUDA</strong>。</p>
+
+    <div class="goals">
+      <div class="goal key"><b>实战目标 1 · 通关 LeetGPU</b><span>覆盖 Easy → Medium → Hard 核心题型，每章给出与平台对齐的函数签名、边界坑与冲榜优化阶梯。</span></div>
+      <div class="goal key2"><b>实战目标 2 · 读懂 LeetCUDA</b><span>按目录拆解 <code>xlite-dev/LeetCUDA</code>（elementwise → softmax/norm → sgemm/hgemm → flash-attn / fp8），配黑话词典。</span></div>
+      <div class="goal"><b>零环境门槛 + 真机验证</b><span>浏览器上 LeetGPU 直接跑评测；有本地 RTX 4070（SM 8.9）或 Colab 时可编译 <code>labs/*.cu</code> 实测带宽与 TFLOPS。</span></div>
+    </div>
+
+    <div class="quick-bar">
+      <a class="qcard" href="ch/00-gpu-architecture.html">
+        <span class="qn">Start Here · 第 00 章</span>
+        <div class="qt">从 Ch00 开始阅读</div>
+        <span class="qs">先建立吞吐优先机器与 SM 延迟隐藏心智模型</span>
+      </a>
+      <a class="qcard" href="ch/B-leetgpu-map.html">
+        <span class="qn">附录 B · 刷题台</span>
+        <div class="qt">LeetGPU 全题通关地图</div>
+        <span class="qs">30 道核心题按难度筛选、逐题映射章节与勾选进度</span>
+      </a>
+      <a class="qcard" href="ch/C-leetcuda-guide.html">
+        <span class="qn">附录 C · 源码索引</span>
+        <div class="qt">LeetCUDA 导读与命名词典</div>
+        <span class="qs">一眼看懂 FLOAT4 / f32x4 / bcf / dbuf / swizzle / mma 后缀含义</span>
+      </a>
+      <a class="qcard" href="ch/F-concepts.html">
+        <span class="qn">附录 F · 3Blue1Brown</span>
+        <div class="qt">23 个概念可视化微教程</div>
+        <span class="qs">全书 Ch00–Ch13 术语：大白话 + 手算 + 8 个互动推演</span>
+      </a>
+      <a class="qcard" href="ch/D-hardware-ptx-ref.html">
+        <span class="qn">附录 D · 案头速查</span>
+        <div class="qt">硬件规格与 PTX 速查卡</div>
+        <span class="qs">4070 / A100 / H100 / B200 规格 + 常用 PTX/ncu 指令</span>
+      </a>
+      <a class="qcard" href="ch/E-env-setup.html">
+        <span class="qn">附录 E · 环境</span>
+        <div class="qt">刷题与真机环境搭建</div>
+        <span class="qs">LeetGPU 网页轨 + Windows/WSL2 RTX 4070 nvcc / Colab</span>
+      </a>
+    </div>
+  </header>
+
+  <section class="sec">
+    <h2>课程目录（全书完工：Ch00–Ch13 正文 14 章 + 附录 A–F）</h2>
+    <p class="sub">绿色标签为对应攻克的 <b>LeetGPU</b> 题型，蓝色标签为对应解锁的 <b>LeetCUDA</b> 目录。点击任意卡片立即进入交互式阅读与实验。</p>
+    <div id="toc-out"></div>
+  </section>
+
+  <section class="sec">
+    <h2>运行方式与独立说明</h2>
+    <div class="panel">
+      <h3>如何启动独立入口</h3>
+      <p>在项目根目录 <code>inference_engineering/</code> 下运行无缓存静态服务器（和现有推理工程教程共用同一个 <code>serve.py</code>，互不干扰）：</p>
+      <pre><code class="lang-bash">python -I serve.py</code></pre>
+      <p>浏览器打开 <code>http://127.0.0.1:8778/cuda-tutorial/</code> 即可进入本教程（原推理工程教程仍在 <code>http://127.0.0.1:8778/tutorial/</code>，完全独立）。</p>
+    </div>
+    <div class="panel">
+      <h3>核心权威参考源</h3>
+      <p>本教程基于现代（2025–2026）一手资料重绘与编排，每章页尾的折叠考据抽屉均可逐条核查：<a href="https://docs.nvidia.com/cuda/cuda-programming-guide/index.html" target="_blank" rel="noopener">NVIDIA CUDA Programming Guide (13.5)</a>、<a href="https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/" target="_blank" rel="noopener">CUDA C++ Best Practices Guide</a>、<a href="https://modal.com/gpu-glossary" target="_blank" rel="noopener">Modal GPU Glossary</a>、<a href="https://github.com/srush/GPU-Puzzles" target="_blank" rel="noopener">GPU Puzzles</a>、<a href="https://leetgpu.com" target="_blank" rel="noopener">LeetGPU</a>、<a href="https://github.com/xlite-dev/LeetCUDA" target="_blank" rel="noopener">LeetCUDA</a>、<a href="https://siboehm.com/articles/22/CUDA-MMM" target="_blank" rel="noopener">Simon Boehm GEMM</a>、<a href="https://www.aleksagordic.com/blog/matmul" target="_blank" rel="noopener">Aleksa Gordić Matmul</a>、<a href="https://research.colfax-intl.com" target="_blank" rel="noopener">Colfax Research CUTLASS/CuTe</a> 与 <a href="https://triton-lang.org/main/getting-started/tutorials/index.html" target="_blank" rel="noopener">OpenAI Triton Tutorials</a>。</p>
+    </div>
+  </section>
+
+  <footer style="padding:1.8rem 0 3rem;margin-top:1rem;border-top:1px solid var(--line);color:var(--muted);font-size:.84rem">
+    <p>本教程位于独立目录 <code>cuda-tutorial/</code> · 规格见 <code>cuda-tutorial/PLAN.md</code> · 进度单见 <code>cuda-tutorial/TODO.md</code> · 静态质检运行 <code>python -I cuda-tutorial/audit.py</code>。</p>
+  </footer>
+</div>
+
+<script src="app/toc.js"></script>
+<script src="app/tutorial.js"></script>
+<script src="app/code-hl.js"></script>
+<script>
+window.cudaIndexInit = function (ctx) {
+  var TOC = ctx.TOC, progress = ctx.progress;
+  var out = document.getElementById("toc-out");
+  out.innerHTML = TOC.phases.map(function (p) {
+    var cs = TOC.chapters.filter(function (c) { return c.phase === p.id; });
+    if (!cs.length) return "";
+    var builtInPhase = cs.filter(function (c) { return c.status === "built"; }).length;
+    var doneInPhase = cs.filter(function (c) { return progress[c.n]; }).length;
+    var meta = p.id === "px"
+      ? "已建 " + builtInPhase + "/" + cs.length
+      : "已建 " + builtInPhase + "/" + cs.length + " · 已读 " + doneInPhase;
+    return '<div class="ph"><div class="ph-h"><h3>' + p.name + "</h3><em>" + meta + '</em></div><div class="cards">' +
+      cs.map(function (c) {
+        var cls = "card" + (c.file ? "" : " soon") + (progress[c.n] ? " read" : "");
+        var st = c.file ? (progress[c.n] ? "✓ 已读完" : "可读") : (c.early ? "下一批 · M3" : "规划中");
+        var tags = "";
+        if (c.lg) tags += '<span class="tag-lg">LeetGPU: ' + c.lg + "</span>";
+        if (c.lc) tags += '<span class="tag-lc">LeetCUDA: ' + c.lc + "</span>";
+        return '<a class="' + cls + '" href="' + (c.file ? "ch/" + c.file : "#") + '">' +
+          '<div class="top"><span class="n">' + (c.phase === "px" ? "附录 " + c.n : "Ch" + c.n) + '</span><span class="st">' + st + "</span></div>" +
+          '<div class="t">' + c.title + "</div>" +
+          (tags ? '<div class="tags">' + tags + "</div>" : "") +
+          "</a>";
+      }).join("") + "</div></div>";
+  }).join("");
+};
+</script>
+</body>
+</html>

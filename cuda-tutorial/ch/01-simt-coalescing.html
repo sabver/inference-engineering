@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ch01 · SIMT、线程索引与合并访存</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../app/tutorial.css">
+</head>
+<body>
+<nav id="site-nav"></nav>
+
+<main class="chapter wrap" data-ch="01">
+
+<header class="ch-head">
+  <p class="ch-kicker">Ch01 · Phase 0 · 通关 LeetGPU Easy 10+ 题与 LeetCUDA elementwise/</p>
+  <h1>SIMT 执行模型、线程索引与合并访存</h1>
+  <p class="ch-question"><code>idx = blockIdx.x * blockDim.x + threadIdx.x</code> 写对只是及格线——为什么把行和列索引对调一行，速度直接跌掉 7 倍？又为什么 LeetCUDA 满屏都在用 <code>FLOAT4</code>？</p>
+  <div class="ch-targets">
+    <span class="pill mm">主模型：OSTEP 试错破案</span>
+    <span class="pill lg">LeetGPU：Easy 核心 10 题全通</span>
+    <span class="pill lc">LeetCUDA：kernels/elementwise/</span>
+    <span class="pill">实验：labs/ch01_elementwise_vec4.cu</span>
+  </div>
+</header>
+
+<div class="scoreboard">
+  <h3>本章演进记分牌 · 16M FP32 逐元素加法（RTX 4070 · 理论峰值 504 GB/s）</h3>
+  <div class="sb-grid">
+    <div class="sb-cell"><span class="lbl">v0 · 跨步非合并（写反 xy）</span><b>~65 GB/s（13% 峰值）</b> <span class="bad">慢 6.8×</span></div>
+    <div class="sb-cell"><span class="lbl">v1 · 连续合并 + Grid-Stride</span><b>~370 GB/s（73% 峰值）</b> <span class="delta">↑ 5.7×</span></div>
+    <div class="sb-cell"><span class="lbl">v2 · FLOAT4 128-bit 向量化</span><b>~445 GB/s（88% 峰值）</b> <span class="delta">逼近物理上限</span></div>
+    <div class="sb-cell"><span class="lbl">LeetGPU 战果</span><b>10 道 Easy 全部 AC + 冲榜</b> <span class="delta">含奇数尾部安全</span></div>
+  </div>
+</div>
+
+<!-- ══ 01 场景与撞墙 ══ -->
+<section class="s-scene" id="s-scene">
+  <h2>只换了一行索引，有效带宽直接雪崩</h2>
+  <p>假设你要在 LeetGPU 上做 <b>Matrix Addition</b>（4096 × 4096 行主序矩阵 <code>C[r * N + c] = A[r * N + c] + B[r * N + c]</code>）。下面这份直觉写法 v0 算出的结果<strong>一 bit 不差</strong>，但在 RTX 4070 上只跑出 ~65 GB/s（仅理论带宽的 13%），慢得令人怀疑人生：</p>
+
+  <div class="code-file">v0（反面教材，以 dim3(32, 8) 启动）：把 row 绑给了 threadIdx.x → 同 Warp 32 线程竖着扫同一列！</div>
+  <pre><code class="lang-cuda">__global__ void mat_add_bad(const float* A, const float* B, float* C, int M, int N) {
+    // 致命错误：threadIdx.x 变化最快，却拿它当行号 row！
+    int row = blockIdx.x * blockDim.x + threadIdx.x;
+    int col = blockIdx.y * blockDim.y + threadIdx.y;
+    if (row &lt; M &amp;&amp; col &lt; N) {
+        int idx = row * N + col; // 相邻线程地址相差 N 个 float (= 16 KB)！
+        C[idx] = A[idx] + B[idx];
+    }
+}</code></pre>
+
+  <div class="crux">
+    <span class="k">核心难题（The Crux）</span>
+    <p>GPU 显存并不是按 4 字节单独发货的，而是按 <b>32 字节（Sector）/ 128 字节（Cache Line）</b>整包搬运。如何设计线程到地址的映射，让同一 Warp 的 32 个线程永远触发最少次数的显存事务，同时用最少条内存指令把总线喂满？</p>
+  </div>
+</section>
+
+<!-- ══ 02 硬件与机制 ══ -->
+<section class="s-mech" id="s-mech">
+  <h2>两条黄金法则：<code>threadIdx.x</code> 永远沿内存连续维走 + 合并访存</h2>
+  <p>在 CUDA 的 <a class="concept" href="F-concepts.html#c-grid-block-thread">Grid / Block / Thread 三级坐标系</a> 中，一个 2D Block 内的线程按 <b>x 轴最先递增</b> 的顺序编组成 32 线程的 Warp（线性局部编号 <code>tid = threadIdx.y * blockDim.x + threadIdx.x</code>）<sup><a class="fn" href="#s-basis">[1]</a></sup>。因此同一 Warp 的相邻线程永远拥有相邻的 <code>threadIdx.x</code>。</p>
+  <p>而在 C/C++ 与 PyTorch 的行主序（Row-major）矩阵中，内存中紧挨着的是一行里的相邻<strong>列（<code>col</code>）</strong>。所以 2D Kernel 的铁律只有一句话：<b><code>col</code> 绑 <code>x</code>，<code>row</code> 绑 <code>y</code></b>。</p>
+
+  <figure class="fig" id="fig-01-1">
+    <svg viewBox="0 0 720 220" role="img" aria-label="2D 线程索引绑定列号实现水平合并访存对比绑定行号导致垂直跨步访存">
+      <!-- 正确侧 -->
+      <rect x="18" y="18" width="330" height="184" rx="10" fill="var(--fig-surface)" stroke="var(--fig-good)" stroke-width="1.6"/>
+      <text x="183" y="42" text-anchor="middle" font-size="12.5" fill="var(--fig-good)" font-weight="600">正确：col 绑 threadIdx.x（横向连续）</text>
+      <text x="36" y="66" font-size="11" fill="var(--fig-muted)">行 0：</text>
+      <rect x="78" y="52" width="250" height="22" rx="4" fill="var(--fig-good)" opacity="0.34" stroke="var(--fig-good)"/>
+      <text x="203" y="67" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">T0  T1  T2  T3  ...  T31（地址紧挨着！）</text>
+      <text x="36" y="96" font-size="11" fill="var(--fig-muted)">行 1：</text>
+      <rect x="78" y="82" width="250" height="22" rx="4" fill="var(--fig-surface)" stroke="var(--fig-line)"/>
+      <text x="36" y="126" font-size="11" fill="var(--fig-muted)">行 2：</text>
+      <rect x="78" y="112" width="250" height="22" rx="4" fill="var(--fig-surface)" stroke="var(--fig-line)"/>
+      <text x="183" y="160" text-anchor="middle" font-size="11.5" fill="var(--fig-good)" font-weight="600">32 线程 × 4B = 128B → 4 个 32B Sector</text>
+      <text x="183" y="182" text-anchor="middle" font-size="11" fill="var(--fig-muted)">总线有效利用率 = 100%</text>
+
+      <!-- 错误侧 -->
+      <rect x="372" y="18" width="330" height="184" rx="10" fill="var(--fig-surface)" stroke="var(--fig-bad)" stroke-width="1.6"/>
+      <text x="537" y="42" text-anchor="middle" font-size="12.5" fill="var(--fig-bad)" font-weight="600">错误：row 绑 threadIdx.x（竖向跨步）</text>
+      <text x="390" y="66" font-size="11" fill="var(--fig-muted)">行 0：</text>
+      <rect x="432" y="52" width="250" height="22" rx="4" fill="var(--fig-surface)" stroke="var(--fig-line)"/>
+      <rect x="432" y="52" width="26" height="22" rx="3" fill="var(--fig-bad)" opacity="0.65"/>
+      <text x="445" y="67" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">T0</text>
+      <text x="565" y="67" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">其余 28B 顺带搬来全扔掉</text>
+
+      <text x="390" y="96" font-size="11" fill="var(--fig-muted)">行 1：</text>
+      <rect x="432" y="82" width="250" height="22" rx="4" fill="var(--fig-surface)" stroke="var(--fig-line)"/>
+      <rect x="432" y="82" width="26" height="22" rx="3" fill="var(--fig-bad)" opacity="0.65"/>
+      <text x="445" y="97" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">T1</text>
+
+      <text x="390" y="126" font-size="11" fill="var(--fig-muted)">行 2：</text>
+      <rect x="432" y="112" width="250" height="22" rx="4" fill="var(--fig-surface)" stroke="var(--fig-line)"/>
+      <rect x="432" y="112" width="26" height="22" rx="3" fill="var(--fig-bad)" opacity="0.65"/>
+      <text x="445" y="127" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">T2</text>
+
+      <text x="537" y="160" text-anchor="middle" font-size="11.5" fill="var(--fig-bad)" font-weight="600">每线程单独触发 1 个 32B Sector（共 32 个!）</text>
+      <text x="537" y="182" text-anchor="middle" font-size="11" fill="var(--fig-muted)">总线有效利用率暴跌至 4/32 = 12.5%</text>
+    </svg>
+    <figcaption>
+      <b>图 1-1</b> 2D 网格里 <code>col ↔ threadIdx.x</code> 与 <code>row ↔ threadIdx.x</code> 的访存天壤之别
+      <span class="fig-read">这张图在说：在行主序内存里，永远把变化最快的 <code>threadIdx.x</code> 映射到列号 <code>col</code>，让同一 Warp 横向扫过连续地址。</span>
+    </figcaption>
+  </figure>
+
+  <p>用下面的交互可视化器亲自调一下 <b>访存步幅（Stride）</b>、<b>首地址未对齐偏移</b> 和 <b><code>float</code> vs <code>float4</code></b>，看看显存控制器到底拆出了多少个 32B Sector：</p>
+
+  <div data-widget="W2"></div>
+</section>
+
+<!-- ══ 03 逐阶演进与定量 ══ -->
+<section class="s-quant" id="s-quant">
+  <h2>三阶破案演进：v0 跨步（13%）→ v1 合并（73%）→ v2 <code>FLOAT4</code>（88%）</h2>
+  <p><b>第一步（v0 → v1）</b>：修好<a class="concept" href="F-concepts.html#c-coalescing">合并访存</a>——对逐元素矩阵运算，直接展平成长度为 <code>N = M * cols</code> 的 1D 数组，并用 <b>Grid-Stride Loop</b> 让同 Warp 32 线程紧挨着读写连续地址。拿一个极小的 <code>N = 10</code>、共 <code>stride = 4</code> 个线程（2 Block × 2 线程）手算一遍循环轨迹，立刻懂为什么既省线程又永不越界：</p>
+  <div class="calc">
+    · <code>tid = 0</code> 依次处理下标：<code>0 → 4 → 8</code>（下一步 12 ≥ 10 退出）<br>
+    · <code>tid = 1</code> 依次处理下标：<code>1 → 5 → 9</code>；　<code>tid = 2</code>：<code>2 → 6</code>；　<code>tid = 3</code>：<code>3 → 7</code><br>
+    每一轮里相邻线程处理的都是紧挨着的 <code>[0,1,2,3]</code>、<code>[4,5,6,7]</code>、<code>[8,9]</code> → <b>天然 100% 合并访存！</b> <span class="mk mk-calc">[算]</span>
+  </div>
+
+  <div class="code-file">v1：1D 连续合并访存 + Grid-Stride Loop（带宽立刻从 13% 跃升至 ~73%）</div>
+  <pre><code class="lang-cuda">__global__ void vec_add_v1(const float* __restrict__ A,
+                           const float* __restrict__ B,
+                           float* __restrict__ C, int N) {
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    int stride = gridDim.x * blockDim.x;
+<span class="code-add">    for (int i = tid; i &lt; N; i += stride) {</span>
+<span class="code-add">        C[i] = A[i] + B[i];   // 同 Warp 连续读 128B（4 个满载 Sector）</span>
+<span class="code-add">    }</span>
+}</code></pre>
+
+  <p><b>第二步（v1 → v2）</b>：修完合并访存后，瓶颈变成了<strong>内存发射指令条数太多</strong>。想继续从 73% 冲上 <b>85%–92%</b>（也是 <b>LeetCUDA <code>kernels/elementwise/</code></b> 和 <b>LeetGPU 冲榜</b>的标配），必须祭出 <a class="concept" href="F-concepts.html#c-vec128"><code>FLOAT4</code> 128-bit 向量化</a>：每线程一次读写 4 个 float（16 B），直接触发单条 <code>LDG.E.128</code> / <code>STG.E.128</code> 指令<sup><a class="fn" href="#s-basis">[2]</a></sup>：</p>
+
+  <div class="calc">
+    16M float 加法（共 16,777,216 元素）：<br>
+    · v1（标量 <code>float</code>）：需发射 16.78M 线程 × (2 读 + 1 写) = <b>50.3M 次</b> 32-bit 访存操作 <span class="mk mk-calc">[算]</span><br>
+    · v2（<code>float4</code>）：线程数与访存指令条数直接砍到 <b>1/4（12.6M 次 128-bit 操作）</b>，地址计算与循环指令同步降 4×，彻底解放 Warp 发射带宽 <span class="mk mk-calc">[算]</span>
+  </div>
+
+  <p>下面是在 v1 基础上叠加 <code>FLOAT4</code> 向量化的最小化 Diff。先花 10 秒拆懂 LeetCUDA 满屏都在用的那句 C++ 强转宏 <code>#define FLOAT4(val) (reinterpret_cast&lt;float4*&gt;(&amp;(val))[0])</code>：① <code>&amp;(val)</code> 拿到 <code>A[i*4]</code> 这个 <code>float</code> 的内存首地址；② <code>reinterpret_cast&lt;float4*&gt;(...)</code> 告诉编译器“别把它当 4 字节 <code>float</code>，把它当连续 16 字节的 <code>float4</code> 结构体看！”；③ <code>[0]</code> 解引用取出这 4 个 <code>float</code>（或作为左值一次写 16 字节），触发单条 <code>LDG.E.128 / STG.E.128</code>！同时<strong>务必注意末尾 4 行的尾部标量收尾</strong>：</p>
+
+  <div class="code-file">Vector Addition · v1（标量合并）→ v2（FLOAT4 128-bit 向量化 + 奇数尾部安全）</div>
+  <pre><code class="lang-cuda"><span class="code-add">#define FLOAT4(val) (reinterpret_cast&lt;float4*&gt;(&amp;(val))[0])</span>
+<span class="code-add">#define CFLOAT4(val) (reinterpret_cast&lt;const float4*&gt;(&amp;(val))[0])</span>
+
+__global__ void vec_add_f32x4(const float* __restrict__ A,
+                              const float* __restrict__ B,
+                              float* __restrict__ C, int N) {
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    int stride = gridDim.x * blockDim.x;
+
+<span class="code-add">    // 主体：每个线程处理 4 个连续 float（16 字节对齐，发射 LDG.E.128 / STG.E.128）</span>
+<span class="code-add">    int vec_n = N / 4;</span>
+<span class="code-add">    for (int i = tid; i &lt; vec_n; i += stride) {</span>
+<span class="code-add">        float4 a = CFLOAT4(A[i * 4]);</span>
+<span class="code-add">        float4 b = CFLOAT4(B[i * 4]);</span>
+<span class="code-add">        float4 c;</span>
+<span class="code-add">        c.x = a.x + b.x;</span>
+<span class="code-add">        c.y = a.y + b.y;</span>
+<span class="code-add">        c.z = a.z + b.z;</span>
+<span class="code-add">        c.w = a.w + b.w;</span>
+<span class="code-add">        FLOAT4(C[i * 4]) = c;</span>
+<span class="code-add">    }</span>
+
+<span class="code-add">    // 尾部收尾：处理 N % 4 剩下的 1~3 个元素，防止越界或漏算</span>
+<span class="code-add">    int tail = vec_n * 4 + tid;</span>
+<span class="code-add">    if (tail &lt; N) {</span>
+<span class="code-add">        C[tail] = A[tail] + B[tail];</span>
+<span class="code-add">    }</span>
+}</code></pre>
+
+  <details class="self-check">
+    <summary>30 秒自测：如果数组长度 N = 13，上面 vec_add_f32x4 的主循环处理了哪几个元素？尾部收尾又由哪几个线程完成？</summary>
+    <div class="sc-body">
+      <p><code>vec_n = 13 / 4 = <b>3</b></code> → 主循环里 <code>tid = 0, 1, 2</code> 用 <code>float4</code> 一口气搬完下标 <code>0..3</code>、<code>4..7</code>、<code>8..11</code>（共 12 个元素）。</p>
+      <p>尾部收尾 <code>tail = 3 * 4 + tid = 12 + tid</code> → 只有 <code>tid = 0</code> 满足 <code>tail = 12 &lt; 13</code>，安全补算最后一个元素 <code>C[12]</code>，既不漏算也不越界！</p>
+    </div>
+  </details>
+
+  <aside class="decision">
+    <h3>为什么 SwiGLU / ReLU 要写成无分支 + 单趟融合？</h3>
+    <p>在 <a class="concept" href="F-concepts.html#c-simt-divergence">SIMT</a> 下，<code>x &gt; 0 ? x : 0</code> 最好写成 <code>fmaxf(0.0f, x)</code>（编译成单条 PTX <code>max.f32</code>，绝无分支风险）。而 LLM 里的 <b>SwiGLU</b>（<code>out = gate * sigmoid(gate) * up</code>）若在 PyTorch 里拆成 3 个独立算子（<code>sig = sigmoid(gate)</code> 2 次 + <code>silu = gate * sig</code> 3 次 + <code>out = silu * up</code> 3 次），要搬运整张量 <b>8 次</b>（即便调用内置 <code>F.silu(gate) * up</code> 2 算子也要 <b>5 次</b>）；融合进单个 <code>float4</code> Kernel 只需读 <code>gate</code>、读 <code>up</code>、写 <code>out</code> 共 <b>3 次</b>，HBM 搬运量直接省掉 <b>62.5%</b>（相对 2 算子版省 <b>40%</b>） <span class="mk mk-calc">[算]</span>。</p>
+  </aside>
+</section>
+
+<!-- ══ 04 权衡与失效边界 ══ -->
+<section class="s-limits" id="s-limits">
+  <h2>向量化与并行的失效边界（踩中立刻 Crash 或变慢）</h2>
+
+  <figure class="fig" id="fig-01-2">
+    <svg viewBox="0 0 720 190" role="img" aria-label="16 字节对齐成功触发 LDG.128 对比非对齐指针强转 float4 导致硬件异常">
+      <rect x="20" y="18" width="328" height="150" rx="9" fill="var(--fig-good)" opacity="0.1" stroke="var(--fig-good)" stroke-width="1.5"/>
+      <text x="184" y="42" text-anchor="middle" font-size="12" fill="var(--fig-good)" font-weight="600">安全前提：首地址 % 16 == 0</text>
+      <text x="38" y="68" font-size="11" fill="var(--fig-ink)">cudaMalloc / PyTorch 新分配张量 ≥256B 对齐</text>
+      <text x="38" y="90" font-size="11" fill="var(--fig-ink)">步进 i * 4 个 float = 16 字节整数倍</text>
+      <text x="38" y="114" font-size="11" fill="var(--fig-good)">→ 合法发射 LDG.E.128，零风险提速</text>
+      <text x="38" y="142" font-size="11" fill="var(--fig-muted)">尾部 N % 4 单独走标量 if (tail &lt; N)</text>
+
+      <rect x="372" y="18" width="328" height="150" rx="9" fill="var(--fig-bad)" opacity="0.1" stroke="var(--fig-bad)" stroke-width="1.5"/>
+      <text x="536" y="42" text-anchor="middle" font-size="12" fill="var(--fig-bad)" font-weight="600">崩溃雷区：切片偏移 / 奇数行宽强转</text>
+      <text x="390" y="68" font-size="11" fill="var(--fig-ink)">例：2D 矩阵行宽 N = 1001，对第 1 行强转 float4*</text>
+      <text x="390" y="90" font-size="11" fill="var(--fig-ink)">第 1 行首地址 = base + 4004 B（% 16 = 4 ≠ 0!）</text>
+      <text x="390" y="114" font-size="11" fill="var(--fig-bad)">→ 运行期直接报错：misaligned address!</text>
+      <text x="390" y="142" font-size="11" fill="var(--fig-muted)">解法：展平 1D 处理，或运行期检查 uintptr_t % 16</text>
+    </svg>
+    <figcaption>
+      <b>图 1-2</b> <code>float4</code> 向量化的对齐硬红线
+      <span class="fig-read">这张图在说：<code>cudaMalloc</code> 分配的基地址满足 16 字节对齐，但只要你对奇数行宽的 2D 行切片强转 <code>float4*</code>，硬件会当场抛出 misaligned address 异常。</span>
+    </figcaption>
+  </figure>
+
+  <ul>
+    <li><b>16 字节对齐红线</b>：<code>float4</code> 要求指针地址是 16 的倍数（<code>reinterpret_cast&lt;uintptr_t&gt;(ptr) % 16 == 0</code>）<sup><a class="fn" href="#s-basis">[2]</a></sup>。注意 PyTorch 仅对<strong>新分配</strong>张量保证 512B 对齐；对切片 <code>x[1:]</code> 虽然 <code>x[1:].is_contiguous() == True</code>，其首地址却偏移了 4 字节（<code>% 16 == 4</code>），强转照样崩溃！对任意 2D 矩阵做逐元素运算时，展平成 1D 并检查首地址对齐最安全。</li>
+    <li><b>不要对 <code>N</code> 极小的数组盲目用 <code>float4</code></b>：例如 <code>N = 1024</code> 时，标量只需 4 个 Block，用 <code>float4</code> 只剩 1 个 Block，46 个 SM 里有 45 个完全闲着，反而比标量慢。</li>
+    <li><b>跨步写（如 Interleave）不能只管读合并</b>：写回 HBM 同样走 32B Sector。如果写端每次跳 1 个元素，就用 <code>float2</code> 打包一次性写出相邻两个元素。</li>
+  </ul>
+</section>
+
+<!-- ══ 05 实战：LeetGPU + LeetCUDA ══ -->
+<section class="s-lab" id="s-lab">
+  <h2>双轨实战：一口气清扫 LeetGPU Easy 10 题 + 通读 LeetCUDA <code>elementwise/</code></h2>
+  <div class="lab-meta">
+    <span class="plat">主轨：LeetGPU 浏览器（10 题）</span>
+    <span class="plat">本地验证：RTX 4070 / Colab</span>
+    <span>预估耗时：45–60 分钟</span>
+  </div>
+
+  <div class="track lg-track">
+    <h3>LeetGPU 本章通关清单（去 <a href="B-leetgpu-map.html">附录 B</a> 逐题打勾）</h3>
+    <div class="apx-scroll">
+    <table class="apx-table">
+      <thead>
+        <tr><th>题目</th><th>一句话套路</th><th>最容易 WA / 掉速的坑</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><b><a href="https://leetgpu.com/challenges/vector-addition" target="_blank" rel="noopener">Vector Addition</a> / Matrix Addition / Matrix Copy</b></td><td>展平 1D + <code>FLOAT4</code> + 尾部收尾</td><td>忘记处理 <code>N % 4 != 0</code> 的最后 1–3 个元素</td></tr>
+        <tr><td><b>ReLU / Leaky ReLU / Value Clipping</b></td><td><code>fmaxf</code> / <code>fminf</code> 无分支 + <code>FLOAT4</code></td><td>用 <code>if/else</code> 虽能 AC，但无分支生成指令更短</td></tr>
+        <tr><td><b>SiLU / SwiGLU</b></td><td>单趟读 <code>gate</code>/<code>up</code>，寄存器内 <code>x / (1.0f + expf(-x))</code></td><td>精度要求下优先用 <code>expf</code>，不要盲目换 <code>__expf</code>（低精度近似可能超误差容限）</td></tr>
+        <tr><td><b>Color Inversion</b></td><td>每像素 4 字节 RGBA，直接用 <code>uchar4</code> 一次读 1 像素</td><td><b>只反转 R/G/B（<code>255 - c</code>），千万不要反转 Alpha 通道！</b></td></tr>
+        <tr><td><b>Reverse Array</b></td><td>原地交换只需启动 <code>N / 2</code> 个线程，交换 <code>arr[i]</code> 与 <code>arr[N-1-i]</code></td><td>启动 <code>N</code> 个线程会把每个元素交换两次等于没动，还会数据竞态</td></tr>
+        <tr><td><b>Interleave Arrays</b></td><td>读 <code>A[i]</code>、<code>B[i]</code>，用 <code>float2{A[i], B[i]}</code> 合并写 <code>out[2*i]</code></td><td>分两次写 <code>out[2*i]</code> 和 <code>out[2*i+1]</code> 会造成写端步幅为 2</td></tr>
+      </tbody>
+    </table>
+    </div>
+  </div>
+
+  <div class="track lc-track">
+    <h3>LeetCUDA 源码精读指路 · <code>kernels/elementwise/</code></h3>
+    <p>打开 GitHub 上 <a href="https://github.com/xlite-dev/LeetCUDA/blob/main/kernels/elementwise/elementwise.cu" target="_blank" rel="noopener"><code>LeetCUDA/kernels/elementwise/elementwise.cu</code></a>（目录：<a href="https://github.com/xlite-dev/LeetCUDA/tree/main/kernels/elementwise" target="_blank" rel="noopener"><code>kernels/elementwise/</code></a>），重点对照三处（完全和本章无缝衔接）：</p>
+    <ul>
+      <li>顶部的 <code>#define FLOAT4(value)</code> 与 <code>#define HALF2(value)</code> 强转宏；</li>
+      <li><code>elementwise_add_f32_kernel</code> vs <code>elementwise_add_f32x4_kernel</code>（对比每线程从 1 个 float 升为 4 个后，LeetCUDA 将 <code>block</code> 从 256 缩为 64、保持相同 <code>grid</code> 覆盖整张量）；</li>
+      <li>FP16 版本如何用 <code>half2</code> + <code>__hadd2</code>（一次一条指令算 2 个 FP16），甚至打包 4 个 <code>half2</code>（= 128 bit = 8 个 FP16）一次搬运！</li>
+    </ul>
+  </div>
+
+  <div class="verify">
+    <b>本章验证点：</b>编译运行 <a href="../labs/ch01_elementwise_vec4.cu">labs/ch01_elementwise_vec4.cu</a>（含 <code>N = 16,777,219</code> 奇数长度校验）：
+    <pre><code class="lang-bash">nvcc -O3 -arch=sm_89 --ptxas-options=-v cuda-tutorial/labs/ch01_elementwise_vec4.cu -o ch01_vec4
+./ch01_vec4</code></pre>
+    预期观察：① 三版误差均为 <code>0.0</code>；② 跨步版带宽暴跌至标量合并版的 <b>1/4–1/8</b>；③ <code>float4</code> 版相比标量合并版再提升 <b>10%–25%</b>，逼近你显卡理论显存带宽的 85%+ <span class="mk mk-judge">[判断]</span>。
+  </div>
+</section>
+
+<!-- ══ 折叠考据抽屉 ══ -->
+<details class="ref-drawer">
+  <summary>展开本章参考资料与依据核查（5 份一手源 · 1 处 [判断]）</summary>
+  <div class="ref-inner">
+    <section class="s-basis" id="s-basis">
+      <ul>
+        <li>[1] <a href="https://docs.nvidia.com/cuda/cuda-programming-guide/2-programming-gpus-in-cuda.html" target="_blank" rel="noopener">NVIDIA CUDA Programming Guide (13.5) · Part 2: Programming GPUs in CUDA</a> —— Thread Hierarchy、SIMT Kernels 与 Warp 线性编号规则。</li>
+        <li>[2] NVIDIA 访存与向量化三篇直达：<a href="https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#coalesced-access-to-global-memory" target="_blank" rel="noopener">Best Practices · Coalesced Access</a> · <a href="https://developer.nvidia.com/blog/how-access-global-memory-efficiently-cuda-c-kernels/" target="_blank" rel="noopener">How to Access Global Memory Efficiently</a> · <a href="https://developer.nvidia.com/blog/cuda-pro-tip-increase-performance-with-vectorized-memory-access/" target="_blank" rel="noopener">CUDA Pro Tip: Vectorized Memory Access (<code>float4</code>)</a>。</li>
+        <li>[3] <a href="https://modal.com/gpu-glossary/perf/memory-coalescing" target="_blank" rel="noopener">Modal GPU Glossary · Memory Coalescing</a> —— 32B Sector 与 128B 缓存行合并直觉。</li>
+        <li>[4] <a href="https://github.com/srush/GPU-Puzzles/blob/main/GPU_puzzlers.ipynb" target="_blank" rel="noopener">Sasha Rush · GPU_puzzlers.ipynb</a> —— Puzzle 1–6 线程坐标映射与边界判断。</li>
+        <li>[5] <a href="https://github.com/xlite-dev/LeetCUDA/blob/main/kernels/elementwise/elementwise.cu" target="_blank" rel="noopener">LeetCUDA · kernels/elementwise/elementwise.cu</a> —— <code>FLOAT4</code> / <code>HALF2</code> 工业级逐元素写法。</li>
+      </ul>
+      <p class="basis-note">本章有 <b>1</b> 处 <code>[判断]</code>（<code>float4</code> 相比标量合并的典型加速区间 10%–25% 视具体 GPU 架构与编译器生成而定），已标出。</p>
+    </section>
+  </div>
+</details>
+
+<div class="ch-next">
+  <h2>下一章预告 · Ch02：共享内存、Bank Conflict 与转置 / 卷积</h2>
+  <p>逐元素算子只需要“读一次、写一次”。下一章我们面对读写方向互相打架的 <b>Matrix Transpose</b> 和反复读邻域的 <b>1D/2D/3D Convolution</b>——把数据请进片上 <code>__shared__</code>，再亲手用 <code>+1</code> Padding 和 XOR Swizzle 斩断 32-way Bank Conflict！</p>
+</div>
+
+</main>
+<script src="../app/toc.js"></script>
+<script src="../app/widgets/w2.js"></script>
+<script src="../app/tutorial.js"></script>
+<script src="../app/code-hl.js"></script>
+</body>
+</html>

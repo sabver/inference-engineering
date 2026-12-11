@@ -1,0 +1,369 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ch06 · SGEMM 10 阶演进：从 1% 到逼近 cuBLAS</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../app/tutorial.css">
+</head>
+<body>
+<nav id="site-nav"></nav>
+
+<main class="chapter wrap" data-ch="06">
+
+<header class="ch-head">
+  <p class="ch-kicker">Ch06 · Phase 2 · Build-to-Understand：打通 LeetGPU Matmul FP32 与 LeetCUDA kernels/sgemm/</p>
+  <h1>SGEMM 10 阶演进：从 1% 到逼近 cuBLAS</h1>
+  <p class="ch-question">同样是 2<i>MNK</i> 次浮点运算，为什么朴素三重循环只跑出 cuBLAS 的 2%，而围绕同一份代码连续施加 4 层最小改动就能一步步吃满 85%+ 的 FP32 算力峰值？</p>
+  <div class="ch-targets">
+    <span class="pill mm">主模型：Build-to-Understand（Karpathy Zero to Hero）</span>
+    <span class="pill lg">LeetGPU：Matrix Multiplication · Batched Matmul</span>
+    <span class="pill lc">LeetCUDA：kernels/sgemm/sgemm.cu</span>
+    <span class="pill">实验：labs/ch06_sgemm_ladder.cu</span>
+  </div>
+</header>
+
+<div class="scoreboard">
+  <h3>同一台 SGEMM 机器的进化记分牌 · 4096×4096 FP32 典型量级（RTX 4070 CUDA Core 峰值 29.15 TF）</h3>
+  <div class="sb-grid">
+    <div class="sb-cell"><span class="lbl">Boehm K1 / v0（1×1 朴素）</span><b>~0.6 TF（非合并）→ ~2.0 TF（合并 v0）</b> <span class="bad">每 FMA 读 2 次 HBM!</span></div>
+    <div class="sb-cell"><span class="lbl">v1 · Block SMEM 分块 32×32</span><b>~4.2 TFLOPS（~14% 峰值）</b> <span class="bad">撞上 SMEM 带宽墙!</span></div>
+    <div class="sb-cell"><span class="lbl">v2 · Register 2D Tile (8×8 外积)</span><b>~18.5 TFLOPS（~63% 峰值）</b> <span class="delta">↑ 4.4×，SMEM 读 ↓ 8×</span></div>
+    <div class="sb-cell"><span class="lbl">v3 · FLOAT4 + 转置 As + 零冲突 Bs + 双缓冲</span><b>~24.5 TFLOPS（~84%+ 峰值）</b> <span class="delta">逼近 cuBLAS FP32!</span></div>
+  </div>
+</div>
+
+<!-- ══ 01 起点 v0：一台只有 2% 算力的朴素机器 ══ -->
+<section class="s-scene" id="s-scene" data-eyebrow="01 · 起点 v0：一台只有个位数算力的机器">
+  <h2>为什么理论算术强度 682 FLOP/B 的矩阵乘，朴素写法只跑出 0.25 FLOP/B？</h2>
+  <p>我们在 Ch00 算过：4096 × 4096 的 FP32 矩阵乘 <code>C = A · B</code> 总计算量 <code>2 × 4096³ = 137.4 GFLOP</code>，输入输出总共才 201 MB（远大于 RTX 4070 的 36 MB L2，避免像 2048×2048 那样 <code>A+B = 32 MB</code> 刚好塞进 L2 扭曲实测加速比），理论算术强度高达 <b>682.7 FLOP/Byte</b>（远超 FP32 拐点 57.8），按理说是绝对的 <b>Compute-bound</b>！</p>
+  <p>可一旦你写下最直觉的 <code>v0</code>——每个线程算 <code>C[row][col]</code>，在循环里把 <i>A</i> 的第 <code>row</code> 行和 <i>B</i> 的第 <code>col</code> 列做点积——如果不注意 <code>row/col</code> 合并（Boehm Kernel 1）只有可怜的 <b>~0.6 TFLOPS（~2%）</b>；即便像下面 <code>v0</code>（Boehm Kernel 2）修好了 <code>B</code> 的合并访存，也只能摸到 <b>~2.0 TFLOPS（~7%）</b> <span class="mk mk-judge">[判断]</span>：</p>
+
+  <div class="code-file">v0（活代码起点）：每线程算 1 个输出点 → 毫无复用，把 Compute-bound 生生写成 Memory-bound！</div>
+  <pre><code class="lang-cuda">__global__ void sgemm_v0(const float* __restrict__ A, const float* __restrict__ B,
+                         float* __restrict__ C, int M, int N, int K) {
+    int col = blockIdx.x * blockDim.x + threadIdx.x; // 保证 B 读合并
+    int row = blockIdx.y * blockDim.y + threadIdx.y;
+    if (row &lt; M &amp;&amp; col &lt; N) {
+        float acc = 0.0f;
+        for (int k = 0; k &lt; K; ++k) {
+            acc += A[row * K + k] * B[k * N + col]; // 每做 1 次 FMA (2 FLOP)，就向 HBM 要 8 字节！
+        }
+        C[row * N + col] = acc;
+    }
+}</code></pre>
+
+  <div class="crux">
+    <span class="k">核心难题（The Crux）</span>
+    <p><code>v0</code> 每做 1 次 FMA（2 FLOP）就要读 <code>A</code> 和 <code>B</code> 共 8 字节，实际算术强度掉成 <b>2 ÷ 8 = 0.25 FLOP/B</b>——整整 99.6% 的数据都在被成千上万个线程从 400 周期的 HBM 里反复重复搬运！怎么围绕这份代码建起「<b>HBM → SMEM → 寄存器</b>」三级数据复用流水，把每堵内存墙一层层掀翻？</p>
+  </div>
+</section>
+
+<!-- ══ 02 机制：三级分块几何与 W6 硬件预算器 ══ -->
+<section class="s-mech" id="s-mech" data-eyebrow="02 · 三级分块几何与硬件预算">
+  <h2>Simon Boehm 10 阶优化的灵魂：三级分块 + 外积（Outer Product）</h2>
+  <p>Simon Boehm 在经典长文 <em>How to Optimize a CUDA Matmul Kernel</em> 中把 FP32 GEMM 拆成 10 个渐进 Kernel<sup><a class="fn" href="#s-basis">[1]</a></sup>。剥去细节，决定 95% 性能飞跃的只有三层几何复用（也是 <a class="concept" href="F-concepts.html#c-gemm-tiling">GEMM 三级分块</a> 的全部真相）：</p>
+
+  <figure class="fig" id="fig-06-1">
+    <svg viewBox="0 0 720 226" role="img" aria-label="GEMM 三级分块几何：整矩阵切成 Block Tile BM×BN，沿 K 维滑窗 BK 进 SMEM，块内每线程独享寄存器子块 TM×TN">
+      <!-- 矩阵 A -->
+      <rect x="20" y="64" width="144" height="120" rx="6" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1.3"/>
+      <text x="92" y="54" text-anchor="middle" font-size="11.5" fill="var(--fig-muted)">A (M × K)</text>
+      <rect x="20" y="94" width="144" height="44" fill="var(--fig-a)" opacity="0.14"/>
+      <rect x="68" y="94" width="24" height="44" rx="2" fill="var(--fig-a)" opacity="0.55" stroke="var(--fig-a)" stroke-width="1.4"/>
+      <text x="80" y="120" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)" font-weight="600">As</text>
+      <text x="92" y="156" text-anchor="middle" font-size="10.5" fill="var(--fig-a)">BM × BK 滑窗 →</text>
+
+      <text x="180" y="130" text-anchor="middle" font-size="15" fill="var(--fig-ink)" font-weight="600">×</text>
+
+      <!-- 矩阵 B -->
+      <rect x="196" y="64" width="144" height="120" rx="6" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1.3"/>
+      <text x="268" y="54" text-anchor="middle" font-size="11.5" fill="var(--fig-muted)">B (K × N)</text>
+      <rect x="242" y="64" width="48" height="120" fill="var(--fig-c)" opacity="0.14"/>
+      <rect x="242" y="100" width="48" height="22" rx="2" fill="var(--fig-c)" opacity="0.55" stroke="var(--fig-c)" stroke-width="1.4"/>
+      <text x="266" y="115" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)" font-weight="600">Bs</text>
+      <text x="268" y="148" text-anchor="middle" font-size="10.5" fill="var(--fig-c)">BK × BN ↓</text>
+
+      <text x="356" y="130" text-anchor="middle" font-size="15" fill="var(--fig-ink)" font-weight="600">=</text>
+
+      <!-- 矩阵 C (Block Tile) -->
+      <rect x="372" y="64" width="144" height="120" rx="6" fill="var(--fig-surface)" stroke="var(--fig-line)" stroke-width="1.3"/>
+      <text x="444" y="54" text-anchor="middle" font-size="11.5" fill="var(--fig-muted)">C (M × N)</text>
+      <rect x="418" y="94" width="48" height="44" rx="3" fill="var(--fig-good)" opacity="0.3" stroke="var(--fig-good)" stroke-width="1.6"/>
+      <text x="442" y="120" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)" font-weight="600">BM×BN</text>
+      <text x="444" y="160" text-anchor="middle" font-size="10.5" fill="var(--fig-good)">1 个 Block 负责</text>
+
+      <!-- 放大到单线程 Register Tile -->
+      <line x1="470" y1="116" x2="528" y2="116" stroke="var(--fig-warn)" stroke-width="1.8" stroke-dasharray="4 3"/>
+      <rect x="534" y="42" width="168" height="148" rx="9" fill="var(--fig-warn)" opacity="0.1" stroke="var(--fig-warn)" stroke-width="1.6"/>
+      <text x="618" y="64" text-anchor="middle" font-size="11.5" fill="var(--fig-warn)" font-weight="600">放大：1 个线程寄存器</text>
+      <rect x="550" y="98" width="18" height="62" rx="3" fill="var(--fig-a)" opacity="0.5"/><text x="559" y="92" text-anchor="middle" font-size="10.5" fill="var(--fig-a)">TM=8</text>
+      <rect x="576" y="76" width="68" height="16" rx="3" fill="var(--fig-c)" opacity="0.5"/><text x="610" y="88" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">TN=8</text>
+      <rect x="576" y="98" width="68" height="62" rx="4" fill="var(--fig-good)" opacity="0.32" stroke="var(--fig-good)"/>
+      <text x="610" y="126" text-anchor="middle" font-size="11" fill="var(--fig-ink)" font-weight="600">64 次 FMA</text>
+      <text x="610" y="144" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">全留寄存器!</text>
+      <text x="618" y="179" text-anchor="middle" font-size="10.5" fill="var(--fig-warn)">读 8+8=16 数 → 算 64 乘加</text>
+
+      <text x="360" y="212" text-anchor="middle" font-size="11" fill="var(--fig-muted)">典型甜蜜配置（LeetCUDA sgemm）：BM = 128, BN = 128, BK = 8, TM = 8, TN = 8 → 每块正好 16×16 = 256 线程！</text>
+    </svg>
+    <figcaption>
+      <b>图 6-1</b> GEMM 三级分块几何（Block Tile 挡住 HBM，Thread Register 8×8 外积挡住 SMEM）
+      <span class="fig-read">这张图在说：外层循环沿 <i>K</i> 维每次搬一块 <i>B<sub>M</sub></i>×<i>B<sub>K</sub></i> 的 <i>A<sub>s</sub></i> 和 <i>B<sub>K</sub></i>×<i>B<sub>N</sub></i> 的 <i>B<sub>s</sub></i> 进共享内存，内层循环每个线程从共享内存取 8+8 个数进寄存器、直接做 64 次外积乘加！</span>
+    </figcaption>
+  </figure>
+
+  <p>调参数不是猜谜——用下面的 <b>W6 预算计算器</b> 亲手试着把 <code>BM/BN/BK/TM/TN</code> 调成不同组合，亲眼看清什么时候算术强度突破屋顶线、什么时候每线程寄存器超 255 瞬间触发 <b>Register Spill</b>：</p>
+
+  <div data-widget="W6"></div>
+</section>
+
+<!-- ══ 03 活代码连续演进（v1 → v2 → v3） ══ -->
+<section class="s-quant" id="s-quant" data-eyebrow="03 · 活代码连续演进（v1 → v2 → v3）">
+  <h2>演进第 1 步（v0 → v1）：Block Shared Memory 分块（~2.0 → 4.2 TFLOPS）</h2>
+  <p>让每个 <code>32×32</code> Block 沿公共维度 <i>K</i> 每次搬一块 <code>32×32</code> 的 <code>As</code> 与 <code>Bs</code> 进共享内存（这就是 LeetCUDA 里 <code>sliced_k</code> 的含义）。HBM 读取量瞬间下降 <b>32 倍</b>，算术强度从 0.25 跃升到 <b>8.0 FLOP/B</b>：</p>
+
+  <div class="code-file">v1：32×32 Shared Memory Tiling（LeetGPU Easy Matmul 稳过版，但卡在 SMEM 带宽墙）</div>
+  <pre><code class="lang-cuda">template&lt;int TILE = 32&gt;
+__global__ void sgemm_smem_v1(const float* __restrict__ A, const float* __restrict__ B,
+                              float* __restrict__ C, int M, int N, int K) {
+<span class="code-add">    __shared__ float As[TILE][TILE];</span>
+<span class="code-add">    __shared__ float Bs[TILE][TILE];</span>
+    int row = blockIdx.y * TILE + threadIdx.y;
+    int col = blockIdx.x * TILE + threadIdx.x;
+    float acc = 0.0f;
+
+<span class="code-add">    for (int k0 = 0; k0 &lt; K; k0 += TILE) {</span>
+<span class="code-add">        As[threadIdx.y][threadIdx.x] = (row &lt; M &amp;&amp; k0 + threadIdx.x &lt; K) ? A[row * K + k0 + threadIdx.x] : 0.0f;</span>
+<span class="code-add">        Bs[threadIdx.y][threadIdx.x] = (k0 + threadIdx.y &lt; K &amp;&amp; col &lt; N) ? B[(k0 + threadIdx.y) * N + col] : 0.0f;</span>
+<span class="code-add">        __syncthreads();</span>
+        #pragma unroll
+        for (int k = 0; k &lt; TILE; ++k) acc += As[threadIdx.y][k] * Bs[k][threadIdx.x];
+        __syncthreads();
+    }
+    if (row &lt; M &amp;&amp; col &lt; N) C[row * N + col] = acc;
+}</code></pre>
+
+  <h3 style="font-size:1.16rem;margin:1.9rem 0 .7rem">演进第 2 步（v1 → v2）：2D 寄存器外积分块（4.2 → 18.5 TFLOPS，单步飙 4.4×!）</h3>
+  <p>为什么 v1 才用到 14% 的算力？因为内循环里 <code>As[ty][k] * Bs[k][tx]</code> <b>每做 1 次 FMA 就要发 2 条 <code>LDS</code> 共享内存读指令</b>——SMEM 的读口瞬间堵死！</p>
+  <p>破局的核心就是把 Block 放大到 <b><code>BM = 128, BN = 128, BK = 8</code></b>，仍然只用 <code>16×16 = 256</code> 个线程，让每个线程在寄存器里维护一块 <b><code>8×8 = 64</code> 个累加器 <code>reg_c[8][8]</code></b>！每次沿 <code>k = 0..7</code> 推进时，线程只从 SMEM 读 8 个 <code>reg_a</code> + 8 个 <code>reg_b</code>（共 16 次 SMEM 读），就能在寄存器里一口气算出 <b>64 次 FMA</b>——计算/访存比直接暴涨 <b>8 倍</b><sup><a class="fn" href="#s-basis">[1]</a></sup><sup><a class="fn" href="#s-basis">[2]</a></sup>！</p>
+
+  <div class="calc">
+    参数：<code>BM = 128, BN = 128, BK = 8, TM = 8, TN = 8</code>（Block = 256 线程）：<br>
+    · Block 级 HBM 算术强度 = (2 × 128 × 128 × 8) ÷ ((128×8 + 8×128) × 4 B) = <b>32.0 FLOP/B</b>（vs v1 的 8.0，再涨 4×！） <span class="mk mk-calc">[算]</span><br>
+    · 线程级 SMEM 复用率 = 64 FMA ÷ 16 <code>LDS</code> = <b>4.0 FMA / 每次 SMEM 读</b>（vs v1 的 0.5，暴涨 <b>8×</b>！） <span class="mk mk-calc">[算]</span>
+  </div>
+
+  <p><strong>新手写 v2 最容易卡死的一步（把这一步拆透，你就彻底学会了 SGEMM！）：</strong>我们的 Block 只有 <code>256</code> 个线程（按 16×16 排布算输出 <code>C</code>），但每轮要搬进共享内存的 <code>As[128][8]</code> 和 <code>Bs[8][128]</code> 各有 <b>1,024 个 float</b>！怎么让 256 个线程不重不漏、且 100% 合并地搬完？用 <code>float4</code> 一次搬 4 个 float，<code>1,024 ÷ 4 = <b>256 个 float4</b></code>——<strong>正好每个线程各搬 1 个 <code>float4</code>！</strong>看线程编号 <code>tid = ty * 16 + tx (0..255)</code> 怎么算坐标：</p>
+
+  <div class="calc">
+    · <b>搬 <code>As[128][8]</code>（每行 8 个 float = 2 个 <code>float4</code> → 2 线程拼 1 行）</b>：<br>
+      <code>a_row = tid &gt;&gt; 1</code>（<code>tid / 2</code>，0..127），<code>a_col = (tid &amp; 1) &lt;&lt; 2</code>（<code>0</code> 或 <code>4</code>）<br>
+      手算验证：<code>tid=0</code> 搬 <code>A[0][0..3]</code>，<code>tid=1</code> 搬 <code>A[0][4..7]</code>（第 0 行齐了！），<code>tid=2</code> 搬 <code>A[1][0..3]</code>…… <span class="mk mk-calc">[算]</span><br>
+    · <b>搬 <code>Bs[8][128]</code>（每行 128 个 float = 32 个 <code>float4</code> → 1 个 Warp 32 线程正好拼 1 整行！）</b>：<br>
+      <code>b_row = tid &gt;&gt; 5</code>（<code>tid / 32</code>，0..7），<code>b_col = (tid &amp; 31) &lt;&lt; 2</code>（<code>0, 4, 8, ..., 124</code>）<br>
+      手算验证：Warp 0（<code>tid=0..31</code>）齐步合并搬完 <code>B[0][0..127]</code>，Warp 1 搬第 1 行……100% 满载合并！ <span class="mk mk-calc">[算]</span>
+  </div>
+
+  <details class="self-check">
+    <summary>30 秒手算自测：在上面 256 线程协作搬运方案里，tid = 5 负责搬 As 的哪 4 个元素？又负责搬 Bs 的哪 4 个元素？</summary>
+    <div class="sc-body">
+      <p><b>搬 As</b>：<code>a_row = 5 &gt;&gt; 1 = <b>2</b></code>，<code>a_col = (5 &amp; 1) &lt;&lt; 2 = <b>4</b></code> → 搬 <code>A</code> 子块的第 2 行、第 <code>4..7</code> 列！</p>
+      <p><b>搬 Bs</b>：<code>b_row = 5 &gt;&gt; 5 = <b>0</b></code>，<code>b_col = (5 &amp; 31) &lt;&lt; 2 = <b>20</b></code> → 搬 <code>B</code> 子块的第 0 行、第 <code>20..23</code> 列！这正是 LeetCUDA <code>sgemm.cu</code> 顶部 <code>load_a_smem_m / load_b_smem_k</code> 的全部真相。</p>
+    </div>
+  </details>
+
+  <h3 style="font-size:1.16rem;margin:1.9rem 0 .7rem">演进第 3 步（v2 → v3）：<code>FLOAT4</code> + 转置 <code>As</code> + <code>BN/2</code> 零冲突 <code>Bs</code>（<code>bcf</code>）+ 双缓冲（<code>dbuf</code>）</h3>
+  <p>把上面刚推出来的协作搬运直接写成完整可运行的 <b>v3 主循环</b>（完全对应 <b>LeetCUDA <code>sgemm_t_8x8_sliced_k_f32x4_bcf_dbuf</code></b><sup><a class="fn" href="#s-basis">[2]</a></sup>），顺手加上三把精准手术刀：</p>
+  <ol>
+    <li><b>转置写进 <code>As[2][BK][BM + 4]</code>（<code>bcf</code>）</b>：<code>tid</code> 用 <code>float4</code> 从全局读到 <code>A[a_r][a_c..a_c+3]</code> 后拆开写成 <code>As[buf][a_c + 0..3][a_r]</code>，使内循环沿 <code>BM</code> 维连读 <code>LDS.128</code>；</li>
+    <li><b>关键纠偏 · <code>BN/2</code> 跨步映射（<code>tx * 4</code> 与 <code>tx * 4 + 64</code>）彻底消灭 <code>Bs</code> 2-way 冲突！</b>如果直接让 16 线程读 <code>Bs[k][tx * 8 + 0..3]</code>，每 8 线程一组发射 <code>LDS.128</code> 时，<code>tx = 0</code>（词偏移 <code>0..3</code>）与 <code>tx = 4</code>（词偏移 <code>32..35</code>）会撞进相同的 Bank 0..3（<b>实测 2-way Bank 冲突</b>，另外 16 个 Bank 完全闲置！）。把每线程 8 列拆成<b>左半 <code>tx * 4</code> + 右半 <code>tx * 4 + 64</code></b>（<code>As</code> 同理拆 <code>ty * 4</code> 与 <code>ty * 4 + 64</code>）后，每 8 个连续 <code>tx</code> 恰好完美铺满全部 32 个 Bank（<b>真·0 Bank 冲突</b>），而且写回输出矩阵 <code>C</code> 时也是连续合并的 <code>STG.128</code>！</li>
+    <li><b>双缓冲（<code>dbuf</code>）</b>：进入循环前先装填槽 0；循环内用 <code>buf = 0 / 1</code> 交替，一边算槽 <code>buf</code> 的 64 次 FMA，一边提前把下一块 <code>k0 + 8</code> 预取进寄存器再写入槽 <code>buf ^ 1</code>，每轮同步砍半！</li>
+  </ol>
+
+  <figure class="fig" id="fig-06-2">
+    <svg viewBox="0 0 720 176" role="img" aria-label="转置 As 并用 BN/2 跨步映射实现真正零冲突 LDS.128 读取与双缓冲环形槽位重叠">
+      <rect x="18" y="16" width="332" height="144" rx="8" fill="var(--fig-a)" opacity="0.1" stroke="var(--fig-a)" stroke-width="1.4"/>
+      <text x="184" y="40" text-anchor="middle" font-size="12" fill="var(--fig-a)" font-weight="600">手术刀 1：转置 As + BN/2 跨步（真 bcf）</text>
+      <text x="34" y="66" font-size="10.5" fill="var(--fig-ink)">• 读 HBM：FLOAT4 读 A 的 4 列 → 转置写 As[k][m]</text>
+      <text x="34" y="88" font-size="10.5" fill="var(--fig-bad)">• 避坑：Bs[k][tx*8] 每 8 线程仅命中 16 Bank (2-way!)</text>
+      <text x="34" y="112" font-size="10.5" fill="var(--fig-good)">• 正解：拆 tx*4 与 tx*4+64 → 铺满 32 Bank 零冲突!</text>
+      <text x="34" y="136" font-size="10.5" fill="var(--fig-muted)">同时写回 C 时两段 STG.128 也 100% 连续合并!</text>
+
+      <rect x="370" y="16" width="332" height="144" rx="8" fill="var(--fig-c)" opacity="0.1" stroke="var(--fig-c)" stroke-width="1.4"/>
+      <text x="536" y="40" text-anchor="middle" font-size="12" fill="var(--fig-c)" font-weight="600">手术刀 2：双缓冲 dbuf（As[2] / Bs[2]）</text>
+      <rect x="388" y="54" width="136" height="28" rx="4" fill="var(--fig-c)" opacity="0.28"/><text x="456" y="72" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">槽 0：正在算 64 FMA</text>
+      <rect x="536" y="54" width="148" height="28" rx="4" fill="var(--fig-warn)" opacity="0.28"/><text x="610" y="72" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">槽 1：后台预取 k+1</text>
+      <text x="536" y="108" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">每轮仅需 1 次 __syncthreads()（比单缓冲减半!）</text>
+      <text x="536" y="136" text-anchor="middle" font-size="10.5" fill="var(--fig-good)">HBM 搬运与 FMA 计算并行重叠，直追 cuBLAS!</text>
+    </svg>
+    <figcaption>
+      <b>图 6-2</b> 转置 <code>As[BK][BM]</code> + <code>tx*4 / tx*4+64</code> 真零冲突映射 + 双缓冲 <code>dbuf</code>
+      <span class="fig-read">这张图在说：把 <code>As</code> 转置并采用 <code>BN/2</code> 跨步映射，彻底消除 <code>LDS.128</code> 的 2-way Bank 冲突与 <code>C</code> 的跨步写回，再叠加 <code>dbuf</code> 把每轮同步砍半。</span>
+    </figcaption>
+  </figure>
+
+  <div class="code-file">v3 完整串联骨架（协作搬运 + 转置写入 As + tx*4/+64 零冲突读取 + 双缓冲预取）</div>
+  <pre><code class="lang-cuda">#define FLOAT4(v)  (reinterpret_cast&lt;float4*&gt;(&amp;(v))[0])
+#define CFLOAT4(v) (reinterpret_cast&lt;const float4*&gt;(&amp;(v))[0])
+
+__shared__ __align__(16) float As[2][8][128 + 4]; // +4 列消除转置写冲突，且保 16B 对齐
+__shared__ __align__(16) float Bs[2][8][128];
+alignas(16) float reg_c[8][8] = {0.0f}, reg_a[8], reg_b[8];
+
+int bx = blockIdx.x, by = blockIdx.y;
+int tx = threadIdx.x, ty = threadIdx.y, tid = ty * 16 + tx; // 0..255
+int a_r = tid &gt;&gt; 1, a_c = (tid &amp; 1) &lt;&lt; 2;                   // As 协作坐标 (128×8)
+int b_r = tid &gt;&gt; 5, b_c = (tid &amp; 31) &lt;&lt; 2;                  // Bs 协作坐标 (8×128)
+
+// ① 循环前：把第 0 块 (k0 = 0) 装入槽 0（转置写 As，直接写 Bs）
+float4 la = CFLOAT4(A[(by * 128 + a_r) * K + a_c]);
+As[0][a_c + 0][a_r] = la.x; As[0][a_c + 1][a_r] = la.y;
+As[0][a_c + 2][a_r] = la.z; As[0][a_c + 3][a_r] = la.w;
+FLOAT4(Bs[0][b_r][b_c]) = CFLOAT4(B[b_r * N + bx * 128 + b_c]);
+__syncthreads();
+
+int buf = 0;
+for (int k0 = 0; k0 &lt; K; k0 += 8) {
+    // ② 趁还没算完，先异步把下一块 k0+8 从 HBM 抓到寄存器（隐藏 400 周期延迟！）
+    float4 next_a, next_b;
+    if (k0 + 8 &lt; K) {
+        next_a = CFLOAT4(A[(by * 128 + a_r) * K + (k0 + 8 + a_c)]);
+        next_b = CFLOAT4(B[(k0 + 8 + b_r) * N + (bx * 128 + b_c)]);
+    }
+    // ③ 用当前槽 buf 做 8×8 = 64 次外积（拆成 *4 与 *4+64 两段，LDS.128 严格 0 Bank Conflict!）
+    #pragma unroll
+    for (int k = 0; k &lt; 8; ++k) {
+<span class="code-add">        FLOAT4(reg_a[0]) = FLOAT4(As[buf][k][ty * 4]);      // 左半 0..63</span>
+<span class="code-add">        FLOAT4(reg_a[4]) = FLOAT4(As[buf][k][ty * 4 + 64]); // 右半 64..127</span>
+<span class="code-add">        FLOAT4(reg_b[0]) = FLOAT4(Bs[buf][k][tx * 4]);      // tx=0..7 铺满 32 Bank，真 0 冲突!</span>
+<span class="code-add">        FLOAT4(reg_b[4]) = FLOAT4(Bs[buf][k][tx * 4 + 64]);</span>
+        #pragma unroll
+        for (int m = 0; m &lt; 8; ++m)
+            #pragma unroll
+            for (int n = 0; n &lt; 8; ++n)
+                reg_c[m][n] = fmaf(reg_a[m], reg_b[n], reg_c[m][n]);
+    }
+    // ④ 把预取好的下一块写入另一槽 buf^1，仅需 1 次同步切槽！
+    if (k0 + 8 &lt; K) {
+        int nb = buf ^ 1;
+        As[nb][a_c+0][a_r] = next_a.x; As[nb][a_c+1][a_r] = next_a.y;
+        As[nb][a_c+2][a_r] = next_a.z; As[nb][a_c+3][a_r] = next_a.w;
+        FLOAT4(Bs[nb][b_r][b_c]) = next_b;
+        __syncthreads();
+        buf = nb;
+    }
+}
+// ⑤ 写回 C 时 reg_c[0..3] 对应 ty*4 行、reg_c[4..7] 对应 ty*4+64 行（列同理 tx*4 与 tx*4+64，两段 STG.128 全合并！）
+//    完整含边界校验版本见 labs/ch06_sgemm_ladder.cu！</code></pre>
+
+  <aside class="decision">
+    <h3>补全 Simon Boehm 10 阶的最后一块拼图：Warp Tiling（Kernel 10）</h3>
+    <p>上面 v0 → v1 → v2 → v3 浓缩了 Boehm 10 阶里最陡峭的 85% 收益（合并访存 → SMEM → 1D/2D 寄存器分块 → 向量化与双缓冲）。Boehm 最终追平 cuBLAS 的 <b>Kernel 10：Warp Tiling</b> 在 Block Tile（<code>BM×BN</code>）与 Thread Tile（<code>TM×TN</code>）之间再插了一层 <b>Warp Tile（<code>WM×WN</code>）</b>：例如把 128×128 切成 2×4 个 <code>64×32</code> Warp 子块，每个 Warp 内部按 <code>WMITER × WNITER</code> 步进完成多块小寄存器外积。好处有三：① 同 Warp 线程读共享内存的空间局部性更集中，减少 Bank 冲突与 L1/SMEM 仲裁压力；② 完美衔接 <b>Ch07 的 Tensor Core（硬件指令本身就是 Warp 级矩阵乘！）</b>；③ 为 <b>Ch08 CuTe 的三层划分（CTA Tile → Warp Tile → Instruction Tile）</b>打下直接几何直觉<sup><a class="fn" href="#s-basis">[1]</a></sup>。</p>
+  </aside>
+
+  <details class="self-check">
+    <summary>30 秒自测：如果删掉外积循环上的 #pragma unroll，代码结果完全正确，但速度为什么可能暴跌 5 倍？</summary>
+    <div class="sc-body">
+      <p>GPU 的物理寄存器文件<strong>不支持运行期动态下标索引</strong>（硬件指令里寄存器号 <code>R0..R254</code> 必须在编译期写死）！</p>
+      <p>一旦 <code>for (int m = 0; m &lt; 8; ++m)</code> 没有完全展开，编译器被迫把 <code>reg_c[8][8]</code> 整个数组丢进 <b>Local Memory（物理上位于 400 周期慢速 HBM！）</b>，触发毁灭性的 Register Spill！编译时务必盯住 <code>--ptxas-options=-v</code> 确认 <code>0 bytes spill</code>。</p>
+    </div>
+  </details>
+</section>
+
+<!-- ══ 04 权衡与失效边界 ══ -->
+<section class="s-limits" id="s-limits">
+  <h2>SGEMM 调参的三道硬悬崖（Register Spill、尾波效应与小矩阵）</h2>
+
+  <figure class="fig" id="fig-06-3">
+    <svg viewBox="0 0 720 184" role="img" aria-label="随每线程 Register Tile 尺寸增大，性能先飙升，一旦超过 255 寄存器上限引发 Register Spill 立刻断崖暴跌">
+      <line x1="64" y1="146" x2="680" y2="146" stroke="var(--fig-ink)" stroke-width="1.4"/>
+      <line x1="64" y1="24" x2="64" y2="146" stroke="var(--fig-ink)" stroke-width="1.4"/>
+      <polyline points="86,138 190,118 330,68 460,40 530,44 570,132 650,138" fill="none" stroke="var(--fig-a)" stroke-width="2.5"/>
+      <line x1="548" y1="26" x2="548" y2="146" stroke="var(--fig-bad)" stroke-width="1.4" stroke-dasharray="4 3"/>
+      <circle cx="86" cy="138" r="4.5" fill="var(--fig-muted)"/><text x="92" y="122" font-size="10.5" fill="var(--fig-muted)">1×1 (v1)</text>
+      <circle cx="330" cy="68" r="4.5" fill="var(--fig-c)"/><text x="330" y="56" text-anchor="middle" font-size="10.5" fill="var(--fig-c)">4×4 (~50%)</text>
+      <circle cx="460" cy="40" r="5.5" fill="var(--fig-good)"/><text x="460" y="30" text-anchor="middle" font-size="11" fill="var(--fig-good)" font-weight="600">8×8 甜区 (~105 regs)</text>
+      <circle cx="570" cy="132" r="5" fill="var(--fig-bad)"/>
+      <line x1="600" y1="104" x2="576" y2="126" stroke="var(--fig-bad)" stroke-width="1.4"/>
+      <text x="620" y="80" text-anchor="middle" font-size="10.5" fill="var(--fig-bad)" font-weight="600">16×16 → 256+ 寄存器</text>
+      <text x="620" y="96" text-anchor="middle" font-size="10.5" fill="var(--fig-bad)">Register Spill 断崖!</text>
+      <text x="372" y="172" text-anchor="middle" font-size="11" fill="var(--fig-muted)">每线程计算的寄存器子块 TM × TN（硬件硬上限：每线程最多 255 个 32-bit 寄存器！）</text>
+    </svg>
+    <figcaption>
+      <b>图 6-3</b> Thread Tile 尺寸与 Register Spill 断崖曲线
+      <span class="fig-read">这张图在说：8×8（64 累加器 + 16 缓冲 + 索引 ≈ 105 寄存器）正好落在甜区；如果贪心开到 16×16（光累加器就 256 个），必定冲破 255 硬件上限溢出到 400 周期显存，速度瞬间崩回解放前！</span>
+    </figcaption>
+  </figure>
+
+  <ul>
+    <li><b>悬崖 1 · 忘了写 <code>#pragma unroll</code> 也会触发 Register Spill！</b>NVIDIA GPU 的物理寄存器不支持运行期动态下标寻址！如果内循环 <code>reg_c[m][n]</code> 没有被编译器完全展开成编译期常量下标，整个 <code>reg_c[8][8]</code> 会被强行扔进 Local Memory（实为慢速 HBM！）——编译时务必加 <code>--ptxas-options=-v</code> 确认 <code>0 bytes spill stores, 0 bytes spill loads</code>！</li>
+    <li><b>悬崖 2 · 尾波效应（Wave Quantization）与瘦高矩阵</b>：假设 RTX 4070 有 46 个 SM，每 SM 并发 2 块，1 波共 92 个并发块槽位。如果矩阵 <code>M = N = 1024</code> 且 <code>BM = BN = 128</code>，整张矩阵总共才 <code>8 × 8 = 64</code> 个 Block，18 个 SM 跑 2 块而 28 个 SM 只跑 1 块，平白浪费了 <code>28 / 92 ≈ 30%</code> 的并发块槽位！遇到中小矩阵必须把 Tile 缩回 <code>64×64</code> 或沿 <i>K</i> 维切分（<b>Split-K / Stream-K</b>，Ch09 详述）。</li>
+    <li><b>悬崖 3 · FP32 算力的真实上限只是 Tensor Core 的零头</b>：在 RTX 4070 上把 FP32 CUDA Core SGEMM 压榨到极致最多 ~25 TFLOPS（注：消费级 GeForce Ada 的 Dense TF32 也是 29.15 TF，仅数据中心 A100/H100 上 TF32 才相对 FP32 翻 <b>7–8×</b>！）；但只要切到 Ch07 的 <b>FP16 Tensor Core</b>，在 4070 上峰值立刻翻倍至 58.3 TF（FP32 累加）/ 116.6 TF（FP16 累加），在 H100 上更是狂翻 <b>15 倍</b>！</li>
+  </ul>
+</section>
+
+<!-- ══ 05 实战：LeetGPU + LeetCUDA ══ -->
+<section class="s-lab" id="s-lab">
+  <h2>双轨实战：冲榜 LeetGPU Matmul + 完整读穿 LeetCUDA <code>kernels/sgemm/</code></h2>
+  <div class="lab-meta">
+    <span class="plat">主轨：LeetGPU（2 题）</span>
+    <span class="plat">本地验证：RTX 4070 / Colab</span>
+    <span>预估耗时：75 分钟</span>
+  </div>
+
+  <div class="track lg-track">
+    <h3>LeetGPU 本章通关清单（去 <a href="B-leetgpu-map.html">附录 B</a> 打勾）</h3>
+    <ol>
+      <li><b><a href="https://leetgpu.com/challenges/matrix-multiplication" target="_blank" rel="noopener">Matrix Multiplication (FP32)</a></b>：先交 <code>v1 (32×32 SMEM)</code> 拿稳 AC，再升级为本章 <code>v2 (2D Register Tile 8×8)</code> 冲榜！注意：LeetGPU 测试包含非 128 整除的任意 <i>M, N, K</i>——在写 <code>v2/v3</code> 时要么保留边界 <code>if (row &lt; M &amp;&amp; col &lt; N)</code> 分支（见 <code>labs/ch06_sgemm_ladder.cu</code> 里的 <code>v2</code> 任意尺寸安全版），要么仅在 <code>M, N, K % 4 == 0</code> 时走 <code>FLOAT4</code> 快路径！</li>
+      <li><b>Batched Matrix Multiplication (FP32)</b>：只需把 Batch 维度交给 <code>gridDim.z = batch_size</code>，在 Kernel 开头加上指针偏移 <code>A += blockIdx.z * M * K; B += blockIdx.z * K * N; C += blockIdx.z * M * N;</code>，下面一行代码都不用改！</li>
+    </ol>
+  </div>
+
+  <div class="track lc-track">
+    <h3>LeetCUDA 源码精读指路 · <a href="https://github.com/xlite-dev/LeetCUDA/tree/main/kernels/sgemm" target="_blank" rel="noopener"><code>kernels/sgemm/</code></a></h3>
+    <p>现在打开 <a href="https://github.com/xlite-dev/LeetCUDA/blob/main/kernels/sgemm/sgemm.cu" target="_blank" rel="noopener"><code>LeetCUDA/kernels/sgemm/sgemm.cu</code></a>，你会发现原本看着像天书的 6 个渐进函数现在居然<strong>每一行都完全透明</strong>：</p>
+    <ul>
+      <li><code>sgemm_naive_f32_kernel</code> → 对应本章 <code>v0</code>；</li>
+      <li><code>sgemm_sliced_k_f32_kernel</code> → 对应本章 <code>v1</code>；</li>
+      <li><code>sgemm_t_8x8_sliced_k_f32x4_kernel</code> → 对应本章 <code>v2 + FLOAT4</code>；</li>
+      <li><code>sgemm_t_8x8_sliced_k_f32x4_bcf_dbuf_kernel</code> → 对应本章 <code>v3（转置 As + 双缓冲）</code>！</li>
+    </ul>
+  </div>
+
+  <div class="verify">
+    <b>本章验证点：</b>编译运行 <a href="../labs/ch06_sgemm_ladder.cu">labs/ch06_sgemm_ladder.cu</a>（务必带 <code>--ptxas-options=-v</code> 检查 0 spill！）：
+    <pre><code class="lang-bash">nvcc -O3 -arch=sm_89 --ptxas-options=-v cuda-tutorial/labs/ch06_sgemm_ladder.cu -o ch06_sgemm
+./ch06_sgemm</code></pre>
+    预期观察：① 编译日志中 <code>v2/v3</code> 显示 <code>0 bytes spill stores, 0 bytes spill loads</code>；② 非整除尺寸 <code>1027×1031×517</code> 精度校验通过；③ <code>4096×4096</code>（绕开 RTX 4070 36 MB L2 全驻留扭曲）上从 <code>v0 → v1 → v2 → v3</code> 的 TFLOPS 呈阶梯式暴涨（<code>v3</code> 相比 <code>v0</code> 快 <b>10×–25×</b> <span class="mk mk-judge">[判断]</span>）。
+  </div>
+</section>
+
+<!-- ══ 折叠考据抽屉 ══ -->
+<details class="ref-drawer">
+  <summary>展开本章参考资料与依据核查（4 份一手源 · 2 处 [判断]）</summary>
+  <div class="ref-inner">
+    <section class="s-basis" id="s-basis">
+      <ul>
+        <li>[1] <a href="https://siboehm.com/articles/22/CUDA-MMM" target="_blank" rel="noopener">Simon Boehm · How to Optimize a CUDA Matmul Kernel for cuBLAS-like Performance: a Worklog</a> —— 10 阶渐进 SGEMM（从 Coalescing 到 Warp/Register Tiling 与向量化）全流程。</li>
+        <li>[2] <a href="https://github.com/xlite-dev/LeetCUDA/blob/main/kernels/sgemm/sgemm.cu" target="_blank" rel="noopener">LeetCUDA · kernels/sgemm/sgemm.cu</a>（目录：<a href="https://github.com/xlite-dev/LeetCUDA/tree/main/kernels/sgemm" target="_blank" rel="noopener"><code>kernels/sgemm/</code></a>）—— <code>t_8x8_sliced_k_f32x4_bcf_dbuf</code> 完整实现。</li>
+        <li>[3] <a href="https://developer.nvidia.com/blog/cuda-pro-tip-increase-performance-with-vectorized-memory-access/" target="_blank" rel="noopener">NVIDIA Technical Blog · Vectorized Memory Access</a> —— <code>LDG.128 / LDS.128</code> 向量指令与对齐约束。</li>
+        <li>[4] <a href="https://hpcwiki.io/docs/gpu" target="_blank" rel="noopener">HPC-Wiki · GPU 编程专题文档</a> —— GEMM 双缓冲与寄存器分块算术强度推导。</li>
+      </ul>
+      <p class="basis-note">本章有 <b>2</b> 处 <code>[判断]</code>（RTX 4070 4096×4096 下各阶段典型 TFLOPS 量级与 <code>v3/v0</code> 加速区间，随驱动和频率略有浮动），已于正文标出。</p>
+    </section>
+  </div>
+</details>
+
+<div class="ch-next">
+  <h2>下一章预告 · Ch07：Tensor Core 实战（HGEMM：WMMA → MMA PTX → <code>cp.async</code>）</h2>
+  <p>FP32 CUDA Core 的算力天花板已经被我们摸到了。下一章我们继续升级同一台 GEMM 机器：换上 <b>FP16 Tensor Core</b>，从易上手的 <code>wmma</code> 一路拆解到 <b>PTX <code>mma.sync.aligned.m16n8k16</code> + <code>ldmatrix</code> + 3-Stage <code>cp.async</code> 异步流水 + L2 Block Swizzle</b>，冲刺 cuBLAS 98%！</p>
+</div>
+
+</main>
+<script src="../app/toc.js"></script>
+<script src="../app/widgets/w6.js"></script>
+<script src="../app/tutorial.js"></script>
+<script src="../app/code-hl.js"></script>
+</body>
+</html>

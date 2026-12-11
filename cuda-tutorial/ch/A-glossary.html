@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>附录 A · GPU / CUDA 双语术语表</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../app/tutorial.css">
+</head>
+<body>
+<nav id="site-nav"></nav>
+
+<main class="chapter wrap wide" data-ch="A">
+<header class="ch-head">
+  <p class="ch-kicker">附录 A · Diátaxis Reference · 全书双语词典</p>
+  <h1>GPU / CUDA 双语术语表（46 条核心词条）</h1>
+  <p class="ch-question">覆盖 Ch00–Ch13 全书硬件架构、SIMT、Shared Memory、Warp 原语、GEMM、Tensor Core、CuTe、Hopper/Blackwell、FlashAttention、低精度、Triton 与 Nsight 调优高频英文术语——即搜即查，直达正文与 <a href="F-concepts.html">附录 F 可视化图解</a>。</p>
+</header>
+
+<div class="apx-bar">
+  <input type="search" id="gl-q" placeholder="搜索中英文术语（如 Warp、Coalescing、Swizzle、MMA、TMA、TMEM、Stall、Spill…）" autocomplete="off">
+  <select id="gl-phase">
+    <option value="all">全部阶段（46 条）</option>
+    <option value="p0">Phase 0 · 架构与访存 (Ch00–02)</option>
+    <option value="p1">Phase 1 · 并行原语与 Softmax (Ch03–05)</option>
+    <option value="p2">Phase 2 · GEMM / CuTe / Hopper (Ch06–09)</option>
+    <option value="p3">Phase 3 · FlashAttn / FP8 / Triton / Nsight (Ch10–13)</option>
+  </select>
+  <span class="count" id="gl-count">46 / 46 条</span>
+</div>
+
+<div class="apx-scroll">
+<table class="apx-table">
+  <thead>
+    <tr>
+      <th>英文术语 / 缩写</th>
+      <th>中文译名</th>
+      <th>精确工程定义</th>
+      <th>出处与深读</th>
+    </tr>
+  </thead>
+  <tbody id="gl-body"></tbody>
+</table>
+</div>
+</main>
+
+<script src="../app/toc.js"></script>
+<script src="../app/tutorial.js"></script>
+<script>
+(function () {
+  var TERMS = [
+    /* Phase 0 */
+    { en:"SM (Streaming Multiprocessor)", zh:"流式多处理器", p:"p0", ch:"Ch00", file:"00-gpu-architecture.html", c:"F-concepts.html#c-sm-warp", d:"GPU 的核心计算集群，自带 Warp 调度器、大寄存器文件（64K×32b）、Shared Memory/L1、CUDA Core 与 Tensor Core。" },
+    { en:"Latency Hiding", zh:"延迟隐藏", p:"p0", ch:"Ch00", file:"00-gpu-architecture.html", c:"F-concepts.html#c-latency-hiding", d:"GPU 不用巨大缓存降单次访存延迟，而是靠常驻大量 Warp 在 1 个周期内零开销切换，遮住 400 周期的 HBM 往返。" },
+    { en:"Occupancy", zh:"理论/实际占用率", p:"p0", ch:"Ch00", file:"00-gpu-architecture.html", c:"F-concepts.html#c-latency-hiding", d:"单 SM 上当前活跃 Warp 数占硬件上限（通常 48 或 64）的比例；受寄存器、SMEM 与 Block 大小共同制约。" },
+    { en:"Roofline Model & Ridge Point", zh:"屋顶线模型与拐点", p:"p0", ch:"Ch00", file:"00-gpu-architecture.html", c:"F-concepts.html#c-roofline-ai", d:"以算术强度（FLOP/Byte）为横轴、实测吞吐为纵轴诊断算子是 Memory-Bound 还是 Compute-Bound 的物理上界模型。" },
+    { en:"Arithmetic Intensity (AI)", zh:"算术强度", p:"p0", ch:"Ch00", file:"00-gpu-architecture.html", c:"F-concepts.html#c-roofline-ai", d:"算子总浮点运算量与总 HBM 搬运字节数之比（FLOPs / Byte），决定算子落在屋顶线拐点左侧还是右侧。" },
+    { en:"SIMT (Single Instruction, Multiple Threads)", zh:"单指令多线程", p:"p0", ch:"Ch01", file:"01-simt-coalescing.html", c:"F-concepts.html#c-simt-divergence", d:"每 32 个线程打包为一个 Warp 共享程序计数器同步发射指令，但每个线程拥有独立的寄存器与分支谓词状态。" },
+    { en:"Warp / Lane", zh:"线程束 / 束内通道", p:"p0", ch:"Ch01", file:"01-simt-coalescing.html", c:"F-concepts.html#c-sm-warp", d:"NVIDIA GPU 的最小调度与执行单元（固定 32 线程）；线程在 Warp 内的编号 lane = threadIdx.x & 31（0..31）。" },
+    { en:"Warp Divergence", zh:"线程束分支发散", p:"p0", ch:"Ch01", file:"01-simt-coalescing.html", c:"F-concepts.html#c-simt-divergence", d:"同 Warp 内部分线程走 if、部分走 else 时，硬件必须串行执行两条路径并靠掩码屏蔽非活跃线程，吞吐减半。" },
+    { en:"Memory Coalescing", zh:"合并访存", p:"p0", ch:"Ch01", file:"01-simt-coalescing.html", c:"F-concepts.html#c-coalescing", d:"同 Warp 32 个线程访问连续对齐的全局显存地址，硬件把 32 次请求合并成极少次 32B/128B 缓存行事务。" },
+    { en:"Grid-Stride Loop", zh:"网格跨步循环", p:"p0", ch:"Ch01", file:"01-simt-coalescing.html", c:"F-concepts.html#c-grid-block-thread", d:"以 stride = gridDim.x * blockDim.x 循环处理任意长度 N 的惯用法，解耦线程数与数据长度并提升复用。" },
+    { en:"Vectorized Load/Store (float4)", zh:"128-bit 向量化访存", p:"p0", ch:"Ch01", file:"01-simt-coalescing.html", c:"F-concepts.html#c-vec128", d:"用 reinterpret_cast<float4*> 触发单条 LDG.E.128 / STG.E.128 指令一次搬 16 字节，把访存指令数压到 1/4。" },
+    { en:"Shared Memory (SMEM)", zh:"片上共享内存", p:"p0", ch:"Ch02", file:"02-shared-memory-bank.html", c:"F-concepts.html#c-shared-memory", d:"SM 内高速软件可控 SRAM（延迟 ~25 周期），同一 Thread Block 内所有线程共享，用于分块复用与跨线程通信。" },
+    { en:"Bank Conflict & Broadcast", zh:"存储体冲突与广播", p:"p0", ch:"Ch02", file:"02-shared-memory-bank.html", c:"F-concepts.html#c-bank-conflict", d:"SMEM 划为 32 个 4 字节交错 Bank；同 Warp 访问同 Bank 不同地址会串行排队（最差 32-way），访问同地址则硬件广播零冲突。" },
+    { en:"Padding & XOR Swizzle", zh:"填充与异或地址重排", p:"p0", ch:"Ch02 / Ch08", file:"02-shared-memory-bank.html", c:"F-concepts.html#c-bank-conflict", d:"消除 Bank Conflict 的两大方案：Padding（tile[32][33] 多补 1 列）简单但费容量；Swizzle（c ^ r）零额外空间。" },
+    { en:"Halo Cells (Apron)", zh:"卷积光环单元", p:"p0", ch:"Ch02", file:"02-shared-memory-bank.html", c:null, d:"分块卷积中为计算 Tile 边缘像素而额外加载进 Shared Memory 的四周边界邻域数据。" },
+
+    /* Phase 1 */
+    { en:"Warp Shuffle (__shfl_*_sync)", zh:"线程束寄存器洗牌", p:"p1", ch:"Ch03", file:"03-warp-reduce-histogram.html", c:"F-concepts.html#c-warp-shuffle", d:"同 Warp 32 线程无需经过 Shared Memory 直接互读彼此寄存器的硬件原语，5 步完成 32 路归约或广播。" },
+    { en:"Tree Reduction", zh:"树状并行归约", p:"p1", ch:"Ch03", file:"03-warp-reduce-histogram.html", c:"F-concepts.html#c-warp-shuffle", d:"将 N 个元素按折半二叉树在 O(log N) 步内合并为单个标量（求和 / 最大值 / 点积）。" },
+    { en:"Privatization (Shared Atomics)", zh:"共享内存私有化", p:"p1", ch:"Ch03", file:"03-warp-reduce-histogram.html", c:"F-concepts.html#c-atomics-priv", d:"每个 Block 先在片上 Shared Memory 维护私有直方图/累加器，结尾统一向全局 HBM 做一次 atomicAdd，消除全局热点竞争。" },
+    { en:"Prefix Sum (Scan)", zh:"并行前缀和（扫描）", p:"p1", ch:"Ch04", file:"04-prefix-sum-sort-spmv.html", c:"F-concepts.html#c-prefix-sum", d:"将数组变为累计和（包含/不包含自身），分 Hillis-Steele（少步多算）与 Blelloch（O(N) 工作高效），是基数排序与流压缩心脏。" },
+    { en:"CSR & Warp-per-Row SpMV", zh:"压缩稀疏行与束管一行", p:"p1", ch:"Ch04", file:"04-prefix-sum-sort-spmv.html", c:null, d:"用 row_ptr / col_idx / val 存稀疏矩阵；分配 1 个 Warp 协作扫 1 行非零元，比 1 线程 1 行极大缓解合并访存与长尾不均。" },
+    { en:"Safe Softmax", zh:"数值稳定 Softmax", p:"p1", ch:"Ch05", file:"05-online-softmax-rmsnorm.html", c:"F-concepts.html#c-online-softmax", d:"在求 exp(x) 前先减去整行最大值 m，彻底杜绝 FP16/FP32 指数上溢成 Inf/NaN（常规需 3 趟访存）。" },
+    { en:"Online Softmax", zh:"在线单趟 Softmax", p:"p1", ch:"Ch05", file:"05-online-softmax-rmsnorm.html", c:"F-concepts.html#c-online-softmax", d:"利用二元组 (m, d) 的结合律递推，每逢新高 m_new 把旧分母乘以 exp(m_old - m_new)，把统计两趟合为一趟，是 FlashAttention 数学基石。" },
+    { en:"Welford Algorithm & RMSNorm", zh:"Welford 单趟方差与均方根归一化", p:"p1", ch:"Ch05", file:"05-online-softmax-rmsnorm.html", c:"F-concepts.html#c-welford-norm", d:"Welford 单趟递推避免大数吃小数灾难性抵消；现代 LLM 普遍采用 RMSNorm（砍掉均值只算 rsqrtf(mean(x²)+ε)）。" },
+
+    /* Phase 2 */
+    { en:"Hierarchical GEMM Tiling", zh:"GEMM 三级分块", p:"p2", ch:"Ch06", file:"06-sgemm-optimization.html", c:"F-concepts.html#c-gemm-tiling", d:"按 Block(SMEM) → Warp → Thread Register 2D(如 8×8 外积) 层层放大数据复用，把 HBM 与 SMEM 带宽墙逐层击穿。" },
+    { en:"Outer Product & Register Blocking", zh:"外积与寄存器分块", p:"p2", ch:"Ch06", file:"06-sgemm-optimization.html", c:"F-concepts.html#c-gemm-tiling", d:"单线程每次从 SMEM 读 8 个 A 和 8 个 B（16 次读），在寄存器里算出 8×8 = 64 次 FMA，将 SMEM 读压力暴降 4×–8×。" },
+    { en:"Double Buffering / Multi-Stage Pipeline", zh:"双缓冲与多级异步流水", p:"p2", ch:"Ch06 / Ch07", file:"07-tensor-core-hgemm.html", c:"F-concepts.html#c-async-pipeline", d:"在 SMEM 开 2–4 个环形槽位：计算第 k 块时后台异步预取第 k+1/k+2 块，把全局搬运延迟藏进矩阵计算里。" },
+    { en:"Tensor Core & WMMA", zh:"张量核心与高级矩阵 API", p:"p2", ch:"Ch07", file:"07-tensor-core-hgemm.html", c:"F-concepts.html#c-tensor-core-mma", d:"GPU 专用 Warp 级矩阵乘硬件单元（FP16/BF16/TF32/FP8/FP4）；nvcuda::wmma 为其 C++ 封装，易用但隐藏寄存器碎片分布。" },
+    { en:"PTX mma.sync.aligned.m16n8k16", zh:"底层 Warp 矩阵乘汇编指令", p:"p2", ch:"Ch07", file:"07-tensor-core-hgemm.html", c:"F-concepts.html#c-tensor-core-mma", d:"Ampere/Ada 核心 FP16 Tensor Core PTX 指令，32 线程协同单拍完成 16×16 乘 16×8（4,096 FLOPs），精确开放每 Lane 寄存器落点。" },
+    { en:"ldmatrix (.x4 / .trans)", zh:"矩阵碎片协作加载指令", p:"p2", ch:"Ch07", file:"07-tensor-core-hgemm.html", c:"F-concepts.html#c-tensor-core-mma", d:"1 条 Warp 级指令从 Shared Memory 把最多 4 块 8×8 矩阵按 mma.m16n8k16 要求的精确碎片布局分发到 32 线程寄存器（支持硬件转置）。" },
+    { en:"cp.async (.cg / commit_group / wait_group)", zh:"Ampere 异步直达拷贝引擎", p:"p2", ch:"Ch07", file:"07-tensor-core-hgemm.html", c:"F-concepts.html#c-async-pipeline", d:"SM 8.0+ 指令，绕过线程寄存器把 16 字节从 HBM/L2 直接异步塞进 Shared Memory，节省寄存器并构建多级环形流水线。" },
+    { en:"L2 Cache Block Swizzle", zh:"L2 缓存块调度重排", p:"p2", ch:"Ch07 / Ch12", file:"07-tensor-core-hgemm.html", c:null, d:"将 Grid 输出块由按行横扫重排成宽 S 的竖条推进，使同时在线的几十个 SM 共享 L2 中的 A/B 子块，白捡 8%–15% 吞吐。" },
+    { en:"CuTe Layout (Shape):(Stride)", zh:"CuTe 坐标映射代数", p:"p2", ch:"Ch08", file:"08-cute-layout-algebra.html", c:"F-concepts.html#c-cute-layout", d:"CUTLASS 3.x 引入的编译期零开销坐标函数代数，统一表达行/列主序、嵌套分块、切片与 Swizzle<B,M,S>。" },
+    { en:"TiledCopy & TiledMMA", zh:"CuTe 搬运原子与计算原子", p:"p2", ch:"Ch08", file:"08-cute-layout-algebra.html", c:"F-concepts.html#c-cute-layout", d:"CuTe 将数据布局、协作搬运指令（cp.async/ldmatrix/TMA）与矩阵指令（mma/WGMMA）正交解耦的声明式抽象。" },
+    { en:"TMA (Tensor Memory Accelerator)", zh:"Hopper 硬件张量搬运加速器", p:"p2", ch:"Ch09", file:"09-hopper-blackwell-streamk.html", c:"F-concepts.html#c-hopper-blackwell", d:"Hopper SM 9.0+ 专用硬件引擎：仅需 1 个线程发射 1 条指令即可异步搬运整块 2D/5D Tile（含硬件 Swizzle、边界补零与 Cluster 广播）。" },
+    { en:"WGMMA & Warp Specialization", zh:"128 线程组矩阵乘与束特化分工", p:"p2", ch:"Ch09", file:"09-hopper-blackwell-streamk.html", c:"F-concepts.html#c-hopper-blackwell", d:"Hopper 将 4 个 Warp（128 线程）组成 Warp Group 异步直读 SMEM 算矩阵，并拆分 Producer 搬运组与 Consumer 计算组动态让渡寄存器（setmaxnreg）。" },
+    { en:"TMEM & tcgen05 UMMA (Blackwell)", zh:"张量专用内存与第五代单线程矩阵指令", p:"p2", ch:"Ch09", file:"09-hopper-blackwell-streamk.html", c:"F-concepts.html#c-hopper-blackwell", d:"Blackwell SM 10.0 在每 SM 新增 256 KB 专用 TMEM 存放矩阵累加器解放通用寄存器，支持单线程发射 tcgen05.mma 及双 SM 协作。" },
+    { en:"Wave Quantization & Stream-K", zh:"波次量化尾波效应与 Stream-K 调度", p:"p2", ch:"Ch09", file:"09-hopper-blackwell-streamk.html", c:null, d:"输出块数略超 SM 整数倍时最后半波导致大量 SM 空转；Persistent Kernel + Stream-K 将 K 维匀分给所有 SM 消除尾波浪费。" },
+
+    /* Phase 3 */
+    { en:"FlashAttention (Outer-KV / Split-Q)", zh:"IO 感知融合注意力", p:"p3", ch:"Ch10", file:"10-flashattention.html", c:"F-concepts.html#c-flashattention", d:"将 QKᵀ、Online Softmax 与 PV 熔进同一个片上 SRAM 循环，彻底消除 O(N²) 中间矩阵读写；FA-2 改用 Split-Q 锁定 O 在寄存器提速 2×。" },
+    { en:"FlashDecoding", zh:"解码阶段 KV 拆分并行注意力", p:"p3", ch:"Ch10", file:"10-flashattention.html", c:null, d:"针对 LLM Decode (seq_q = 1) 下 Split-Q 喂不满 SM 的痛点，沿超长 KV 维拆给多个 Block 并行计算再用 Online 规则归并。" },
+    { en:"BF16 / FP8 (E4M3 & E5M2) / NVFP4", zh:"低精度 AI 浮点格式", p:"p3", ch:"Ch11", file:"11-low-precision-quant.html", c:"F-concepts.html#c-low-precision", d:"BF16（E8M7）保范围防溢出；FP8 E4M3（上限 448）攻前向、E5M2 攻梯度；NVFP4（E2M1）仅 4-bit 须配 1×16 微块 + 全局双级缩放。" },
+    { en:"Block / Micro-Block Scaling", zh:"细粒度块缩放 / 微块缩放", p:"p3", ch:"Ch11", file:"11-low-precision-quant.html", c:"F-concepts.html#c-low-precision", d:"按 1×128（FP8）或 1×16（Blackwell NVFP4）局部小块独立配 Scale，将异常值（Outlier）隔离在局部块内不污染全局精度。" },
+    { en:"OpenAI Triton (Block-Level DSL)", zh:"块级 GPU 编程语言与编译器", p:"p3", ch:"Ch12", file:"12-triton-from-zero.html", c:"F-concepts.html#c-triton-block", d:"以 1 个 Program 操作整块 2D Tile（tl.load / tl.dot），由 MLIR 自动完成合并访存、SMEM Swizzle 与多级流水。" },
+    { en:"Nsight Systems (nsys) & Nsight Compute (ncu)", zh:"系统级时间线与内核级剖析器", p:"p3", ch:"Ch13", file:"13-nsight-profiling.html", c:"F-concepts.html#c-profiling-sol", d:"Profiling 黄金双雄：nsys 抓宏观 CPU/GPU 气泡与热点排行；ncu 定点采单 Kernel 的 SOL%、Roofline 与 Warp Stall。" },
+    { en:"Speed-of-Light (SOL %)", zh:"光速达成率（算力/带宽占比）", p:"p3", ch:"Ch13", file:"13-nsight-profiling.html", c:"F-concepts.html#c-profiling-sol", d:"ncu 首屏核心指标：Compute SOL% 与 Memory SOL% 双低（<65%）意味着卡在延迟停顿、Bank Conflict 或 Register Spill。" },
+    { en:"Warp Stall Reasons (Long/Short Scoreboard, LG Throttle)", zh:"线程束停顿原因采样", p:"p3", ch:"Ch13", file:"13-nsight-profiling.html", c:"F-concepts.html#c-profiling-sol", d:"ncu 硬件采样揭示 Warp 发不出指令的直接元凶：Long Scoreboard 等 HBM，Short Scoreboard 等 SMEM，LG Throttle 查 Spill 或标量加载。" },
+    { en:"Register Spill & CUDA Graphs", zh:"寄存器溢出与静态计算图捕获", p:"p3", ch:"Ch13", file:"13-nsight-profiling.html", c:"F-concepts.html#c-profiling-sol", d:"Register Spill 指局部数组溢到慢速 Local Memory（HBM），用 --ptxas-options=-v 查；CUDA Graphs 录屏整串小 Kernel 消除 CPU Launch 气泡。" }
+  ];
+
+  var CH_MAP = {
+    "Ch00":"00-gpu-architecture.html", "Ch01":"01-simt-coalescing.html", "Ch02":"02-shared-memory-bank.html",
+    "Ch03":"03-warp-reduce-histogram.html", "Ch04":"04-prefix-sum-sort-spmv.html", "Ch05":"05-online-softmax-rmsnorm.html",
+    "Ch06":"06-sgemm-optimization.html", "Ch07":"07-tensor-core-hgemm.html", "Ch08":"08-cute-layout-algebra.html",
+    "Ch09":"09-hopper-blackwell-streamk.html", "Ch10":"10-flashattention.html", "Ch11":"11-low-precision-quant.html",
+    "Ch12":"12-triton-from-zero.html", "Ch13":"13-nsight-profiling.html"
+  };
+
+  function esc(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  function render() {
+    var q = (document.getElementById("gl-q").value || "").trim().toLowerCase();
+    var ph = document.getElementById("gl-phase").value;
+    var list = TERMS.filter(function (t) {
+      if (ph !== "all" && t.p !== ph) return false;
+      if (q && (t.en + " " + t.zh + " " + t.d + " " + t.ch).toLowerCase().indexOf(q) < 0) return false;
+      return true;
+    });
+    document.getElementById("gl-count").textContent = list.length + " / " + TERMS.length + " 条";
+    document.getElementById("gl-body").innerHTML = list.map(function (t) {
+      var links = t.ch.split(/\s*\/\s*/).map(function (part) {
+        var f = CH_MAP[part] || t.file;
+        return '<a href="' + esc(f) + '">' + esc(part) + ' →</a>';
+      }).join(" / ");
+      if (t.c) links += ' · <a href="' + esc(t.c) + '">图解</a>';
+      return '<tr><td><b><code>' + esc(t.en) + '</code></b></td><td>' + esc(t.zh) + '</td><td>' + esc(t.d) + '</td><td style="white-space:nowrap">' + links + '</td></tr>';
+    }).join("");
+  }
+
+  document.getElementById("gl-q").addEventListener("input", render);
+  document.getElementById("gl-phase").addEventListener("change", render);
+  render();
+})();
+</script>
+</body>
+</html>

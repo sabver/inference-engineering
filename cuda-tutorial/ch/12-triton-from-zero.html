@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ch12 · OpenAI Triton 从零到 GEMM 与 Fused Attention</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../app/tutorial.css">
+</head>
+<body>
+<nav id="site-nav"></nav>
+
+<main class="chapter wrap" data-ch="12">
+
+<header class="ch-head">
+  <p class="ch-kicker">Ch12 · Phase 3 · Build-to-Understand 4 阶慢爬：零基础学透 OpenAI Triton，拿下 LeetGPU Triton 赛道</p>
+  <h1>OpenAI Triton 从零到 GEMM 与 Fused Attention</h1>
+  <p class="ch-question">写了十一章线程级 CUDA，怎么把脑子切换成「Block 级编程」？不跳步——从 12 行 <code>vector_add</code> 讲透 <code>program_id / arange / mask</code>，再亲手拆懂 <code>[:, None]</code> 2D 指针广播与 L2 <code>GROUP_M</code> Swizzle，4 步写出逼近 cuBLAS 的 Triton GEMM！</p>
+  <div class="ch-targets">
+    <span class="pill mm">主模型：Build-to-Understand（4 阶慢爬）+ Diátaxis 对照</span>
+    <span class="pill lg">LeetGPU：Triton 赛道横评 5 题</span>
+    <span class="pill lc">对照：OpenAI Triton 官方教程 01–06</span>
+    <span class="pill">实验：labs/ch12_triton_gemm_lab.py</span>
+  </div>
+</header>
+
+<div class="scoreboard">
+  <h3>同一道算子：手写 CUDA C++ vs OpenAI Triton（开发速度与硬件掌控权衡）</h3>
+  <div class="sb-grid">
+    <div class="sb-cell"><span class="lbl">阶梯 1 · Vector Add</span><b>12 行 Python</b> <span class="delta">自动 float4 合并 · ~90% 带宽</span></div>
+    <div class="sb-cell"><span class="lbl">阶梯 2 · Fused Softmax</span><b>14 行 Python</b> <span class="delta">免手写 Warp Shuffle!</span></div>
+    <div class="sb-cell"><span class="lbl">阶梯 3–4 · Tiled GEMM</span><b>35 行 Python</b> <span class="delta">自动 Swizzle + cp.async · 90% cuBLAS</span></div>
+    <div class="sb-cell"><span class="lbl">硬核天花板（FA-3 / SpMV）</span><b>仍需下沉 CUDA / CuTe</b> <span class="bad">编译器尚难替代手工极致调优</span></div>
+  </div>
+</div>
+
+<!-- ══ 01 起点：脑子大切换——从“指挥 1 个线程”到“指挥 1 整块数据” ══ -->
+<section class="s-scene" id="s-scene" data-eyebrow="01 · 心智切换：忘掉 threadIdx，只管一整块 Tile">
+  <h2>为什么写 CUDA 要 200 行，写 Triton 只要 35 行？</h2>
+  <p>回顾 Ch01–Ch07，你花掉 80% 精力在操心四件事：算 <code>threadIdx.x</code> 合并访存、手写 <code>float4</code> 强转、手搓 Shared Memory Padding/Swizzle、手排 <code>cp.async</code> 流水。<b><a class="concept" href="F-concepts.html#c-triton-block">OpenAI Triton</a></b> 做了一个极简的分工革命<sup><a class="fn" href="#s-basis">[1]</a></sup>：</p>
+
+  <figure class="fig" id="fig-12-1">
+    <svg viewBox="0 0 720 156" role="img" aria-label="CUDA 线程级手工编写全部底层细节对比 OpenAI Triton 在 Block 级编程并由 MLIR 编译器自动生成合并访存、Swizzle 与异步流水">
+      <rect x="18" y="16" width="322" height="124" rx="8" fill="var(--fig-surface)" stroke="var(--fig-c)" stroke-width="1.4"/>
+      <text x="179" y="38" text-anchor="middle" font-size="11.5" fill="var(--fig-c)" font-weight="600">CUDA C++（线程级 · 1 线程 = 1 标量）</text>
+      <text x="34" y="62" font-size="10.5" fill="var(--fig-ink)">1. 手算每个线程的 (r, c) 下标与 float4</text>
+      <text x="34" y="82" font-size="10.5" fill="var(--fig-ink)">2. 手管 Shared Memory + XOR Swizzle</text>
+      <text x="34" y="102" font-size="10.5" fill="var(--fig-ink)">3. 手管 Warp Shuffle / ldmatrix / mma</text>
+      <text x="179" y="126" text-anchor="middle" font-size="10.5" fill="var(--fig-c)">优点：极限 100% 掌控 · 缺点：迭代慢</text>
+
+      <rect x="380" y="16" width="322" height="124" rx="8" fill="var(--fig-a)" opacity="0.12" stroke="var(--fig-a)" stroke-width="1.5"/>
+      <text x="541" y="38" text-anchor="middle" font-size="11.5" fill="var(--fig-a)" font-weight="600">OpenAI Triton（块级 · 1 Program = 1 整块）</text>
+      <text x="396" y="62" font-size="10.5" fill="var(--fig-ink)">1. 像写 NumPy 一样操作一整块 1D/2D 指针</text>
+      <text x="396" y="82" font-size="10.5" fill="var(--fig-ink)">2. MLIR 编译器自动合成 Coalescing + Swizzle</text>
+      <text x="396" y="102" font-size="10.5" fill="var(--fig-ink)">3. 传 num_stages=3 一键自动生成 cp.async!</text>
+      <text x="541" y="126" text-anchor="middle" font-size="10.5" fill="var(--fig-good)">优点：35 行 Python 拿 85%–95% 性能!</text>
+    </svg>
+    <figcaption>
+      <b>图 12-1</b> CUDA 线程级手工控制 vs OpenAI Triton 块级自动编译分工
+      <span class="fig-read">这张图在说：在 Triton 里你看不到 <code>threadIdx.x</code>，只看到 <code>tl.program_id(0)</code>（等价于 CUDA 的 <code>blockIdx.x</code>）！块内那 128 个线程怎么分工合并读写、怎么用 Shared Memory，全由 Triton 编译器替你安排。</span>
+    </figcaption>
+  </figure>
+
+  <div class="crux">
+    <span class="k">核心难题（The Crux）</span>
+    <p>很多读者第一次看 Triton GEMM 教程立刻被三行语法劝退：① <code>tl.load(ptr + offs, mask=mask, other=0.0)</code> 的越界掩码逻辑；② <code>offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak</code> 怎么变出一张 2D 地址表；③ <code>pid_m = first_m + ((pid % num_in_grp) % grp_size_m)</code> 这 5 行 L2 重排到底怎么算的。下面我们绝不跳步，从 12 行加法一路慢爬到完整 GEMM。</p>
+  </div>
+</section>
+
+<!-- ══ 02 阶梯 1 & 2：先用 12 行 vector_add 和 14 行 Softmax 建立肌肉记忆 ══ -->
+<section class="s-mech" id="s-mech" data-eyebrow="02 · 阶梯 1 & 2：从 12 行 vector_add 到 14 行 Fused Softmax">
+  <h2>阶梯 1：拿 10 个数字走一遍 Triton <code>vector_add</code>（4 个必懂原语）</h2>
+  <p>假设数组长度 <b><code>N = 10</code></b>，每块大小 <b><code>BLOCK = 4</code></b>，需要启动 <code>ceil(10 / 4) = <b>3 个 Program</b></code>（<code>pid = 0, 1, 2</code>）。对着下面 12 行代码手推 <code>pid = 2</code> 这一块到底发生了什么<sup><a class="fn" href="#s-basis">[1]</a></sup>：</p>
+
+  <div class="calc">
+    · <code>pid = 2</code> → <code>block_start = 2 × 4 = <b>8</b></code><br>
+    · <code>offs = 8 + tl.arange(0, 4)</code> = <b><code>[8, 9, 10, 11]</code></b>（这是一个长度为 4 的整块下标向量！）<br>
+    · <code>mask = offs &lt; 10</code> = <b><code>[True, True, False, False]</code></b>（后两个越界位置自动屏蔽，绝不访存崩溃！）<br>
+    · <code>tl.load(x_ptr + offs, mask=mask, other=0.0)</code>：只去显存读第 8、9 号元素，后两格安全填 <code>0.0</code>！ <span class="mk mk-calc">[算]</span>
+  </div>
+
+  <div class="code-file">阶梯 1：12 行 Triton Vector Addition（对应 CUDA Ch01 的 35 行 FLOAT4 + 尾部收尾！）</div>
+  <pre><code class="lang-python">import triton, triton.language as tl
+
+@triton.jit
+def add_kernel(x_ptr, y_ptr, out_ptr, N, BLOCK: tl.constexpr):
+<span class="code-add">    pid  = tl.program_id(axis=0)           # ① 我是第几个 Program（≈ CUDA blockIdx.x）</span>
+<span class="code-add">    offs = pid * BLOCK + tl.arange(0, BLOCK) # ② 一次生成整块下标向量 [pid*B .. pid*B+B-1]</span>
+<span class="code-add">    mask = offs &lt; N                        # ③ 尾块越界保护掩码（布尔向量）</span>
+<span class="code-add">    x = tl.load(x_ptr + offs, mask=mask)   # ④ 编译器自动合成 128-bit 合并加载！</span>
+    y = tl.load(y_ptr + offs, mask=mask)
+    tl.store(out_ptr + offs, x + y, mask=mask)
+
+# Host 侧启动（lambda meta 算出需要启动几个 Program）：
+# grid = lambda meta: (triton.cdiv(N, meta["BLOCK"]),)
+# add_kernel[grid](x, y, out, N, BLOCK=1024)</code></pre>
+
+  <details class="self-check">
+    <summary>30 秒手算自测：N = 100, BLOCK = 64 时启动了几个 Program？pid = 1 的 mask 哪些位置为 False？</summary>
+    <div class="sc-body">
+      <p>启动个数 <code>triton.cdiv(100, 64) = <b>2 个</b></code>（<code>pid = 0</code> 管 <code>0..63</code>，<code>pid = 1</code> 管 <code>64..127</code>）。</p>
+      <p>对 <code>pid = 1</code>，<code>offs = [64, 65, ..., 99, 100, ..., 127]</code>，因此下标 <b><code>100..127</code>（末尾 28 格）的 <code>mask</code> 为 <code>False</code></b>，既不会越界读显存，也不会把脏数据写回 <code>out</code>！</p>
+    </div>
+  </details>
+
+  <h3 style="font-size:1.15rem;margin:1.7rem 0 .6rem">阶梯 2：14 行 Fused Softmax（关键坑：为什么 <code>other</code> 必须填 <code>-inf</code>？）</h3>
+  <p>把上面 4 个原语再往上迈一小步：让 1 个 Program 管矩阵的 <b>1 整行</b>，调用 <code>tl.max(x, axis=0)</code> 和 <code>tl.sum(num, axis=0)</code>，编译器自动生成 Ch03+Ch05 的整套 Warp Shuffle 归约！<strong>唯一必防的新手坑</strong>：如果 <code>n_cols = 100</code> 而 <code>BLOCK = 128</code>，末尾 28 个越界格子的默认值 <code>other</code> <strong>必须填 <code>-float("inf")</code></strong>（否则若真实元素全是负数 <code>[-5, -2]</code>，填 <code>0.0</code> 会把最大值算成 <code>0.0</code>，且 <code>exp(0)=1</code> 会污染分母！）<sup><a class="fn" href="#s-basis">[1]</a></sup>：</p>
+
+  <div class="code-file">阶梯 2：14 行 Triton Fused Softmax（全程仅读 1 遍 HBM、0 行手写 Shuffle！）</div>
+  <pre><code class="lang-python">@triton.jit
+def softmax_kernel(out_ptr, in_ptr, row_stride, n_cols, BLOCK: tl.constexpr):
+    row  = tl.program_id(0)                                # 1 个 Program 负责 1 行
+    offs = tl.arange(0, BLOCK)
+    mask = offs &lt; n_cols
+<span class="code-add">    x = tl.load(in_ptr + row * row_stride + offs, mask=mask, other=-float("inf")) # 关键: -inf!</span>
+    x_safe = x - tl.max(x, axis=0)                         # 自动生成 Warp/Block Max 归约
+    num    = tl.exp(x_safe)                                # 越界位置 exp(-inf) = 0.0，零污染!
+    tl.store(out_ptr + row * row_stride + offs, num / tl.sum(num, axis=0), mask=mask)</code></pre>
+</section>
+
+<!-- ══ 03 阶梯 3 & 4：W13 拆穿 2D 指针广播 + L2 Swizzle → 完整 35 行 Triton GEMM ══ -->
+<section class="s-quant" id="s-quant" data-eyebrow="03 · 阶梯 3 & 4：拆穿 2D 指针广播与完整 Triton GEMM">
+  <h2>阶梯 3：用 W13 彻底看懂 <code>[:, None]</code> 广播与 <code>GROUP_M</code> L2 重排</h2>
+  <p>在写矩阵乘之前，只剩最后两处纯 Python 索引技巧：一是怎样用 1 行代码生成一块 <code>(BLOCK_M, BLOCK_K)</code> 的 2D 内存指针矩阵（<code>offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak</code>）；二是怎样用 5 行整数除法/取模实现我们在 Ch07 图 7-2 学过的 <b>L2 Block Swizzle</b>。拖动下面 <b>W13 探索台</b> 的 <code>pid</code> 滑块并切换 <code>GROUP_M = 1 / 2 / 4</code>，15 秒彻底看穿：</p>
+
+  <div data-widget="W13"></div>
+
+  <details class="self-check">
+    <summary>30 秒手算自测：4×4 输出块网格，GROUP_M = 2，pid = 3 算出来是哪一行哪一列 (pid_m, pid_n)？</summary>
+    <div class="sc-body">
+      <p>每组包含 <code>num_in_grp = GROUP_M × num_pid_n = 2 × 4 = <b>8</b></code> 块。</p>
+      <p>对 <code>pid = 3</code>：<code>grp_id = 3 // 8 = 0</code> → <code>first_m = 0</code>，组内余数 <code>r = 3 % 8 = 3</code>；</p>
+      <p><code>pid_m = 0 + (3 % 2) = <b>1</b></code>，<code>pid_n = 3 // 2 = <b>1</b></code> → 落在 <b><code>(m=1, n=1)</code></b>（正好和 pid=0,1,2 凑齐左上角 2×2 紧致小方块！）。拖回 W13 核对！</p>
+    </div>
+  </details>
+
+  <h3 style="font-size:1.15rem;margin:1.7rem 0 .6rem">阶梯 4：把前 3 阶拼在一起——35 行逼近 cuBLAS 的 Triton GEMM！</h3>
+  <p>现在再回看 <a href="https://triton-lang.org/main/getting-started/tutorials/03-matrix-multiplication.html" target="_blank" rel="noopener">OpenAI Triton Tutorial 03: Matrix Multiplication</a><sup><a class="fn" href="#s-basis">[2]</a></sup> 的完整代码——里面再也没有一行黑魔法了：</p>
+
+  <div class="code-file">阶梯 4：完整 35 行 Triton Tiled Tensor Core GEMM（自动生成 Swizzle + cp.async + mma！）</div>
+  <pre><code class="lang-python">@triton.jit
+def matmul_triton_kernel(
+    a_ptr, b_ptr, c_ptr, M, N, K,
+    stride_am, stride_ak, stride_bk, stride_bn, stride_cm, stride_cn,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    GROUP_M: tl.constexpr,
+):
+    # ① 阶梯 3（W13 左侧）：L2 Swizzle 重排 pid → (pid_m, pid_n)
+    pid = tl.program_id(0)
+    num_pid_m, num_pid_n = tl.cdiv(M, BLOCK_M), tl.cdiv(N, BLOCK_N)
+    num_in_grp = GROUP_M * num_pid_n
+    grp_id = pid // num_in_grp
+    first_m = grp_id * GROUP_M
+    grp_size_m = min(num_pid_m - first_m, GROUP_M)
+    pid_m = first_m + ((pid % num_in_grp) % grp_size_m)
+    pid_n = (pid % num_in_grp) // grp_size_m
+
+    # ② 阶梯 3（W13 右侧）：读端坐标取模防越界读（注意：绝不能把取模后的坐标拿去写回 C！）
+    offs_am = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)) % M
+    offs_bn = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)) % N
+    offs_k  = tl.arange(0, BLOCK_K)
+    a_ptrs  = a_ptr + offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak
+    b_ptrs  = b_ptr + offs_k[:, None]  * stride_bk + offs_bn[None, :] * stride_bn
+
+    # ③ 沿 K 维滑窗累加（传 FP16/BF16/FP8 自动路由 Tensor Core；FP32 需严格 IEEE 精度时传 input_precision="ieee"）
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k in range(0, tl.cdiv(K, BLOCK_K)):
+        k_mask = offs_k &lt; (K - k * BLOCK_K)
+<span class="code-add">        a = tl.load(a_ptrs, mask=k_mask[None, :], other=0.0)</span>
+<span class="code-add">        b = tl.load(b_ptrs, mask=k_mask[:, None], other=0.0)</span>
+<span class="code-add">        acc = tl.dot(a, b, acc)   # 硬件级 Tensor Core + FP32 累加!</span>
+        a_ptrs += BLOCK_K * stride_ak
+        b_ptrs += BLOCK_K * stride_bk
+
+    # ④ 关键防踩坑：写回 C 必须用【未取模】的 offs_cm / offs_cn，否则尾块会回绕覆盖 C 的第 0 行/列！
+<span class="code-add">    offs_cm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)</span>
+<span class="code-add">    offs_cn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)</span>
+<span class="code-add">    c_ptrs  = c_ptr + offs_cm[:, None] * stride_cm + offs_cn[None, :] * stride_cn</span>
+<span class="code-add">    c_mask  = (offs_cm[:, None] &lt; M) &amp; (offs_cn[None, :] &lt; N)</span>
+<span class="code-add">    tl.store(c_ptrs, acc.to(c_ptr.dtype.element_ty), mask=c_mask)</span></code></pre>
+
+  <h3 style="font-size:1.14rem;margin:1.6rem 0 .5rem">为什么懂 CUDA 硬件的人调 Triton 比新手快 5 倍？参数映射与 <code>@triton.autotune</code> 语法</h3>
+  <div class="apx-scroll">
+  <table class="apx-table">
+    <thead><tr><th>Triton 调优旋钮</th><th>背后精确对应的底层 CUDA 硬件概念</th><th>对应回顾章节</th></tr></thead>
+    <tbody>
+      <tr><td><code>BLOCK_M / BLOCK_N / BLOCK_K</code></td><td>Thread Block 输出分块尺寸（决定算术强度与 SMEM/寄存器消耗）</td><td><a href="06-sgemm-optimization.html">Ch06 W6 →</a></td></tr>
+      <tr><td><code>GROUP_M</code></td><td>L2 Cache Block Swizzle 竖条宽度（8 为常见甜区）</td><td><a href="07-tensor-core-hgemm.html">Ch07 图 7-2 →</a></td></tr>
+      <tr><td><code>num_warps</code>（如 4 / 8）</td><td>每个 Program 分配几个 32 线程 Warp（<b>由调用侧或 Config 传入，绝非内核形参!</b>）</td><td><a href="07-tensor-core-hgemm.html">Ch07 →</a></td></tr>
+      <tr><td><code>num_stages</code>（如 2 / 3 / 4）</td><td><code>cp.async</code> / TMA 共享内存多级异步环形流水槽位数（<b>同上，非形参!</b>）</td><td><a href="07-tensor-core-hgemm.html">Ch07 4 拍表 →</a></td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <div class="code-file">关键语法防踩坑：用 @triton.autotune 或调用侧传入 num_warps / num_stages（千万别写进 @triton.jit 形参！）</div>
+  <pre><code class="lang-python"># 方式 A：调用侧直接传给编译器元数据（num_warps / num_stages 不是 def matmul_triton_kernel(...) 的形参！）
+matmul_triton_kernel[grid](
+    a, b, c, M, N, K, a.stride(0), a.stride(1), b.stride(0), b.stride(1), c.stride(0), c.stride(1),
+    BLOCK_M=128, BLOCK_N=128, BLOCK_K=32, GROUP_M=8, num_warps=4, num_stages=3,
+)
+
+# 方式 B：生产标配 @triton.autotune 自动按 (M, N, K) 选出最快配置
+@triton.autotune(
+    configs=[
+        triton.Config({"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 32, "GROUP_M": 8}, num_stages=3, num_warps=4),
+        triton.Config({"BLOCK_M": 64,  "BLOCK_N": 64,  "BLOCK_K": 32, "GROUP_M": 8}, num_stages=4, num_warps=4),
+    ],
+    key=["M", "N", "K"],
+)
+@triton.jit
+def matmul_autotuned_kernel(...): ...</code></pre>
+</section>
+
+<!-- ══ 04 权衡与失效边界 ══ -->
+<section class="s-limits" id="s-limits" data-eyebrow="04 · 工程选型：Triton 打不过手写 CUDA / CuTe 的 4 类场景">
+  <h2>什么时候用 Triton，什么时候必须下沉手写 CUDA / CuTe？</h2>
+  <ul>
+    <li><b>边界 1 · 不规则动态稀疏与细粒度线程协作</b>：像 Ch04 的 CSR SpMV（每行长度极度不均，需要 4/8 线程 Sub-Warp 动态步进）或复杂图遍历，Triton 的静态 2 的幂次规整块模型很难表达，必须写 CUDA。</li>
+    <li><b>边界 2 · 压榨最后 5%–10% 的极限与前沿指令</b>：如 Hopper 上需要手工控制 Producer/Consumer 寄存器再分配（<code>setmaxnreg</code>）的 FlashAttention-3、或 Blackwell 刚发布的 <code>tcgen05</code> 2-SM 协作，编译器适配永远比手写 PTX/CuTe 晚半年 <span class="mk mk-judge">[判断]</span>。</li>
+    <li><b>边界 3 · 极短微算子（&lt; 5 µs）的 Python 启动开销</b>：直接从 Python 调 Triton 小内核会暴露 CPU 胶水延迟，上线部署时必须用 Ch13 的 <b>CUDA Graphs</b> 录制或导出 AOT 静态二进制。</li>
+    <li><b>边界 4 · <code>BLOCK</code> 必须是 2 的幂次</b>：Triton 的 <code>tl.arange(0, BLOCK)</code> 强要求 2 的幂次（用 <code>triton.next_power_of_2(n)</code> 向上取整），一切非整除尾巴一律用 <code>mask</code> 遮罩，不要写标量 <code>if</code> 循环 <span class="mk mk-judge">[判断]</span>。</li>
+  </ul>
+</section>
+
+<!-- ══ 05 实战：LeetGPU Triton 5 题横评 + 官方 01–06 教程 ══ -->
+<section class="s-lab" id="s-lab">
+  <h2>实战闭环：在 LeetGPU Triton 赛道重刷 5 道经典题！</h2>
+  <div class="lab-meta">
+    <span class="plat">主轨：LeetGPU（Triton 赛道 5 题横评）</span>
+    <span class="plat">独立实验：labs/ch12_triton_gemm_lab.py</span>
+    <span>预估耗时：55 分钟</span>
+  </div>
+
+  <div class="track lg-track">
+    <h3>LeetGPU Triton 横评 5 题路线（每题对比你之前写的 CUDA 版！）</h3>
+    <ol>
+      <li><b><a href="https://leetgpu.com/challenges/vector-addition" target="_blank" rel="noopener">Vector Addition</a> → <a href="https://leetgpu.com/challenges/softmax" target="_blank" rel="noopener">Softmax</a> → RMSNorm</b>：直接套用本章阶梯 1、阶梯 2 的 12–15 行代码一次通关，感受零 <code>float4</code>、零 Shuffle 的爽感！</li>
+      <li><b><a href="https://leetgpu.com/challenges/matrix-multiplication" target="_blank" rel="noopener">Matrix Multiplication</a></b>：提交本章阶梯 4 的 Triton GEMM（注意：提交 FP32 题时请传 <code>input_precision="ieee"</code> 防止默认 TF32 截断超误差容限！），亲自改 <code>GROUP_M = 1 vs 8</code> 与 <code>num_stages = 2 vs 3</code> 实测耗时！</li>
+      <li><b><a href="https://leetgpu.com/challenges/softmax-attention" target="_blank" rel="noopener">Softmax Attention</a></b>：参考 <a href="https://triton-lang.org/main/getting-started/tutorials/06-fused-attention.html" target="_blank" rel="noopener">OpenAI Triton Tutorial 06: Fused Attention</a><sup><a class="fn" href="#s-basis">[3]</a></sup>，把 Ch10 的 Split-Q + Online Rescale 写成 ~60 行 Triton！</li>
+    </ol>
+  </div>
+
+  <div class="track lc-track">
+    <h3>OpenAI Triton 官方教程直达（从零到全栈）</h3>
+    <p>按顺序精读 <a href="https://triton-lang.org/main/getting-started/tutorials/01-vector-add.html" target="_blank" rel="noopener">01-vector-add</a> → <a href="https://triton-lang.org/main/getting-started/tutorials/02-fused-softmax.html" target="_blank" rel="noopener">02-fused-softmax</a> → <a href="https://triton-lang.org/main/getting-started/tutorials/03-matrix-multiplication.html" target="_blank" rel="noopener">03-matrix-multiplication</a> → <a href="https://triton-lang.org/main/getting-started/tutorials/06-fused-attention.html" target="_blank" rel="noopener">06-fused-attention</a>——现在你不仅能看懂每一行，还能一眼看出它底下在 GPU 硬件上到底生成了什么 PTX！</p>
+  </div>
+
+  <div class="verify">
+    <b>本章验证点：</b>在装有 PyTorch + Triton 的 CUDA 环境（Linux/WSL2/Colab）运行完整实验 <a href="../labs/ch12_triton_gemm_lab.py">labs/ch12_triton_gemm_lab.py</a>（内含 <b>Fused Softmax 校验 + 非整除尺寸 Triton GEMM 写回安全校验 + <code>GROUP_M=1 vs 8</code> 压测</b>），或在 LeetGPU Triton 赛道直接提交验证！
+    <pre><code class="lang-bash">python cuda-tutorial/labs/ch12_triton_gemm_lab.py</code></pre>
+  </div>
+</section>
+
+<!-- ══ 折叠考据抽屉 ══ -->
+<details class="ref-drawer">
+  <summary>展开本章参考资料与依据核查（4 份一手源 · 2 处 [判断]）</summary>
+  <div class="ref-inner">
+    <section class="s-basis" id="s-basis">
+      <ul>
+        <li>[1] OpenAI Triton 入门两篇：<a href="https://triton-lang.org/main/getting-started/tutorials/01-vector-add.html" target="_blank" rel="noopener">Tutorial 01: Vector Addition</a> · <a href="https://triton-lang.org/main/getting-started/tutorials/02-fused-softmax.html" target="_blank" rel="noopener">Tutorial 02: Fused Softmax</a>。</li>
+        <li>[2] OpenAI Triton 核心 GEMM：<a href="https://triton-lang.org/main/getting-started/tutorials/03-matrix-multiplication.html" target="_blank" rel="noopener">Tutorial 03: Matrix Multiplication（2D 指针广播 + L2 Group Swizzle + Autotune）</a>。</li>
+        <li>[3] OpenAI Triton 融合注意力：<a href="https://triton-lang.org/main/getting-started/tutorials/06-fused-attention.html" target="_blank" rel="noopener">Tutorial 06: Fused Attention</a>。</li>
+        <li>[4] LeetGPU 实战赛道：<a href="https://leetgpu.com/challenges/vector-addition" target="_blank" rel="noopener">Vector Addition</a> · <a href="https://leetgpu.com/challenges/matrix-multiplication" target="_blank" rel="noopener">Matrix Multiplication</a> · <a href="https://leetgpu.com/challenges/softmax-attention" target="_blank" rel="noopener">Softmax Attention</a>。</li>
+      </ul>
+      <p class="basis-note">本章有 <b>2</b> 处 <code>[判断]</code>（① Triton 相对手写 CUDA/CuTe 在前沿硬件特性与极微算子上的工程边界；② Triton <code>BLOCK</code> 2 的幂次 + mask 遮罩工程铁律），均已在正文标出。</p>
+    </section>
+  </div>
+</details>
+
+<div class="ch-next">
+  <h2>终章预告 · Ch13：Nsight Profiling（<code>nsys</code> / <code>ncu</code>）与算子调优闭环</h2>
+  <p>你已经完整掌握了 CUDA C++、PTX、CuTe、FlashAttention、FP8/NVFP4 与 OpenAI Triton 全栈算子！最后一章让我们回到 <b>Ch00「先打整场球」</b>的起点，拿起 NVIDIA 真正的听诊器 <b><code>nsys</code></b> 与显微镜 <b><code>ncu</code></b>，逐行拆解真实体检单，形成「测量 → 定位 Stall → 精确动刀 → 复测」的终极闭环！</p>
+</div>
+
+</main>
+<script src="../app/toc.js"></script>
+<script src="../app/widgets/w13.js"></script>
+<script src="../app/tutorial.js"></script>
+<script src="../app/code-hl.js"></script>
+</body>
+</html>

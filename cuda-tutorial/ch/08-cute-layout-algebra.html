@@ -1,0 +1,344 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ch08 · CuTe Layout 代数从零到 GEMM（与 CuTe DSL）</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../app/tutorial.css">
+</head>
+<body>
+<nav id="site-nav"></nav>
+
+<main class="chapter wrap" data-ch="08">
+
+<header class="ch-head">
+  <p class="ch-kicker">Ch08 · Phase 2 · 3Blue1Brown 慢镜头推导：彻底拆懂 CuTe 代数、Swizzle 与 LeetCUDA hgemm/cutlass/</p>
+  <h1>CuTe Layout 代数从零到 GEMM（与 CuTe DSL）</h1>
+  <p class="ch-question">手写 PTX HGEMM 的指针偏移与 Swizzle 动辄飙到 300+ 行——CuTe 凭什么只用 <code>(Shape):(Stride)</code> 一套编译期代数就能零开销替代全部下标运算？那些看着像外星文的 <code>Int&lt;1&gt;{}</code>、<code>Step&lt;_1, X, _1&gt;</code> 和四维 <code>tAgA(_, _, _, k)</code> 到底是什么意思？</p>
+  <div class="ch-targets">
+    <span class="pill mm">主模型：3Blue1Brown（Concrete → Visual → Formal）</span>
+    <span class="pill lg">LeetGPU：CuTe DSL 赛道</span>
+    <span class="pill lc">LeetCUDA：kernels/hgemm/cutlass/</span>
+    <span class="pill">实验：labs/ch08_cute_conceptual.cu</span>
+  </div>
+</header>
+
+<div class="scoreboard">
+  <h3>从手工下标到 CuTe 声明式代数（同样跑在 RTX 4070 SM 8.9，零运行期开销）</h3>
+  <div class="sb-grid">
+    <div class="sb-cell"><span class="lbl">Ch07 · 手写 PTX HGEMM</span><b>300+ 行手工位运算</b> <span class="bad">改 Tile 或换卡全重写!</span></div>
+    <div class="sb-cell"><span class="lbl">CuTe 核心抽象</span><b>Layout + TiledCopy + TiledMMA</b> <span class="delta">正交解耦 · ~60 行主循环</span></div>
+    <div class="sb-cell"><span class="lbl">编译期常量折叠</span><b>Int&lt;N&gt;{} 零额外指令</b> <span class="delta">生成与手写同款 PTX!</span></div>
+    <div class="sb-cell"><span class="lbl">Python CuTe DSL</span><b>无 C++ 模板报错墙</b> <span class="delta">直通 LeetGPU CuTe 赛道!</span></div>
+  </div>
+</div>
+
+<!-- ══ 01 起点：Concrete First — 用 4×2 矩阵手算拆懂 (Shape):(Stride) 与嵌套分块 ══ -->
+<section class="s-scene" id="s-scene" data-eyebrow="01 · 最小具体例子（4×2 矩阵手算）">
+  <h2>先忘掉 C++ 模板：一个 4×2 小矩阵的四种摆法，全是同一个内积函数</h2>
+  <p>回顾 Ch07 结尾的工程痛点：把 <code>mma2x4_warp4x4 + 3-Stage + ldmatrix + XOR Swizzle</code> 全手搓进一个 Kernel，每算一个偏移都要写 <code>((smem_row * BK + (smem_col ^ ((smem_row &amp; 3) &lt;&lt; 3))) * 2)</code>（以 <code>BK = 32</code> 为例，一旦把掩码错写成 <code>&amp; 7</code> 甚至会直接写穿到下一行！）——改一下 <i>BK</i> 整套位运算就报废。</p>
+  <p>NVIDIA CUTLASS 3.x 的 <b><a class="concept" href="F-concepts.html#c-cute-layout">CuTe（CUDA Tensors）</a></b> 只做了一件极度 3Blue1Brown 式的事<sup><a class="fn" href="#s-basis">[1]</a></sup>：<strong>任何多维数组在内存里的排布，本质上都是一个把「逻辑坐标」映射到「1D 整数偏移」的函数</strong>，写成 <b><code>(Shape) : (Stride)</code></b>！拿一个 <b>4 行 2 列</b>（共 8 个元素）的小矩阵手算一遍：</p>
+
+  <div class="calc">
+    ① <b>行主序 <code>(4, 2) : (2, 1)</code></b> → 公式 <code>f(r, c) = 2·r + 1·c</code><br>
+       手算：<code>(0,0)→0, (0,1)→1, (1,0)→2, (2,1)→2×2+1=<b>5</b></code>（同一行相邻差 1） <span class="mk mk-calc">[算]</span><br>
+    ② <b>列主序 <code>(4, 2) : (1, 4)</code></b> → 公式 <code>f(r, c) = 1·r + 4·c</code><br>
+       手算：<code>(0,0)→0, (1,0)→1, (2,0)→2, (2,1)→2+4=<b>6</b></code>（底层内存 0 拷贝，只改 Stride 就完成转置！） <span class="mk mk-calc">[算]</span><br>
+    ③ <b>嵌套分块（Hierarchical Layout）<code>((2, 2), 2) : ((1, 4), 2)</code></b>：<br>
+       为什么套了两层括号？把 4 行拆成「<b>块内行 <i>r</i><sub>0</sub> = <i>r</i> % 2</b>（范围 0..1）」和「<b>块号 <i>r</i><sub>1</sub> = <i>r</i> / 2</b>（范围 0..1）」！<br>
+       公式就是三项内积：<code>f((r₀, r₁), c) = <b>1·r₀ + 4·r₁ + 2·c</b></code>：<br>
+       · 上半 2×2 块（<i>r</i><sub>1</sub>=0）：<code>(0,0)→0, (1,0)→1, (0,1)→2, (1,1)→3</code>（连续躺在 0..3！）<br>
+       · 下半 2×2 块（<i>r</i><sub>1</sub>=1）：<code>(2,0)→(0,1,0)→4, (3,0)→(1,1,0)→5, (2,1)→6, (3,1)→7</code>（连续躺在 4..7！） <span class="mk mk-calc">[算]</span>
+  </div>
+
+  <details class="self-check">
+    <summary>30 秒手算自测：在嵌套布局 ((2, 2), 2) : ((1, 4), 2) 中，逻辑坐标 (r=3, c=1) 映射到几号偏移？</summary>
+    <div class="sc-body">
+      <p>第一步：把行号 <code>r = 3</code> 按内层形状 <code>(2, 2)</code> 拆成 <code>r₀ = 3 % 2 = <b>1</b></code>（块内第 1 行）、<code>r₁ = 3 / 2 = <b>1</b></code>（第 1 块）。</p>
+      <p>第二步：与步幅 <code>((1, 4), 2)</code> 做点积：<code>1×1 + 1×4 + 1×2 = <b>7</b></code>。这就是 CuTe 无需任何 <code>if</code> 分支就能表达任意嵌套分块的秘密！</p>
+    </div>
+  </details>
+
+  <div class="crux">
+    <span class="k">核心难题（The Crux）</span>
+    <p>学会 4×2 小矩阵的 <code>(Shape):(Stride)</code> 只是第一步——真正让初学者读 LeetCUDA <code>hgemm_mma_stage_tn_cute.cu</code> 撞墙的是两件事：① 神秘的 <code>Swizzle&lt;3, 3, 3&gt;</code> 三个数字到底动了哪几个二进制位？② 代码里 <code>Int&lt;1&gt;{}</code>、<code>Step&lt;_1, X, _1&gt;</code> 和四维切片 <code>tAgA(_, _, _, k)</code> 每一维分别代表什么？本章把它们全部摊开讲穿。</p>
+  </div>
+</section>
+
+<!-- ══ 02 机制：W8 交互台 + Swizzle<3,3,3> 9 比特二进制解剖 + CuTe 三层解耦 ══ -->
+<section class="s-mech" id="s-mech" data-eyebrow="02 · 视觉与位级机制：Swizzle<B,M,S> 与三层解耦">
+  <h2>先在 4×4 上亲手玩转 <code>Swizzle&lt;2, 0, 2&gt;</code>，再 10 秒看穿 <code>Swizzle&lt;3, 3, 3&gt;</code></h2>
+  <p>先别看 9 位二进制公式——直接点下面的 <b>W8 互动探索台</b>，切换第 1 个（普通行主序）和第 4 个（叠加 <code>Swizzle&lt;2, 0, 2&gt;</code>），再轮流点「竖读第 0 列」和「横读第 0 行」，亲眼看 4 个 Bank 的排队柱状图如何瞬间归零<sup><a class="fn" href="#s-basis">[1]</a></sup>：</p>
+
+  <div data-widget="W8"></div>
+
+  <h3 style="font-size:1.14rem;margin:1.5rem 0 .6rem">彻底拆穿工业界最常见的 <code>Swizzle&lt;3, 3, 3&gt;</code>：只看这 9 个二进制位！</h3>
+  <p>在 FP16 Tensor Core GEMM 里，Shared Memory 通常每行摆 <b>64 个 <code>half</code>（= 128 字节 = 正好铺满 32 个 4B Bank）</b>，一共 <b>8 行</b>（共 512 个 <code>half</code>，地址偏移 <code>idx ∈ [0, 511]</code>，刚好是一个 <b>9-bit 二进制数</b>！）。把这 9 个比特分成三组，每组 3 位，你一辈子都不会再忘 <code>Swizzle&lt;B=3, M=3, S=3&gt;</code>：</p>
+
+  <figure class="fig" id="fig-08-1">
+    <svg viewBox="0 0 720 176" role="img" aria-label="9 比特 FP16 共享内存偏移被 Swizzle<3,3,3> 切成高 3 位行号、中 3 位 16B 块号和低 3 位受保护向量偏移，仅对中间 3 位与高 3 位做异或">
+      <text x="20" y="26" font-size="11.5" fill="var(--fig-ink)" font-weight="600">8 行 × 64 FP16 共享内存偏移 idx（9 个二进制位 = 0..511）：</text>
+
+      <!-- 高 3 位：行号 r2 r1 r0 -->
+      <rect x="20" y="40" width="212" height="44" rx="6" fill="var(--fig-warn)" opacity="0.22" stroke="var(--fig-warn)" stroke-width="1.5"/>
+      <text x="126" y="60" text-anchor="middle" font-size="12" fill="var(--fig-warn)" font-weight="600">bit 8..6：行号 r (0..7)</text>
+      <text x="126" y="77" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">高 B=3 位（源掩码位）</text>
+
+      <!-- 中 3 位：16B 块号 b2 b1 b0 -->
+      <rect x="244" y="40" width="222" height="44" rx="6" fill="var(--fig-a)" opacity="0.22" stroke="var(--fig-a)" stroke-width="1.6"/>
+      <text x="355" y="60" text-anchor="middle" font-size="12" fill="var(--fig-a)" font-weight="600">bit 5..3：16B 块号 b (0..7)</text>
+      <text x="355" y="77" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">新块号 = b ⊕ r（右移 S=3 位异或!）</text>
+
+      <!-- 低 3 位：块内 8 half -->
+      <rect x="478" y="40" width="222" height="44" rx="6" fill="var(--fig-good)" opacity="0.2" stroke="var(--fig-good)" stroke-width="1.5"/>
+      <text x="589" y="60" text-anchor="middle" font-size="12" fill="var(--fig-good)" font-weight="600">bit 2..0：块内下标 e (0..7)</text>
+      <text x="589" y="77" text-anchor="middle" font-size="10.5" fill="var(--fig-good)">低 M=3 位原封不动（保 16B 连续!）</text>
+
+      <!-- 异或连线 -->
+      <path d="M 126 86 L 126 112 L 355 112 L 355 88" fill="none" stroke="var(--fig-warn)" stroke-width="1.8"/>
+      <circle cx="240" cy="112" r="11" fill="var(--fig-surface)" stroke="var(--fig-warn)" stroke-width="1.5"/>
+      <text x="240" y="116" text-anchor="middle" font-size="12" fill="var(--fig-warn)" font-weight="700">⊕</text>
+
+      <rect x="20" y="130" width="680" height="34" rx="6" fill="var(--fig-surface)" stroke="var(--fig-line)"/>
+      <text x="360" y="151" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">① cp.async 横写 8 个 half 100% 连续；② ldmatrix 竖读 8 行时 b⊕0..7 命中 8 组不同 Bank → 精确 0 冲突！</text>
+    </svg>
+    <figcaption>
+      <b>图 8-1</b> <code>Swizzle&lt;3, 3, 3&gt;</code> 的 9 比特二进制解剖：<code>M</code> 保 16B 连续、<code>B</code> 管异或宽度、<code>S</code> 管行步距
+      <span class="fig-read">这张图在说：通用公式 <code>idx ^ ((idx &amp; (((1&lt;&lt;B)-1) &lt;&lt; (M+S))) &gt;&gt; S)</code> 一点也不神秘——它只是把行号右移 <code>S</code> 位，和列块号做一次按位异或，同时保护最右边 <code>M</code> 位（向量长度）绝不被打散！</span>
+    </figcaption>
+  </figure>
+
+  <h3 style="font-size:1.14rem;margin:1.5rem 0 .6rem">CuTe Layout 代数的 5 个核心算子（用 8 个数一次打通！）</h3>
+  <p>光会算点积还只是“读图”；真正让 CuTe 把 <code>local_tile</code>、<code>partition_S/D</code>、<code>Swizzle</code> 统一成一套闭环代数的，是下面 <b>5 个代数算子</b><sup><a class="fn" href="#s-basis">[1]</a></sup>：</p>
+  <div class="calc">
+    ① <b>反字典序展开（Colexicographical <code>idx2crd</code>）</b>：CuTe 默认最左维变化最快！对 <code>Shape = (4, 2)</code>，1D 逻辑编号 <code>k = 0..7</code> 依次映射到 <code>(0,0), (1,0), (2,0), (3,0), (0,1), (1,1), (2,1), (3,1)</code>（即 <code>r = k % 4, c = k / 4</code>）；<br>
+    ② <b>定义域 <code>size(L)</code> vs 值域 <code>cosize(L)</code></b>：对隔行切片 <code>L = (4, 2) : (2, 8)</code>，元素总数 <code>size(L) = 4×2 = <b>8</b></code>，但最大落点偏移是 <code>3×2 + 1×8 = 14</code>，因此覆盖物理内存跨度 <code>cosize(L) = 14 + 1 = <b>15</b></code>（申请共享内存必须按 <code>cosize</code> 分配！）；<br>
+    ③ <b>函数复合 <code>composition(A, B)</code>（即 <code>(A ∘ B)(x) = A(B(x))</code>）</b>：把“先按 <code>B</code> 挑出逻辑坐标，再按 <code>A</code> 算出物理偏移”合并成 1 个新 Layout！手算例：<code>A = (6, 2) : (8, 2)</code>、<code>B = (4, 3) : (3, 1)</code> → 对 <code>B(0,0)=0 → A(0)=0</code>、<code>B(1,0)=3 → A(3)=24</code>、<code>B(2,0)=6 → A(0,1)=2</code>，合并后 <code>A ∘ B = ((2, 2), 3) : ((24, 2), 8)</code>！同理 <code>Swizzle&lt;3,3,3&gt; ∘ SmemLayout</code> 先算线性地址再做位异或！ <span class="mk mk-calc">[算]</span><br>
+    ④ <b>补集 <code>complement(tiler, N)</code></b>：给定小块布局 <code>tiler</code>，自动补出“按什么步长重复铺满整张大小 <code>N</code> 的大矩阵”的剩余步幅！例：<code>complement((2):(1), 8) = (4):(2)</code>（每 2 个元素一跳、跳 4 块铺满 8）；<br>
+    ⑤ <b>逻辑分块 <code>logical_divide(A, B) = A ∘ (B, complement(B, size(A)))</code></b>：把大矩阵 <code>A</code> 沿 <code>B</code> 切成「<b>(块内坐标, 块间坐标)</b>」！例如把长 8 的向量 <code>(8):(1)</code> 按块长 2 切分得 <code>((2), (4)) : ((1), (2))</code>；<code>zipped_divide</code> 再把 2D 矩阵的两维「块内」收成第 0 轴、「块间」收成第 1 轴——这正是下一节 <code>local_tile(mA, cta_tiler, ...)</code> 的底层实现！
+  </div>
+
+  <p>把数据布局代数抽象完毕后，CuTe 用三层完全正交的零件组装整个 GEMM：</p>
+
+  <figure class="fig" id="fig-08-2">
+    <svg viewBox="0 0 720 184" role="img" aria-label="CuTe 将 Tensor/Layout、TiledCopy、TiledMMA 三层完全正交解耦的架构图">
+      <rect x="18" y="18" width="212" height="148" rx="8" fill="var(--fig-a)" opacity="0.14" stroke="var(--fig-a)" stroke-width="1.5"/>
+      <text x="124" y="42" text-anchor="middle" font-size="12" fill="var(--fig-a)" font-weight="600">① Tensor = Pointer + Layout</text>
+      <text x="124" y="64" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">只描述「数据怎么摆」</text>
+      <rect x="34" y="78" width="180" height="28" rx="4" fill="var(--fig-surface)" stroke="var(--fig-a)"/><text x="124" y="96" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">local_tile(mA, (BM, BK))</text>
+      <rect x="34" y="114" width="180" height="36" rx="4" fill="var(--fig-surface)" stroke="var(--fig-a)"/>
+      <text x="124" y="130" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">composition(Swizzle&lt;3,3,3&gt;,</text>
+      <text x="124" y="144" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">SmemLayoutAtom)</text>
+
+      <rect x="254" y="18" width="212" height="148" rx="8" fill="var(--fig-c)" opacity="0.14" stroke="var(--fig-c)" stroke-width="1.5"/>
+      <text x="360" y="42" text-anchor="middle" font-size="12" fill="var(--fig-c)" font-weight="600">② TiledCopy（搬运原子）</text>
+      <text x="360" y="64" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">只描述「线程怎么协作搬」</text>
+      <rect x="262" y="76" width="196" height="32" rx="4" fill="var(--fig-surface)" stroke="var(--fig-c)"/>
+      <text x="360" y="90" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">SM80_CP_ASYNC_</text>
+      <text x="360" y="103" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">CACHEGLOBAL&lt;uint128_t&gt;</text>
+      <rect x="262" y="114" width="196" height="36" rx="4" fill="var(--fig-surface)" stroke="var(--fig-c)"/>
+      <text x="360" y="130" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">SM75_U32x4_LDSM_N</text>
+      <text x="360" y="144" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">（换 Hopper = SM90_TMA_LOAD）</text>
+
+      <rect x="490" y="18" width="212" height="148" rx="8" fill="var(--fig-good)" opacity="0.14" stroke="var(--fig-good)" stroke-width="1.5"/>
+      <text x="596" y="42" text-anchor="middle" font-size="12" fill="var(--fig-good)" font-weight="600">③ TiledMMA（计算原子）</text>
+      <text x="596" y="64" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">只描述「Warp 怎么算矩阵」</text>
+      <rect x="498" y="76" width="196" height="32" rx="4" fill="var(--fig-surface)" stroke="var(--fig-good)"/>
+      <text x="596" y="90" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">SM80_16x8x16_</text>
+      <text x="596" y="103" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">F32F16F16F32_TN</text>
+      <rect x="502" y="114" width="188" height="36" rx="4" fill="var(--fig-surface)" stroke="var(--fig-good)"/>
+      <text x="596" y="130" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">cute::gemm(tiled_mma, rA,rB,rC)</text>
+      <text x="596" y="144" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">（自动按 W7 布局分发 32 Lane!）</text>
+    </svg>
+    <figcaption>
+      <b>图 8-2</b> CuTe 的三层正交抽象：数据布局、搬运原子与矩阵计算原子彻底解耦
+      <span class="fig-read">这张图在说：CuTe 并没有发明新的硬件指令，而是把 Ch07 里缠成一团的下标、<code>cp.async</code>、<code>ldmatrix</code> 和 <code>mma.m16n8k16</code> 拆成 3 个编译期可插拔零件——编译后常量全部折叠，生成与手写 PTX 同等级别的机器码。</span>
+    </figcaption>
+  </figure>
+</section>
+
+<!-- ══ 03 语法逐字翻译 + 完整 CuTe GEMM 主循环 + Python CuTe DSL ══ -->
+<section class="s-quant" id="s-quant" data-eyebrow="03 · 逐字翻译 CuTe 语法与完整 GEMM 主循环">
+  <h2>先翻译这 4 个「外星符号」，再读 CuTe 源码立刻像读白话文！</h2>
+  <p>打开 <a href="https://github.com/xlite-dev/LeetCUDA/blob/main/kernels/hgemm/cutlass/hgemm_mma_stage_tn_cute.cu" target="_blank" rel="noopener"><code>LeetCUDA/kernels/hgemm/cutlass/hgemm_mma_stage_tn_cute.cu</code></a><sup><a class="fn" href="#s-basis">[2]</a></sup> 或官方 <a href="https://github.com/NVIDIA/cutlass/blob/main/media/docs/cpp/cute/0x_gemm_tutorial.md" target="_blank" rel="noopener"><code>0x_gemm_tutorial.md</code></a><sup><a class="fn" href="#s-basis">[1]</a></sup> 前，花 30 秒把下面 4 个 CuTe 专属语法解码完：</p>
+
+  <div class="calc">
+    ① <b><code>Int&lt;128&gt;{}</code>（也可简写 <code>_128{}</code>）</b>：把数字 128 变成「C++ 编译期类型」而不是普通 <code>int</code> 变量 → 编译器在编译阶段就把乘法/取模全部折叠消失，实现<b>零运行期开销</b>！<br>
+    ② <b><code>_</code>（下划线通配符）</b>：完全等价于 Python/NumPy 切片里的冒号 <b><code>:</code></b>（保留这一整维不切）。<br>
+    ③ <b><code>Step&lt;_1, X, _1&gt;{}</code>（投影滤镜）</b>：我们的分块形状 <code>cta_tiler</code> 是三维 <code>(BM, BN, BK)</code>，但矩阵 <code>mA</code> 只有两维 <code>(M, K)</code>——写 <code>Step&lt;_1, X, _1&gt;{}</code> 就是告诉 <code>local_tile</code>：“<b>取第 0 维 M，跳过（<code>X</code>）第 1 维 N，取第 2 维 K！</b>”<br>
+    ④ <b>四维切片 <code>tAgA(_, _, _, k_tile)</code> 为什么有 4 个轴？</b>：<br>
+       经过 <code>thr_copy.partition_S(gA)</code> 切给当前线程后，张量形状永远统一成 <b><code>(CPY_V, CPY_M, CPY_K, k_tile)</code></b>：<br>
+       · 轴 0 <code>CPY_V</code>：单条 <code>cp.async</code> 搬的向量宽（8 个 <code>half</code> = 16 B）；<br>
+       · 轴 1 <code>CPY_M</code>、轴 2 <code>CPY_K</code>：当前线程在 <i>BM×BK</i> 块内要重复发射几次 <code>cp.async</code>；<br>
+       · 轴 3 <code>k_tile</code>：沿矩阵 <i>K</i> 维的第几个滑窗块！
+  </div>
+
+  <details class="self-check">
+    <summary>30 秒填空自测：切 B 矩阵 mB (形状 N × K) 时，Step&lt;___, ___, ___&gt; 三个空该填什么？</summary>
+    <div class="sc-body">
+      <p>总分块尺子是三维 <code>(BM, BN, BK)</code>，而 <code>mB</code> 只有 <code>N</code> 和 <code>K</code> 两维、不含 <code>M</code> 维 → 因此必须跳过第 0 维 <code>M</code>（填 <code>X</code>），保留第 1 维 <code>N</code>（填 <code>_1</code>）和第 2 维 <code>K</code>（填 <code>_1</code>）：答案是 <b><code>Step&lt;X, _1, _1&gt;{}</code></b>！同理切输出矩阵 <code>mC (M × N)</code> 时跳过 K 维，写 <code>Step&lt;_1, _1, X&gt;{}</code>。</p>
+    </div>
+  </details>
+
+  <p>现在带着刚才解码的 4 把钥匙，再看这份与 LeetCUDA <code>hgemm_mma_stage_tn_cute.cu</code> 完全同构的 30 行核心骨架——你会发现每一行都彻底透明了：</p>
+
+  <div class="code-file">C++ CuTe HGEMM 核心骨架（4 步：make_tensor → local_tile → get_slice(tid) → copy / gemm）</div>
+  <pre><code class="lang-cuda">using namespace cute;
+
+// ① 把裸指针包装成带 (Shape):(Stride) 视图的全局 Tensor（0 拷贝、纯类型包装）
+Tensor mA = make_tensor(make_gmem_ptr(Aptr), make_shape(M, K), make_stride(K, Int&lt;1&gt;{}));
+Tensor mB = make_tensor(make_gmem_ptr(Bptr), make_shape(N, K), make_stride(K, Int&lt;1&gt;{})); // TN 布局
+Tensor mC = make_tensor(make_gmem_ptr(Cptr), make_shape(M, N), make_stride(N, Int&lt;1&gt;{}));
+
+// ② 切出当前 Thread Block (by, bx) 负责的局部视图
+auto cta_tiler = make_shape(Int&lt;128&gt;{}, Int&lt;128&gt;{}, Int&lt;32&gt;{}); // (BM, BN, BK)
+Tensor gA = local_tile(mA, cta_tiler, make_coord(by, _, _), Step&lt;_1, X, _1&gt;{}); // 形状 (128, 32, K/32)
+Tensor gB = local_tile(mB, cta_tiler, make_coord(_, bx, _), Step&lt;X, _1, _1&gt;{}); // 形状 (128, 32, K/32)
+Tensor gC = local_tile(mC, cta_tiler, make_coord(by, bx, _), Step&lt;_1, _1, X&gt;{}); // 形状 (128, 128)
+
+// ③ 按 threadIdx.x 自动切片出：G2S 搬运切片、S2R 搬运切片与 MMA 寄存器碎片
+<span class="code-add">auto thr_copy_a = g2s_tiled_copy_a.get_slice(threadIdx.x);</span>
+<span class="code-add">Tensor tAgA = thr_copy_a.partition_S(gA); // (CPY_V=8, CPY_M, CPY_K, k_tiles)</span>
+<span class="code-add">Tensor tAsA = thr_copy_a.partition_D(sA); // (CPY_V=8, CPY_M, CPY_K, kStage) ← 已叠 Swizzle&lt;3,3,3&gt;!</span>
+<span class="code-add">auto thr_copy_b = g2s_tiled_copy_b.get_slice(threadIdx.x);</span>
+<span class="code-add">Tensor tBgB = thr_copy_b.partition_S(gB);</span>
+<span class="code-add">Tensor tBsB = thr_copy_b.partition_D(sB);</span>
+
+<span class="code-add">auto thr_mma = tiled_mma.get_slice(threadIdx.x);</span>
+<span class="code-add">Tensor tCrA = thr_mma.partition_fragment_A(sA(_, _, 0)); // 自动按 Ch07 W7 布局开寄存器数组!</span>
+<span class="code-add">Tensor tCrB = thr_mma.partition_fragment_B(sB(_, _, 0));</span>
+<span class="code-add">Tensor tCrC = thr_mma.partition_fragment_C(gC);          // FP32 累加器碎片</span>
+clear(tCrC);
+
+// 关键细节：MMA 寄存器碎片必须经 retile_D 重整视图，才能与 ldmatrix 的 TiledCopy 形状匹配！
+<span class="code-add">auto s2r_thr_a = s2r_tiled_copy_a.get_slice(threadIdx.x);</span>
+<span class="code-add">Tensor tAsA_s2r = s2r_thr_a.partition_S(sA);</span>
+<span class="code-add">Tensor tCrA_view = s2r_thr_a.retile_D(tCrA);</span>
+<span class="code-add">auto s2r_thr_b = s2r_tiled_copy_b.get_slice(threadIdx.x);</span>
+<span class="code-add">Tensor tBsB_s2r = s2r_thr_b.partition_S(sB);</span>
+<span class="code-add">Tensor tCrB_view = s2r_thr_b.retile_D(tCrB);</span>
+
+// ④ 完整 3-Stage 主循环（Prologue 预装 kStage-1 块 → 稳态流水 → Epilogue 排空，0 垃圾读！）
+constexpr int kStage = 3;
+int num_k_tiles = size&lt;2&gt;(gA);
+int write_stage = 0, read_stage = 0;
+
+// 4a. Prologue：预发前 kStage - 1 (= 2) 组异步拷贝（A 与 B 齐搬！）
+for (int s = 0; s &lt; kStage - 1 &amp;&amp; s &lt; num_k_tiles; ++s) {
+    cute::copy(g2s_tiled_copy_a, tAgA(_, _, _, s), tAsA(_, _, _, write_stage));
+    cute::copy(g2s_tiled_copy_b, tBgB(_, _, _, s), tBsB(_, _, _, write_stage));
+    cp_async_fence();
+    write_stage = (write_stage + 1) % kStage;
+}
+
+// 4b. 稳态主循环 + 尾声排空：每轮保证队头 read_stage 已到位，同时预取未来第 k_tile + kStage - 1 块
+for (int k_tile = 0; k_tile &lt; num_k_tiles; ++k_tile) {
+    int next_k = k_tile + kStage - 1;
+    if (next_k &lt; num_k_tiles) {
+        cp_async_wait&lt;kStage - 2&gt;(); // 允许 1 组在途，确保 read_stage 已到位
+    } else {
+        cp_async_wait&lt;0&gt;();          // 尾声排空全部剩余在途拷贝
+    }
+    __syncthreads();                 // 必须全块同步：保证所有 Warp 搬完 read_stage 且读完旧 write_stage！
+
+    if (next_k &lt; num_k_tiles) {
+<span class="code-add">        cute::copy(g2s_tiled_copy_a, tAgA(_, _, _, next_k), tAsA(_, _, _, write_stage));</span>
+<span class="code-add">        cute::copy(g2s_tiled_copy_b, tBgB(_, _, _, next_k), tBsB(_, _, _, write_stage));</span>
+        cp_async_fence();
+        write_stage = (write_stage + 1) % kStage;
+    }
+<span class="code-add">    cute::copy(s2r_tiled_copy_a, tAsA_s2r(_, _, _, read_stage), tCrA_view); // ldmatrix.x4</span>
+<span class="code-add">    cute::copy(s2r_tiled_copy_b, tBsB_s2r(_, _, _, read_stage), tCrB_view); // ldmatrix.x2</span>
+<span class="code-add">    cute::gemm(tiled_mma, tCrA, tCrB, tCrC);                                // mma.m16n8k16</span>
+    read_stage = (read_stage + 1) % kStage;
+}</code></pre>
+
+  <h3 style="font-size:1.16rem;margin:1.7rem 0 .6rem">面向 LeetGPU CuTe DSL 赛道：保留同样的代数，甩掉 C++ 模板地狱！</h3>
+  <p>C++ CUTLASS 最折磨人的是一个括号写错吐出 200 行模板报错、编译一次要等半分钟——这正是 NVIDIA 在 CUTLASS 4.x 推出 Python 前端 <b>CuTe DSL（<code>cutlass.cute</code>）</b> 并被 LeetGPU 单列赛道的原因：语法 100% 沿用本章刚学会的 <code>local_tile / TiledCopy / TiledMMA</code>，但写起来像干净的 Python，秒级 JIT 直出同等 PTX<sup><a class="fn" href="#s-basis">[3]</a></sup>：</p>
+
+  <div class="code-file">Python CuTe DSL 风格预览（对比上面 C++ 的 ② local_tile，语法几乎一一对应！）</div>
+  <pre><code class="lang-python">import cutlass.cute as cute
+
+@cute.kernel
+def matmul_cute_dsl(mA: cute.Tensor, mB: cute.Tensor, mC: cute.Tensor):
+    bidx, bidy, _ = cute.arch.block_idx()
+    # Python 里用 None 替代 C++ 的下划线 _（保留该整维），彻底告别模板尖括号！
+    gA = cute.local_tile(mA, (128, 32), (bidy, None))   # (128, 32, K/32)
+    gB = cute.local_tile(mB, (128, 32), (bidx, None))   # (128, 32, K/32)
+    gC = cute.local_tile(mC, (128, 128), (bidy, bidx))  # (128, 128)
+    ...  # 后面按同样的 TiledCopy / TiledMMA 主循环组装，直接 JIT 成 PTX</code></pre>
+</section>
+
+<!-- ══ 04 权衡与失效边界 ══ -->
+<section class="s-limits" id="s-limits" data-eyebrow="04 · 工程权衡：什么时候该用 CuTe，什么时候别硬上？">
+  <h2>使用 CuTe 的三条工程边界</h2>
+  <ul>
+    <li><b>边界 1 · C++ CuTe 编译时间与模板报错墙</b>：C++ CUTLASS 3.x 把所有维度对齐和 Layout 推导压进编译期，好处是零运行期开销，坏处是单文件编译极慢且报错晦涩。快速验证和 LeetGPU 刷题优先试 Python <b>CuTe DSL</b>（或 Ch12 的 Triton），需要沉淀到 C++ 推理引擎核心库时再上 C++ CuTe <span class="mk mk-judge">[判断]</span>。</li>
+    <li><b>边界 2 · 抽象不能替你拍板硬件参数</b>：CuTe 消灭了 300 行手工坐标算术，但 <i>BM / BN / BK</i> 选多大不撑爆 255 寄存器上限（Ch06 W6）、开 2 级还是 3 级 Stage 不挤掉驻留 Block（Ch07）、以及要不要开 L2 Swizzle，仍然 100% 取决于你对硬件的定量判断！</li>
+    <li><b>边界 3 · 选对目标 SM 的 Copy / MMA Atom</b>：在本地 RTX 4070（Ada SM 8.9）上请选用 <code>SM80_CP_ASYNC_CACHEGLOBAL&lt;uint128_t&gt;</code> 与 <code>SM80_16x8x16_F32F16F16F32_TN</code>（全兼容 Ampere/Ada/Hopper）；切勿在 4070 上直接套用 Hopper 专属的 <code>SM90_TMA_LOAD</code> 或 <code>SM90_64x64x16_F32F16F16_SS</code>（下一章 Ch09 专讲 Hopper / Blackwell 专属硬件！）。</li>
+  </ul>
+</section>
+
+<!-- ══ 05 实战：LeetGPU CuTe DSL + LeetCUDA hgemm/cutlass/ ══ -->
+<section class="s-lab" id="s-lab">
+  <h2>双轨实战：LeetGPU CuTe DSL 赛道 + 精读 LeetCUDA <code>hgemm/cutlass/</code></h2>
+  <div class="lab-meta">
+    <span class="plat">主轨：LeetGPU（Matrix Multiplication · CuTe DSL）</span>
+    <span class="plat">本地零依赖实验：labs/ch08_cute_conceptual.cu</span>
+    <span>预估耗时：55 分钟</span>
+  </div>
+
+  <div class="track lg-track">
+    <h3>LeetGPU 本章实战（<a href="https://leetgpu.com/challenges/matrix-multiplication" target="_blank" rel="noopener">Matrix Multiplication</a> · CuTe DSL 赛道）</h3>
+    <ol>
+      <li><b>横评对照</b>：在同一道 <b>Matrix Multiplication</b> 题上，对比你在 Ch06/07 手写的 CUDA 解法与 CuTe DSL 解法，体会「手动管理下标 vs 声明式 <code>local_tile</code>」的工程差距。</li>
+      <li><b>动手破坏 <code>Swizzle&lt;3, 3, 3&gt;</code></b>：对照图 8-1 的 9 比特解剖，试着把 <code>M</code> 改成 0（破坏 16B 向量化）或把 <code>B</code> 改成 0（关闭异或重排），亲眼观察耗时波动。</li>
+    </ol>
+  </div>
+
+  <div class="track lc-track">
+    <h3>LeetCUDA 源码精读指路 · <a href="https://github.com/xlite-dev/LeetCUDA/blob/main/kernels/hgemm/cutlass/hgemm_mma_stage_tn_cute.cu" target="_blank" rel="noopener"><code>kernels/hgemm/cutlass/hgemm_mma_stage_tn_cute.cu</code></a></h3>
+    <p>现在打开这份不到 200 行的真实 CuTe 源码（目录 <a href="https://github.com/xlite-dev/LeetCUDA/tree/main/kernels/hgemm/cutlass" target="_blank" rel="noopener"><code>kernels/hgemm/cutlass/</code></a><sup><a class="fn" href="#s-basis">[2]</a></sup>），把刚才解码的 4 个零件一一圈出来：</p>
+    <ul>
+      <li><b>① <code>SmemLayoutAtom</code></b>：直接看到 <code>composition(Swizzle&lt;3, 3, 3&gt;{}, ...)</code>——就是图 8-1 解剖的 9 比特布局！</li>
+      <li><b>② <code>G2SCopyA / S2RCopyAtomA</code></b>：<code>SM80_CP_ASYNC_CACHEGLOBAL&lt;uint128_t&gt;</code> 对应 Ch07 的 <code>CP_ASYNC_CG</code>，<code>SM75_U32x4_LDSM_N</code> 对应 Ch07 的 <code>LDMATRIX_X4</code>！</li>
+      <li><b>③ <code>TiledMMA</code></b>：<code>SM80_16x8x16_F32F16F16F32_TN</code> 正是 Ch07 W7 探针里的那条 PTX 指令；</li>
+      <li><b>④ 主循环</b>：<code>cute::copy</code> + <code>cp_async_wait&lt;kStage - 2&gt;()</code> + <code>cute::gemm</code>，整段代码零手工指针算术！</li>
+    </ul>
+  </div>
+
+  <div class="verify">
+    <b>本章验证点（无需下载庞大 CUTLASS，纯 <code>nvcc</code> 开箱即跑）：</b>编译运行 <a href="../labs/ch08_cute_conceptual.cu">labs/ch08_cute_conceptual.cu</a>，用 30 行手写迷你 <code>Layout2D + Swizzle&lt;B,M,S&gt;</code> 在本地 GPU 实测验证：① <code>Swizzle&lt;3,3,3&gt;</code> 100% 保持每 8 个 FP16（16B）连续；② 模拟 <code>ldmatrix</code> 竖读 8 行时 Bank 冲突从 <b>8-way 精准归零为 1-way（0 冲突）</b>！
+    <pre><code class="lang-bash">nvcc -O3 -arch=sm_89 cuda-tutorial/labs/ch08_cute_conceptual.cu -o ch08_cute
+./ch08_cute</code></pre>
+  </div>
+</section>
+
+<!-- ══ 折叠考据抽屉 ══ -->
+<details class="ref-drawer">
+  <summary>展开本章参考资料与依据核查（3 份一手源 · 1 处 [判断]）</summary>
+  <div class="ref-inner">
+    <section class="s-basis" id="s-basis">
+      <ul>
+        <li>[1] NVIDIA CUTLASS 官方 CuTe 教程：<a href="https://github.com/NVIDIA/cutlass/blob/main/media/docs/cpp/cute/01_layout.md" target="_blank" rel="noopener"><code>01_layout.md</code>（Layout 代数与 Swizzle 完整定义）</a> · <a href="https://github.com/NVIDIA/cutlass/blob/main/media/docs/cpp/cute/0x_gemm_tutorial.md" target="_blank" rel="noopener"><code>0x_gemm_tutorial.md</code>（从零组装 CuTe GEMM）</a>。</li>
+        <li>[2] LeetCUDA CuTe 实战源码：<a href="https://github.com/xlite-dev/LeetCUDA/blob/main/kernels/hgemm/cutlass/hgemm_mma_stage_tn_cute.cu" target="_blank" rel="noopener"><code>kernels/hgemm/cutlass/hgemm_mma_stage_tn_cute.cu</code></a>（目录 <a href="https://github.com/xlite-dev/LeetCUDA/tree/main/kernels/hgemm/cutlass" target="_blank" rel="noopener"><code>kernels/hgemm/cutlass/</code></a>）。</li>
+        <li>[3] <a href="https://leetgpu.com/challenges/matrix-multiplication" target="_blank" rel="noopener">LeetGPU Matrix Multiplication（含 CUDA / CuTe DSL / Triton 多赛道对比）</a>。</li>
+      </ul>
+      <p class="basis-note">本章有 <b>1</b> 处 <code>[判断]</code>（C++ CUTLASS 模板编译壁垒与 Python CuTe DSL 原型定位的工程选型建议），已标出。</p>
+    </section>
+  </div>
+</details>
+
+<div class="ch-next">
+  <h2>下一章预告 · Ch09：Hopper / Blackwell 现代架构与 Stream-K 调度</h2>
+  <p>彻底吃透了 CuTe 代数，现在我们抬头看硬件本身的最前沿跃迁：为什么 <b>Hopper（H100）</b>和 <b>Blackwell（B200）</b> 把 32 线程搬运改成了<b>单线程 TMA + 128 线程 WGMMA + 256 KB 专用 TMEM</b>？而即使单块跑满 100%，为什么中小矩阵还会撞上 <b>Wave Quantization 尾波空转</b>、需要用 <b>Stream-K</b> 彻底治好？</p>
+</div>
+
+</main>
+<script src="../app/toc.js"></script>
+<script src="../app/widgets/w8.js"></script>
+<script src="../app/tutorial.js"></script>
+<script src="../app/code-hl.js"></script>
+</body>
+</html>

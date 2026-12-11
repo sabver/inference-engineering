@@ -1,0 +1,347 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ch07 · Tensor Core 实战：WMMA → MMA PTX → cp.async</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../app/tutorial.css">
+</head>
+<body>
+<nav id="site-nav"></nav>
+
+<main class="chapter wrap" data-ch="07">
+
+<header class="ch-head">
+  <p class="ch-kicker">Ch07 · Phase 2 · Build-to-Understand：冲榜 LeetGPU GEMM FP16 &amp; 彻底读穿 LeetCUDA kernels/hgemm/</p>
+  <h1>Tensor Core 实战：WMMA → MMA PTX → <code>cp.async</code></h1>
+  <p class="ch-question">高级 API <code>nvcuda::wmma</code> 二十行就能调起 Tensor Core，为什么工业级库和 LeetCUDA 还要手写内联 PTX <code>mma.sync.m16n8k16</code>、<code>ldmatrix</code> 与 3 级 <code>cp.async</code> 异步流水？看懂内联汇编与 32 线程分工到底难在哪？</p>
+  <div class="ch-targets">
+    <span class="pill mm">主模型：Build-to-Understand（逐阶拆穿 PTX 汇编）</span>
+    <span class="pill lg">LeetGPU：GEMM (FP16) 冲榜</span>
+    <span class="pill lc">LeetCUDA：hgemm/wmma/ · hgemm/mma/</span>
+    <span class="pill">实验：labs/ch07_hgemm_tensorcore.cu</span>
+  </div>
+</header>
+
+<div class="scoreboard">
+  <h3>同一台 HGEMM 机器的 Tensor Core 进化记分牌 · 4096×4096 FP16（RTX 4070 Dense FP32 累加峰值 58.3 TF）</h3>
+  <div class="sb-grid">
+    <div class="sb-cell"><span class="lbl">v0 · CUDA Core 算 FP16</span><b>上限被锁死 ≤ 29.15 TF</b> <span class="bad">Tensor Core 100% 睡大觉!</span></div>
+    <div class="sb-cell"><span class="lbl">v1 · WMMA + SMEM 多 Warp 分块</span><b>~36–40 TFLOPS（~65%）</b> <span class="delta">裸 WMMA 仅 ~18 TF，加分块起飞</span></div>
+    <div class="sb-cell"><span class="lbl">v2 · PTX mma.m16n8k16 + ldmatrix</span><b>~48 TFLOPS（~82%）</b> <span class="delta">精准管寄存器 + 消 Bank 冲突</span></div>
+    <div class="sb-cell"><span class="lbl">v3 · + cp.async 3-Stage + L2 Swizzle</span><b>~55+ TFLOPS（95%–100% cuBLAS!）</b> <span class="delta">LeetCUDA 终极形态</span></div>
+  </div>
+</div>
+
+<!-- ══ 01 起点：为什么 CUDA Core 永远摸不到 Tensor Core 算力？ ══ -->
+<section class="s-scene" id="s-scene" data-eyebrow="01 · 起点：切进 Tensor Core 赛道">
+  <h2>在 H100 上差 15 倍、在 4070 上差 2 倍：必须换上 Warp 级矩阵指令</h2>
+  <p>哪怕你把 Ch06 的 <code>sgemm_f4_bcf_dbuf_v3</code> 里的 <code>float</code> 全换成 <code>half</code>，你的代码跑的依然是标量 <b>CUDA Core</b>——而现代 NVIDIA 显卡 90%+ 的 AI 算力全部集中在芯片里另一套独立硬件单元 <b><a class="concept" href="F-concepts.html#c-tensor-core-mma">Tensor Core</a></b> 上！在 RTX 4070 上 FP16 Dense Tensor Core 是 <b>58.3 TFLOPS（FP32 累加；若改 FP16 累加则翻倍至 116.6 TF）</b>；在 H100 上更是 <b>989 TFLOPS vs 67 TFLOPS（整整 15×！）</b>。</p>
+  <p>调用 Tensor Core 只有两条路：一是 C++ 封装好的 <code>nvcuda::wmma</code>（好写，但把每个线程拿哪些寄存器隐藏成了黑盒，且没法灵活配 <code>ldmatrix</code> / Swizzle / 寄存器级重叠）；二是直接调用 PTX 指令 <code>mma.sync.aligned.m16n8k16</code><sup><a class="fn" href="#s-basis">[1]</a></sup>——这也是打开 <b>LeetCUDA <code>kernels/hgemm/mma/</code></b> 满屏 <code>asm volatile(...)</code> 的唯一门槛。</p>
+
+  <div class="crux">
+    <span class="k">核心难题（The Crux）</span>
+    <p>初学者看 PTX <code>mma.m16n8k16</code> 通常卡在三道墙：① 看不懂 <code>asm volatile</code> 的 <code>"=r"</code> / <code>%0..%13</code> 语法；② 搞不清 32 个线程各自持有矩阵里的哪些元素、<code>ldmatrix</code> 凭什么只要每线程传 1 个行地址就能自动分发碎片；③ 看不透 3-Stage <code>cp.async</code> 环形队列里 <code>wait_group&lt;1&gt;</code> 到底在等哪一块。下面我们把这三道墙一块砖一块砖拆光。</p>
+  </div>
+</section>
+
+<!-- ══ 02 机制：W7 精确寄存器布局探针 + cp.async 旁路 ══ -->
+<section class="s-mech" id="s-mech" data-eyebrow="02 · 硬件机制：mma.m16n8k16 布局与异步拷贝">
+  <h2>先看穿 32 个线程的分工：拖动 W7，15 秒找出数学规律</h2>
+  <p>别去死背 PTX 文档里的 32 行表格！拖动下面 <b>W7 精确探针</b> 的 <code>Lane ID (0..31)</code> 滑块，盯住右上角的 <code>groupID</code> 与 <code>tid</code>——你会发现 32 个线程不过是按 <b>8 组 × 每组 4 线程</b>（<code>groupID = lane &gt;&gt; 2</code>，<code>tid = lane &amp; 3</code>）整齐切进 <code>8×8</code> 原子小块里！而这恰恰就是 <code>ldmatrix.x4</code> 一次加载 4 块 8×8 矩阵的硬件输出形状<sup><a class="fn" href="#s-basis">[1]</a></sup><sup><a class="fn" href="#s-basis">[2]</a></sup>：</p>
+
+  <div data-widget="W7"></div>
+
+  <details class="self-check">
+    <summary>不拖动滑块，先心算 20 秒：Lane 5 在输出矩阵 C [16×8] 里负责哪 4 个坐标？</summary>
+    <div class="sc-body">
+      <p>套用固定规律 <code>g = lane &gt;&gt; 2 = lane / 4</code>、<code>t = lane &amp; 3 = lane % 4</code>：</p>
+      <p>对 <code>lane = 5</code>：<code>g = 5 / 4 = <b>1</b></code>，<code>t = 5 % 4 = <b>1</b></code> → 列对是 <code>(t*2, t*2+1) = <b>(2, 3)</b></code>，行对是 <code>g = <b>1</b></code> 和 <code>g + 8 = <b>9</b></code>。</p>
+      <p>因此 Lane 5 的 4 个 FP32 累加器寄存器分别对应：<code>c0 → C[1][2]</code>、<code>c1 → C[1][3]</code>、<code>c2 → C[9][2]</code>、<code>c3 → C[9][3]</code>。拖回 W7 到 Lane 5 核对，一字不差！</p>
+    </div>
+  </details>
+
+  <p>数据怎么从慢吞吞的 HBM 喂给 Shared Memory、再喂给 <code>ldmatrix</code>？在 Ampere / Ada（SM 8.0 / 8.9）上，<b><a class="concept" href="F-concepts.html#c-async-pipeline"><code>cp.async</code> 异步拷贝引擎</a></b> 带来了两次质变<sup><a class="fn" href="#s-basis">[3]</a></sup>：</p>
+
+  <figure class="fig" id="fig-07-1">
+    <svg viewBox="0 0 720 176" role="img" aria-label="传统 LDG 经寄存器绕道 STS 写入共享内存对比 Ampere cp.async 旁路寄存器直接异步搬进共享内存">
+      <rect x="18" y="16" width="684" height="64" rx="8" fill="var(--fig-bad)" opacity="0.09" stroke="var(--fig-bad)" stroke-width="1.3"/>
+      <text x="34" y="38" font-size="11.5" fill="var(--fig-bad)" font-weight="600">传统同步拷贝（Ch06）：必须经寄存器中转，既吃掉宝贵寄存器，又阻塞发射！</text>
+      <rect x="34" y="48" width="110" height="24" rx="4" fill="var(--fig-b)" opacity="0.28"/><text x="89" y="64" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">HBM 全局显存</text>
+      <text x="166" y="64" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">LDG →</text>
+      <rect x="190" y="48" width="150" height="24" rx="4" fill="var(--fig-warn)" opacity="0.32" stroke="var(--fig-warn)"/><text x="265" y="64" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">占用线程寄存器中转!</text>
+      <text x="366" y="64" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">STS →</text>
+      <rect x="392" y="48" width="130" height="24" rx="4" fill="var(--fig-a)" opacity="0.25"/><text x="457" y="64" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">Shared Memory</text>
+      <text x="614" y="64" text-anchor="middle" font-size="10.5" fill="var(--fig-bad)">多 1 次指令 + 吃寄存器</text>
+
+      <rect x="18" y="96" width="684" height="66" rx="8" fill="var(--fig-good)" opacity="0.1" stroke="var(--fig-good)" stroke-width="1.5"/>
+      <text x="34" y="118" font-size="11.5" fill="var(--fig-good)" font-weight="600">Ampere / Ada cp.async.cg（16 字节旁路直达）：绕开寄存器文件，后台异步搬运！</text>
+      <rect x="34" y="128" width="110" height="24" rx="4" fill="var(--fig-b)" opacity="0.28"/><text x="89" y="144" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">HBM 全局显存</text>
+      <line x1="150" y1="140" x2="386" y2="140" stroke="var(--fig-good)" stroke-width="2.4"/>
+      <text x="268" y="134" text-anchor="middle" font-size="10.5" fill="var(--fig-good)" font-weight="600">cp.async.cg.shared.global（0 寄存器中转!）</text>
+      <rect x="392" y="128" width="130" height="24" rx="4" fill="var(--fig-a)" opacity="0.25"/><text x="457" y="144" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">Shared Memory</text>
+      <text x="614" y="144" text-anchor="middle" font-size="10.5" fill="var(--fig-good)">线程立即回头算 mma!</text>
+    </svg>
+    <figcaption>
+      <b>图 7-1</b> 传统 <code>LDG → Reg → STS</code> vs <code>cp.async</code> 旁路异步拷贝
+      <span class="fig-read">这张图在说：<code>cp.async.cg</code>（<code>.cg</code> = Cache Global，直接跳过 L1 缓存防污染）让 16 字节直接从 HBM/L2 飞进 Shared Memory，不占 1 个寄存器，且允许用 <code>wait_group&lt;N&gt;</code> 搭起 3–4 级环形流水线！</span>
+    </figcaption>
+  </figure>
+</section>
+
+<!-- ══ 03 活代码连续演进（v1 WMMA → 内联 PTX 速成 → 完整单 Warp 端到端 v2 → 3-Stage 4 拍推演 + L2 Swizzle） ══ -->
+<section class="s-quant" id="s-quant" data-eyebrow="03 · 活代码演进（WMMA → PTX 速成 + 完整单 Warp → 3-Stage）">
+  <h2>演进第 1 步（v1）：25 行 <code>nvcuda::wmma</code> 跑起 Tensor Core（再配 SMEM 分块冲 ~38 TF）</h2>
+  <p>先用最高层的 <code>nvcuda::wmma</code> API 拿到第一张 Tensor Core 通行证（对应 <a href="https://github.com/xlite-dev/LeetCUDA/blob/main/kernels/hgemm/wmma/hgemm_wmma.cu" target="_blank" rel="noopener"><code>LeetCUDA/kernels/hgemm/wmma/hgemm_wmma.cu</code></a><sup><a class="fn" href="#s-basis">[4]</a></sup>）。注意两点：① 累加器 <code>c_frag</code> <b>强烈建议用 <code>float</code>（FP32）</b>防止大 <i>K</i> 维精度崩塌；② 下面极简版直读全局显存（算术强度 8 FLOP/B，约 15–22 TF），给每 Warp 分配独立 <code>smem_c[wid]</code> 防多 Warp 互踩，再叠上 Block 共享内存分块（见 <code>labs/ch07_hgemm_tensorcore.cu</code>）即可拉上 ~38 TF：</p>
+
+  <div class="code-file">v1：nvcuda::wmma（4 Warp / Block 极简起步版 · 每 Warp 独立 smem_c 零竞态）</div>
+  <pre><code class="lang-cuda">#include &lt;mma.h&gt;
+using namespace nvcuda;
+
+// 按 blockDim = dim3(32, 4) 启动（每 Block 4 个 Warp = 128 线程）
+__global__ void hgemm_wmma_v1(const half* __restrict__ A, const half* __restrict__ B,
+                              half* __restrict__ C, int M, int N, int K) {
+    int wid    = threadIdx.y;                          // 块内 Warp 号 0..3
+    int warp_m = blockIdx.y * blockDim.y + wid;        // 行块号 (×16)
+    int warp_n = blockIdx.x;                           // 列块号 (×16)
+    int row = warp_m * 16, col = warp_n * 16;
+    if (row &gt;= M || col &gt;= N) return;
+
+<span class="code-add">    wmma::fragment&lt;wmma::matrix_a, 16, 16, 16, half, wmma::row_major&gt; a_frag;</span>
+<span class="code-add">    wmma::fragment&lt;wmma::matrix_b, 16, 16, 16, half, wmma::row_major&gt; b_frag;</span>
+<span class="code-add">    wmma::fragment&lt;wmma::accumulator, 16, 16, 16, float&gt; c_frag; // FP32 累加器!</span>
+<span class="code-add">    wmma::fill_fragment(c_frag, 0.0f);</span>
+
+    for (int k = 0; k &lt; K; k += 16) {
+<span class="code-add">        wmma::load_matrix_sync(a_frag, A + row * K + k, K);</span>
+<span class="code-add">        wmma::load_matrix_sync(b_frag, B + k * N + col, N);</span>
+<span class="code-add">        wmma::mma_sync(c_frag, a_frag, b_frag, c_frag);</span>
+    }
+
+    __shared__ float smem_c[4][16 * 16]; // 每 Warp 独占 1 KB 写回缓冲，多 Warp 绝不互踩！
+    wmma::store_matrix_sync(smem_c[wid], c_frag, 16, wmma::mem_row_major);
+    __syncwarp();
+    int lane = threadIdx.x &amp; 31;
+    for (int i = lane; i &lt; 256; i += 32) {
+        C[(row + i / 16) * N + (col + i % 16)] = __float2half(smem_c[wid][i]);
+    }
+}</code></pre>
+
+  <h3 style="font-size:1.16rem;margin:1.9rem 0 .7rem">演进第 2 步（v1 → v2）：60 秒看懂内联 PTX 语法 + 完整单 Warp 端到端代码</h3>
+  <p>看到 LeetCUDA 里的 <code>asm volatile(...)</code> 别慌——你只需要记住下面 <b>4 条内联汇编语法规则</b>，满屏天书立刻变成普通 C++ 函数调用：</p>
+  <div class="calc">
+    通用格式：<code>asm volatile("PTX 指令字符串" : 输出列表 : 输入列表 : 破坏列表);</code><br>
+    ① <b>占位符编号 <code>%0, %1, %2...</code></b>：从「输出列表」第 1 个变量开始按顺序从 0 编号，接着数「输入列表」；<br>
+    ② <b>约束字母</b>：<code>"=r"</code> = 写入 32-bit 整数寄存器（<code>uint32_t</code>，刚好装 2 个 <code>half</code>！），<code>"=f"</code> = 写入 FP32 寄存器，去掉 <code>=</code> 就是只读输入；<code>"l"</code> = 64-bit 全局显存指针；<code>"n"</code> = 编译期整数常量；<br>
+    ③ <b>共享内存地址转换（必强转 <code>uint32_t</code>！）</b>：<code>__cvta_generic_to_shared(ptr)</code> 返回的是 <b>64 位 <code>size_t</code></b>，直接塞给 32 位 <code>"r"</code> 约束会触发 <code>nvcc</code> 硬编译错！必须封装 <code>static_cast&lt;uint32_t&gt;(__cvta_generic_to_shared(ptr))</code>；<br>
+    ④ <b>内存屏障 <code>: "memory"</code> 与 16B 对齐</b>：凡涉及访存/异步等待的 PTX 宏末尾必须加 <code>: "memory"</code> clobber 阻止编译器乱序重排读写，且 <code>cp.async.cg</code>（仅 16B）与 <code>ldmatrix</code> 的共享内存目标数组必须声明 <code>__align__(16)</code>！
+  </div>
+
+  <p>懂了这 4 条规则，现在把 <code>smem_u32</code>、<code>CP_ASYNC_CG</code>、<code>LDMATRIX_X4</code>、<code>HMMA16816_F32</code> 和<strong>一个完整可编译运行的单 Warp 16×8 矩阵乘内核</strong>连在一起看——重点盯住 <code>ldmatrix</code> 传地址那 2 行和末尾用 W7 坐标写回 <code>C</code> 的 4 行！</p>
+
+  <div class="code-file">v2 完整端到端单 Warp HGEMM（16×8 输出 · 零编译错 · 串联 cp.async → ldmatrix → mma → W7 写回）</div>
+  <pre><code class="lang-cuda">// ── 通用地址 → 32-bit 共享内存偏移（必须强转 uint32_t 以匹配 PTX "r" 约束！）──
+static __device__ __forceinline__ uint32_t smem_u32(const void* p) {
+    return static_cast&lt;uint32_t&gt;(__cvta_generic_to_shared(p));
+}
+
+// ── 三组底层 PTX 宏（标准 PTX 限定符顺序 + "memory" 屏障防重排！）──
+#define CP_ASYNC_CG(dst_u32, src_ptr) \
+    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;\n" :: "r"(dst_u32), "l"(src_ptr) : "memory")
+#define CP_ASYNC_COMMIT() asm volatile("cp.async.commit_group;\n" ::: "memory")
+#define CP_ASYNC_WAIT(n)  asm volatile("cp.async.wait_group %0;\n" :: "n"(n) : "memory")
+
+#define LDMATRIX_X4(R0, R1, R2, R3, smem_addr) \
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" \
+                 : "=r"(R0), "=r"(R1), "=r"(R2), "=r"(R3) : "r"(smem_addr) : "memory")
+#define LDMATRIX_X2_T(R0, R1, smem_addr) \
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n" \
+                 : "=r"(R0), "=r"(R1) : "r"(smem_addr) : "memory")
+
+#define HMMA16816_F32(D0,D1,D2,D3, A0,A1,A2,A3, B0,B1, C0,C1,C2,C3) \
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 " \
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n" \
+                 : "=f"(D0),"=f"(D1),"=f"(D2),"=f"(D3) \
+                 : "r"(A0),"r"(A1),"r"(A2),"r"(A3), "r"(B0),"r"(B1), \
+                   "f"(C0),"f"(C1),"f"(C2),"f"(C3))
+
+// ── 单 Warp (32 线程) 完整端到端算一块 16×8 输出（假设 M,N,K 整除 16/8/16）──
+__global__ void hgemm_ptx_single_warp(const half* A, const half* B, half* C, int M, int N, int K) {
+    __shared__ __align__(16) half sA[16][16]; // 16B 对齐硬要求！512 B
+    __shared__ __align__(16) half sB[16][8];  // 16B 对齐硬要求！256 B
+    int lane = threadIdx.x;     // 0..31
+    int row0 = blockIdx.y * 16, col0 = blockIdx.x * 8;
+    float c0 = 0, c1 = 0, c2 = 0, c3 = 0; // W7 里该 Lane 的 4 个 FP32 累加器！
+
+    for (int k0 = 0; k0 &lt; K; k0 += 16) {
+        // ① 32 线程协作搬 sA[16][16]（共 32 个 16B 块，恰好每人 1 次 cp.async!）
+        int a_r = lane / 2, a_c = (lane % 2) * 8;
+        CP_ASYNC_CG(smem_u32(&amp;sA[a_r][a_c]), &amp;A[(row0 + a_r) * K + k0 + a_c]);
+        // 前 16 线程顺手把 sB[16][8] 搬完（每行刚好 8 个 half = 16B!）
+        if (lane &lt; 16) {
+            CP_ASYNC_CG(smem_u32(&amp;sB[lane][0]), &amp;B[(k0 + lane) * N + col0]);
+        }
+        CP_ASYNC_COMMIT(); CP_ASYNC_WAIT(0); __syncwarp();
+
+<span class="code-add">        // ② 关键！ldmatrix.x4：32 线程分 4 组，每组 8 线程交出 1 块 8×8 的 8 个行首地址！</span>
+<span class="code-add">        //    组 0 (lane 0..7)→左上 sA[0..7][0]   | 组 1 (8..15) →左下 sA[8..15][0]</span>
+<span class="code-add">        //    组 2 (16..23)   →右上 sA[0..7][8]   | 组 3 (24..31)→右下 sA[8..15][8]</span>
+<span class="code-add">        uint32_t a0, a1, a2, a3, b0, b1;</span>
+<span class="code-add">        int sm_a_r = (lane % 16);                  // 0..15 行</span>
+<span class="code-add">        int sm_a_c = (lane / 16) * 8;              // 左半 0 或右半 8</span>
+<span class="code-add">        LDMATRIX_X4(a0, a1, a2, a3, smem_u32(&amp;sA[sm_a_r][sm_a_c]));</span>
+
+<span class="code-add">        //    ldmatrix.x2.trans：lane 0..15 提供 sB[0..15][0]，硬件顺手转置成 .col 布局！</span>
+<span class="code-add">        LDMATRIX_X2_T(b0, b1, smem_u32(&amp;sB[lane % 16][0]));</span>
+
+        // ③ 发射 Tensor Core 指令（4,096 FLOPs！）
+        HMMA16816_F32(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1, c0, c1, c2, c3);
+    }
+
+    // ④ Epilogue 写回：直接套用 W7 探针里的 2 行公式（再也不用猜了！）
+<span class="code-add">    int g = lane &gt;&gt; 2, t = lane &amp; 3;</span>
+<span class="code-add">    C[(row0 + g)     * N + col0 + t * 2]     = __float2half(c0);</span>
+<span class="code-add">    C[(row0 + g)     * N + col0 + t * 2 + 1] = __float2half(c1);</span>
+<span class="code-add">    C[(row0 + g + 8) * N + col0 + t * 2]     = __float2half(c2);</span>
+<span class="code-add">    C[(row0 + g + 8) * N + col0 + t * 2 + 1] = __float2half(c3);</span>
+}</code></pre>
+
+  <h3 style="font-size:1.16rem;margin:1.9rem 0 .7rem">演进第 3 步（v2 → v3）：3-Stage 环形流水 4 拍手推 + L2 Block Swizzle</h3>
+  <p>刚才单缓冲版里写的是 <code>CP_ASYNC_WAIT(0)</code>（必须等当前块完全搬完才开始算）。怎么改成 <b>3-Stage 环形缓冲（<code>sA[3]</code>）</b>把最后 15% 算力挤出来？盯着下面这张 <b>4 拍状态表</b>，记住一条极其容易踩的硬件铁律：<b><code>cp.async.wait_group</code> 只等待「当前线程自己」发出的拷贝，绝不同步同 Block 其他 Warp！</b>因此在多 Warp Block 里，<strong>每一拍 <code>WAIT(1)</code> 之后都必须紧跟 <code>__syncthreads()</code></strong>（既保 RAW：等其他 Warp 搬完当前槽；也保 WAR：确认其他 Warp 算完旧槽才敢覆写！）：</p>
+
+  <div class="calc">
+    <b>循环前（Prologue 预装两发子弹）</b>：<br>
+    · 发 <code>k=0 → 槽 0</code> + <code>COMMIT()</code>；发 <code>k=1 → 槽 1</code> + <code>COMMIT()</code>　　[在途队列：<code>槽0, 槽1</code> 共 2 组]<br>
+    <b>主循环第 0 拍（算 k=0）</b>：<br>
+    · <code>WAIT(1)</code> + <b><code>__syncthreads()</code></b> → 保证全 Block 的 <code>槽0</code> 已到位（<code>槽1</code> 继续在后台飞！）<br>
+    · 发 <code>k=2 → 槽 2</code> + <code>COMMIT()</code> → 同时用 <code>ldmatrix + mma</code> 狂算 <b>槽 0</b>！　[在途：<code>槽1, 槽2</code>]<br>
+    <b>主循环第 1 拍（算 k=1）</b>：<br>
+    · <code>WAIT(1)</code> + <b><code>__syncthreads()</code></b> → 保证全 Block 的 <code>槽1</code> 到位且 <code>槽0</code> 已被全部 Warp 读完！<br>
+    · 安全覆写发 <code>k=3 → 槽 0</code> + <code>COMMIT()</code> → 狂算 <b>槽 1</b>！　[在途：<code>槽2, 槽0</code>]<br>
+    <b>主循环第 2 拍（算 k=2）</b>：<br>
+    · <code>WAIT(1)</code> + <b><code>__syncthreads()</code></b> → 保证 <code>槽2</code> 到位且 <code>槽1</code> 已读完 → 发 <code>k=4 → 槽 1</code> → 算 <b>槽 2</b>！……直到尾声 <code>WAIT(0) + __syncthreads()</code> 收尾！
+  </div>
+
+  <details class="self-check">
+    <summary>为什么 3-Stage 主循环里写的是 CP_ASYNC_WAIT(1)，而不是 CP_ASYNC_WAIT(0)？</summary>
+    <div class="sc-body">
+      <p>如果写成 <code>WAIT(0)</code>，线程会傻傻把<strong>刚发出去的下一轮预取 <code>槽1</code> 也一起等完</strong>，彻底失去「边算当前槽、边搬下一槽」的重叠效果，退化成同步单缓冲！</p>
+      <p>写成 <code>WAIT(1)</code> 表示“只要在途未完成的组数 ≤ 1 就可以往下走”——由于队列严格先进先出，我们刚发射了第 2 组，剩 1 组未完成就意味着<strong>排在队头的那一组（马上要算的槽）已经 100% 到位</strong>，而最新发出的那一组可以继续在后台和 Tensor Core 并行飞！</p>
+    </div>
+  </details>
+
+  <p>最后一步 <b>L2 Cache Block Swizzle（分条光栅重排）</b>：当矩阵大到 4096×4096 时，普通按行扫描 <code>blockIdx.x = 0..31</code> 会把整张 <i>B</i> 矩阵扫穿 L2 缓存；把相邻 <code>S = 8</code> 列绑成竖条一起算，同一块 <i>A</i> 和 <i>B</i> 在 36–50 MB L2 里反复命中，白捡 <b>8%–15% 吞吐</b><sup><a class="fn" href="#s-basis">[4]</a></sup> <span class="mk mk-judge">[判断]</span>：</p>
+
+  <figure class="fig" id="fig-07-2">
+    <svg viewBox="0 0 720 170" role="img" aria-label="普通按行扫描导致 L2 缓存驱逐对比 Block Swizzle 按 8 列竖条推进大幅提升 L2 复用率">
+      <rect x="18" y="16" width="328" height="138" rx="8" fill="var(--fig-bad)" opacity="0.09" stroke="var(--fig-bad)" stroke-width="1.4"/>
+      <text x="182" y="40" text-anchor="middle" font-size="12" fill="var(--fig-bad)" font-weight="600">普通行扫描：扫完一行 B 早已踢出 L2!</text>
+      <text x="38" y="68" font-size="10.5" fill="var(--fig-ink)">块顺序：0 → 1 → 2 → ... → 31（横扫全宽）</text>
+      <rect x="38" y="80" width="288" height="18" rx="3" fill="var(--fig-bad)" opacity="0.3"/>
+      <text x="182" y="122" text-anchor="middle" font-size="10.5" fill="var(--fig-bad)">翻到下一行时，之前加载的 B 列早已在 L2 失效</text>
+      <text x="182" y="142" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">L2 命中率低，被迫反复回 HBM 拉 B</text>
+
+      <rect x="374" y="16" width="328" height="138" rx="8" fill="var(--fig-good)" opacity="0.1" stroke="var(--fig-good)" stroke-width="1.5"/>
+      <text x="538" y="40" text-anchor="middle" font-size="12" fill="var(--fig-good)" font-weight="600">L2 Block Swizzle（按宽 S 竖条推进）</text>
+      <text x="394" y="68" font-size="10.5" fill="var(--fig-ink)">先把左侧 8 列块全部算完，再右移下一条带</text>
+      <rect x="394" y="80" width="76" height="44" rx="4" fill="var(--fig-good)" opacity="0.32" stroke="var(--fig-good)"/>
+      <text x="432" y="106" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">条带 0</text>
+      <rect x="478" y="80" width="76" height="44" rx="4" fill="var(--fig-a)" opacity="0.22" stroke="var(--fig-a)"/>
+      <text x="516" y="106" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">条带 1</text>
+      <rect x="562" y="80" width="76" height="44" rx="4" fill="var(--fig-c)" opacity="0.18" stroke="var(--fig-c)"/>
+      <text x="600" y="106" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">条带 2</text>
+      <text x="538" y="142" text-anchor="middle" font-size="10.5" fill="var(--fig-good)">条带内 SM 群同时共享 L2 里的 B 块，命中率飙升!</text>
+    </svg>
+    <figcaption>
+      <b>图 7-2</b> L2 Cache Block Swizzle 块调度重排原理
+      <span class="fig-read">这张图在说：CUDA 硬件按 <code>blockIdx.x → blockIdx.y → blockIdx.z</code> 的顺序派发 Block。只需在 Host 侧把 <code>gridDim.x</code> 缩成条带宽度 <code>S = 8</code>、把条带个数放进 <code>gridDim.z</code>，硬件就会自动把整条竖带先派完！</span>
+    </figcaption>
+  </figure>
+
+  <div class="code-file">L2 Block Swizzle 完整配合写法（Host 设 Grid + Kernel 3 行还原真实块坐标）</div>
+  <pre><code class="lang-cuda">// Host 侧：设总列块 num_tiles_N，条带宽度 SWIZZLE_W = 8（向上取整 num_strips）
+<span class="code-add">int num_strips = (num_tiles_N + SWIZZLE_W - 1) / SWIZZLE_W;</span>
+<span class="code-add">dim3 grid(SWIZZLE_W, num_tiles_M, num_strips); // (条带内列, 全部行, 第几条竖带)</span>
+
+// Kernel 开头还原真实块坐标（注意：当 num_tiles_N 不能整除 SWIZZLE_W 时必加越界早退！）
+<span class="code-add">int bx = blockIdx.z * gridDim.x + blockIdx.x;</span>
+<span class="code-add">int by = blockIdx.y;</span>
+<span class="code-add">if (bx &gt;= num_tiles_N) return;</span></code></pre>
+</section>
+
+<!-- ══ 04 权衡与失效边界 ══ -->
+<section class="s-limits" id="s-limits">
+  <h2>Tensor Core 的四条硬件边界与常见翻车点</h2>
+  <ul>
+    <li><b>边界 1 · <code>B</code> 矩阵的主序陷阱（<code>.row.col</code>！）</b>：<code>mma.sync.aligned.m16n8k16.row.col</code> 硬性规定 <i>A</i> 按行主序、<i>B</i> 按<b>列主序</b>喂入！如果输入 <i>B</i> 是常规行主序，要么像上面 v2 那样用 <code>ldmatrix.x2.trans</code> 硬件转置（零额外开销！），要么像 LeetCUDA 的 <code>_tn_</code> 系列那样预先把权重矩阵 <i>B</i> 转置存储为 <code>[N, K]</code>（推理权重离线转置一次，永久省掉运行时转置！）。</li>
+    <li><b>边界 2 · <code>cp.async</code> 硬件代际与 <code>.ca</code> vs <code>.cg</code> 宽度约束</b>：<code>cp.async</code> 是 <b>Ampere（SM 8.0+）</b>引入的指令（免费 Colab T4 SM 7.5 不支持）；且 <code>cp.async.cg</code>（跳过 L1 防缓存污染）<strong>仅支持 16 字节拷贝</strong>（必须 16B 对齐），若只能搬 4B / 8B 则必须改用缓存全层的 <code>cp.async.ca</code>！</li>
+    <li><b>边界 3 · <code>stages</code> 不是越多越好</b>：128×128×32 的 FP16 单槽位占 <code>(128×32 + 32×128)×2 B = 16 KB</code>；开 3 级占 48 KB（单 SM 还能并发 2 块），开到 4 级就变成 64 KB（超静态上限 48 KB，必须调 <code>cudaFuncSetAttribute</code> 申请动态扩展，且可能把并发块数压成 1）。</li>
+    <li><b>边界 4 · 手写 PTX 的维护极限</b>：当你把上面单 Warp 版扩成 8-Warp <code>mma2x4_warp4x4 + 3-stage + XOR Swizzle + Epilogue 写回</code> 时，单个 Kernel 会膨胀到 300+ 行脆弱的位运算坐标——这正是为什么 NVIDIA 造出了 <b>Ch08 的 CuTe Layout 代数</b>！</li>
+  </ul>
+</section>
+
+<!-- ══ 05 实战：LeetGPU + LeetCUDA ══ -->
+<section class="s-lab" id="s-lab">
+  <h2>双轨实战：冲榜 LeetGPU FP16 GEMM + 彻底读懂 LeetCUDA <code>kernels/hgemm/</code></h2>
+  <div class="lab-meta">
+    <span class="plat">主轨：LeetGPU（GEMM FP16）</span>
+    <span class="plat">本地验证：RTX 4070 SM 8.9 / Colab L4</span>
+    <span>预估耗时：75 分钟</span>
+  </div>
+
+  <div class="track lg-track">
+    <h3>LeetGPU 本章通关攻略（去 <a href="B-leetgpu-map.html">附录 B</a> 打勾）</h3>
+    <ol>
+      <li><b>GEMM (FP16)（Medium · 冲榜重头戏）</b>：先用 <code>wmma</code> + Shared Memory 分块拿到快速 AC（注意处理非 16 整除的尾块补零与写回边界）；然后用本章完整的 <code>CP_ASYNC_CG + LDMATRIX_X4 + HMMA16816_F32</code> 升级冲榜！</li>
+      <li><b>附赠彩蛋（TF32 Tensor Core 加速 FP32 GEMM）</b>：如果题目允许 TF32 精度（19-bit TensorFloat-32），在 A100/H100 数据中心卡上开 <code>wmma::precision::tf32</code>（参考 <a href="https://github.com/xlite-dev/LeetCUDA/blob/main/kernels/sgemm/sgemm_wmma_tf32_stage.cu" target="_blank" rel="noopener"><code>LeetCUDA/kernels/sgemm/sgemm_wmma_tf32_stage.cu</code></a>）可把 FP32 矩阵乘提速 7–8×（注：消费级 RTX 4070 Dense TF32 限速与 FP32 持平）。</li>
+    </ol>
+  </div>
+
+  <div class="track lc-track">
+    <h3>LeetCUDA 源码精读指路 · <a href="https://github.com/xlite-dev/LeetCUDA/tree/main/kernels/hgemm/wmma" target="_blank" rel="noopener"><code>hgemm/wmma/</code></a> &amp; <a href="https://github.com/xlite-dev/LeetCUDA/tree/main/kernels/hgemm/mma" target="_blank" rel="noopener"><code>hgemm/mma/</code></a></h3>
+    <p>打开 <code>hgemm/mma/</code> 里那些名字长得离谱的文件，比如 <code>hgemm_mma_m16n8k16_mma2x4_warp4x4_stages_dsmem_tn_swizzle_nn</code>——现在你可以 5 秒完全解码：</p>
+    <ul>
+      <li><code>m16n8k16</code>：底层调用的就是本章 <b>W7</b> 与端到端代码里拆解的 <code>HMMA16816</code> 指令；</li>
+      <li><code>mma2x4_warp4x4</code>：一个 Block 按 <b><code>2×4 = 8</code> 个 Warp</b>（256 线程）排布，每个 Warp 在寄存器里算 <b><code>4×4</code> 次 <code>m16n8k16</code></b>（即 <code>(4×16) × (4×8) = 64×32</code> 子块），8 个 Warp 拼出整块 <code>(2×64) × (4×32) = <b>128×128</b></code> 输出块！</li>
+      <li><code>stages_dsmem</code>：3–4 级 <code>cp.async</code> 动态共享内存环形缓冲（即上面 4 拍表里的 <code>WAIT(1)</code> 流水）；</li>
+      <li><code>swizzle</code>：结合 Ch02 的 XOR Swizzle 消除 <code>ldmatrix</code> 读共享内存的 Bank Conflict + 结合图 7-2 的 L2 Block Swizzle！</li>
+    </ul>
+  </div>
+
+  <div class="verify">
+    <b>本章验证点：</b>在 SM 8.0+（本地 RTX 4070 / Colab L4 / A100）编译运行 <a href="../labs/ch07_hgemm_tensorcore.cu">labs/ch07_hgemm_tensorcore.cu</a>：
+    <pre><code class="lang-bash">nvcc -O3 -arch=sm_89 --ptxas-options=-v cuda-tutorial/labs/ch07_hgemm_tensorcore.cu -o ch07_hgemm
+./ch07_hgemm</code></pre>
+    预期观察：① <code>v1 (WMMA)</code> 与 <code>v2 (Raw PTX mma.m16n8k16 + ldmatrix + cp.async)</code> 计算结果与 FP32 参考误差均 &lt; <code>1e-2</code>；② 两者 TFLOPS 均突破 CUDA Core 的 29.15 TF 物理上限，验证代码真的跑在了 <b>Tensor Core</b> 硬件上！
+  </div>
+</section>
+
+<!-- ══ 折叠考据抽屉 ══ -->
+<details class="ref-drawer">
+  <summary>展开本章参考资料与依据核查（4 份一手源 · 1 处 [判断]）</summary>
+  <div class="ref-inner">
+    <section class="s-basis" id="s-basis">
+      <ul>
+        <li>[1] <a href="https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#warp-level-matrix-multiply-accumulate-instructions" target="_blank" rel="noopener">NVIDIA PTX ISA · Warp-level Matrix Multiply-Accumulate Instructions</a> —— <code>mma.sync.aligned.m16n8k16</code> 精确 32-Lane 寄存器碎片布局（W7 探针唯一真相源）。</li>
+        <li>[2] <a href="https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#warp-level-matrix-load-instruction-ldmatrix" target="_blank" rel="noopener">NVIDIA PTX ISA · ldmatrix Instruction</a> —— <code>ldmatrix.sync.aligned.m8n8.x4</code> 与 <code>.trans</code> 硬件转置语义。</li>
+        <li>[3] <a href="https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#data-movement-and-conversion-instructions-asynchronous-copy" target="_blank" rel="noopener">NVIDIA PTX ISA · Asynchronous Copy (<code>cp.async</code>)</a> —— <code>cp.async.cg</code>、<code>commit_group</code> 与 <code>wait_group</code> 异步流水线规范。</li>
+        <li>[4] LeetCUDA 源码直达：<a href="https://github.com/xlite-dev/LeetCUDA/blob/main/kernels/hgemm/wmma/hgemm_wmma.cu" target="_blank" rel="noopener"><code>hgemm/wmma/hgemm_wmma.cu</code></a> · <a href="https://github.com/xlite-dev/LeetCUDA/tree/main/kernels/hgemm/mma" target="_blank" rel="noopener"><code>kernels/hgemm/mma/</code></a> · <a href="https://github.com/xlite-dev/LeetCUDA/blob/main/kernels/sgemm/sgemm_wmma_tf32_stage.cu" target="_blank" rel="noopener"><code>sgemm_wmma_tf32_stage.cu</code></a>。</li>
+      </ul>
+      <p class="basis-note">本章有 <b>1</b> 处 <code>[判断]</code>（L2 Block Swizzle 在大尺寸 HGEMM 上典型白捡 8%–15% 吞吐增益区间），已标出。</p>
+    </section>
+  </div>
+</details>
+
+<div class="ch-next">
+  <h2>下一章预告 · Ch08：CuTe Layout 代数从零到 GEMM（与 CuTe DSL）</h2>
+  <p>刚才手写 <code>ldmatrix</code> 的 32-Lane 行地址和 3-Stage 下标是不是已经开始头皮发麻了？下一章我们只专注一件事：用 <b>3Blue1Brown 慢镜头手算</b>彻底拆懂 <b>CuTe</b> 的 <code>(Shape):(Stride)</code>、<code>Swizzle&lt;3,3,3&gt;</code> 二进制位图和 <code>Step&lt;_1, X, _1&gt;</code> 语法，把 300 行手工下标优雅压缩成 30 行声明式代码！</p>
+</div>
+
+</main>
+<script src="../app/toc.js"></script>
+<script src="../app/widgets/w7.js"></script>
+<script src="../app/tutorial.js"></script>
+<script src="../app/code-hl.js"></script>
+</body>
+</html>

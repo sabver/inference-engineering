@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ch09 · Hopper / Blackwell 现代架构与 Stream-K 调度</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../app/tutorial.css">
+</head>
+<body>
+<nav id="site-nav"></nav>
+
+<main class="chapter wrap" data-ch="09">
+
+<header class="ch-head">
+  <p class="ch-kicker">Ch09 · Phase 2 收官 · 现代硬件架构演进与调度机制（SM 8.x → SM 9.0 → SM 10.0）</p>
+  <h1>Hopper / Blackwell 现代架构与 Stream-K 调度</h1>
+  <p class="ch-question">为什么 Ch07 的 <code>cp.async + mma</code> 搬到 H100 上跑不满一半算力？Hopper 的 TMA、WGMMA 与 Warp Specialization 怎么用 1 个线程搬整块 2D 矩阵并互相让渡寄存器？而即使单块跑满 100%，为什么中小矩阵还会撞上 Wave Quantization 尾波墙？</p>
+  <div class="ch-targets">
+    <span class="pill mm">主模型：OSTEP 硬件瓶颈演进 + 调度定量分析</span>
+    <span class="pill lg">架构视野：H100 (SM 9.0) · B200 (SM 10.0)</span>
+    <span class="pill lc">对照文献：Aleksa Gordić Matmul · Colfax CUTLASS</span>
+    <span class="pill">实验：labs/ch09_persistent_streamk.cu</span>
+  </div>
+</header>
+
+<div class="scoreboard">
+  <h3>三代 NVIDIA Tensor Core 编程范式与调度跃迁记分牌</h3>
+  <div class="sb-grid">
+    <div class="sb-cell"><span class="lbl">Ampere / Ada（SM 8.0 / 8.9）</span><b>32 线程齐搬齐算</b> <span class="delta">cp.async + ldmatrix + mma</span></div>
+    <div class="sb-cell"><span class="lbl">Hopper（SM 9.0 · H100）</span><b>单线程 TMA + 128 线程 WGMMA</b> <span class="delta">989 FP16 TF · Warp Spec!</span></div>
+    <div class="sb-cell"><span class="lbl">Blackwell（SM 10.0 · B200）</span><b>单线程 UMMA + 256 KB TMEM</b> <span class="delta">累加器移出通用寄存器!</span></div>
+    <div class="sb-cell"><span class="lbl">尾波调度（60 块 ÷ 46 SM · K=4096）</span><b>常规 65.2% → Stream-K 98.8%</b> <span class="delta">彻底消灭尾波 SM 空转!</span></div>
+  </div>
+</div>
+
+<!-- ══ 01 起点：为什么 SM 8.x 的经典写法在 H100 上开始撞墙？ ══ -->
+<section class="s-scene" id="s-scene" data-eyebrow="01 · 起点：当 Tensor Core 算得太快，线程自己成了拖油瓶">
+  <h2>H100 的新矛盾：Tensor Core 算力涨了 3 倍，发指令的线程却忙不过来了！</h2>
+  <p>在 Ampere / Ada（RTX 4070 / A100）上，我们让一个 Block 里的 256 个线程<strong>既当搬运工又当计算工</strong>：每个线程自己算全局地址、自己判边界 <code>if (r &lt; M)</code>、自己发 <code>cp.async</code>、再齐刷刷调 <code>ldmatrix</code> 塞进寄存器、再调 <code>mma.m16n8k16</code>。</p>
+  <p>可到了 <b>Hopper（H100 · SM 9.0）</b>，FP16 Tensor Core 算力一口气飙到 <b>989 TFLOPS</b>！此时老写法同时暴露出三大瓶颈<sup><a class="fn" href="#s-basis">[1]</a></sup><sup><a class="fn" href="#s-basis">[2]</a></sup>：① 256 个线程花大量指令周期在算 2D 地址与边界判断；② <code>ldmatrix</code> 不断把数据从 SMEM 倒腾到宝贵的通用寄存器里（抢占累加器空间）；③ 搬运和计算挤在同一个 Warp 里，寄存器预算必须平分，谁也吃不饱。</p>
+
+  <div class="crux">
+    <span class="k">核心难题（The Crux）</span>
+    <p>① <b>单块内部（微架构）</b>：Hopper（TMA / WGMMA / Warp Specialization）与 Blackwell（TMEM / <code>tcgen05</code>）如何一步步把“线程手工活”彻底甩给硬件协处理器？② <b>整卡之间（宏调度）</b>：即使你把单块优化到了 100%，遇到中小矩阵 <code>60 Tiles ÷ 46 SM</code> 这种“一多半 SM 闲着喝茶”的尾波量化，<b>Persistent Kernel + Stream-K</b> 怎么把算力重新拉满？</p>
+  </div>
+</section>
+
+<!-- ══ 02 机制：三代架构全景 + Hopper Producer-Consumer 一轮真实握手 ══ -->
+<section class="s-mech" id="s-mech" data-eyebrow="02 · 硬件演进：从 32 线程搬砖到单线程异步发令 + TMEM">
+  <h2>一眼看懂三代架构的同一条进化主线：把手工活收编成硬件引擎</h2>
+  <p>对比三代 GPU 的「怎么搬、怎么算、累加器放哪」三件事，你会发现整个演进极其有逻辑<sup><a class="fn" href="#s-basis">[1]</a></sup><sup><a class="fn" href="#s-basis">[2]</a></sup>：</p>
+
+  <figure class="fig" id="fig-09-1">
+    <svg viewBox="0 0 720 226" role="img" aria-label="NVIDIA 三代 Tensor Core 架构对比：Ampere/Ada SM 8.x 到 Hopper SM 9.0 再到 Blackwell SM 10.0 的搬运与计算范式演进">
+      <rect x="14" y="16" width="222" height="196" rx="8" fill="var(--fig-a)" opacity="0.12" stroke="var(--fig-a)" stroke-width="1.4"/>
+      <text x="125" y="40" text-anchor="middle" font-size="12" fill="var(--fig-a)" font-weight="600">Ampere / Ada（SM 8.0 / 8.9）</text>
+      <text x="125" y="58" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">RTX 4070 · A100（本地主战场）</text>
+      <rect x="26" y="70" width="198" height="36" rx="5" fill="var(--fig-surface)" stroke="var(--fig-line)"/>
+      <text x="125" y="86" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)" font-weight="600">搬运：每线程算址 cp.async</text>
+      <text x="125" y="101" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">32 线程齐发，每次 16 B</text>
+      <rect x="26" y="114" width="198" height="40" rx="5" fill="var(--fig-surface)" stroke="var(--fig-line)"/>
+      <text x="125" y="131" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)" font-weight="600">计算：Warp 级 mma (32 线程)</text>
+      <text x="125" y="147" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">A/B 需先经 ldmatrix 进寄存器</text>
+      <rect x="26" y="162" width="198" height="38" rx="5" fill="var(--fig-surface)" stroke="var(--fig-a)"/>
+      <text x="125" y="179" text-anchor="middle" font-size="10.5" fill="var(--fig-a)" font-weight="600">累加器：占通用寄存器 RMEM</text>
+      <text x="125" y="194" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">所有 Warp 既搬又算</text>
+
+      <rect x="249" y="16" width="222" height="196" rx="8" fill="var(--fig-c)" opacity="0.13" stroke="var(--fig-c)" stroke-width="1.5"/>
+      <text x="360" y="40" text-anchor="middle" font-size="12" fill="var(--fig-c)" font-weight="600">Hopper（SM 9.0）</text>
+      <text x="360" y="58" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">H100 · H200（云端主力）</text>
+      <rect x="261" y="70" width="198" height="36" rx="5" fill="var(--fig-surface)" stroke="var(--fig-line)"/>
+      <text x="360" y="86" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)" font-weight="600">搬运：单线程发硬件 TMA</text>
+      <text x="360" y="101" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">硬件算 2D 地址 + 越界自动补 0!</text>
+      <rect x="261" y="114" width="198" height="40" rx="5" fill="var(--fig-surface)" stroke="var(--fig-line)"/>
+      <text x="360" y="131" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)" font-weight="600">计算：128 线程异步 WGMMA</text>
+      <text x="360" y="147" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">直读 SMEM（免 ldmatrix!）</text>
+      <rect x="261" y="162" width="198" height="38" rx="5" fill="var(--fig-surface)" stroke="var(--fig-c)"/>
+      <text x="360" y="179" text-anchor="middle" font-size="10.5" fill="var(--fig-c)" font-weight="600">Warp Specialization 分工</text>
+      <text x="360" y="194" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">setmaxnreg 动态让渡寄存器!</text>
+
+      <rect x="484" y="16" width="222" height="196" rx="8" fill="var(--fig-good)" opacity="0.13" stroke="var(--fig-good)" stroke-width="1.5"/>
+      <text x="595" y="40" text-anchor="middle" font-size="12" fill="var(--fig-good)" font-weight="600">Blackwell（SM 10.0）</text>
+      <text x="595" y="58" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">B200 · GB200（最新一代）</text>
+      <rect x="496" y="70" width="198" height="36" rx="5" fill="var(--fig-surface)" stroke="var(--fig-line)"/>
+      <text x="595" y="86" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)" font-weight="600">搬运：TMA 多播 + 2-SM(2CTA)</text>
+      <text x="595" y="101" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">双 SM 共享同一条大矩阵指令!</text>
+      <rect x="496" y="114" width="198" height="40" rx="5" fill="var(--fig-surface)" stroke="var(--fig-line)"/>
+      <text x="595" y="131" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)" font-weight="600">计算：单线程发 tcgen05 UMMA</text>
+      <text x="595" y="147" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">1 线程驱动整块 256×256 矩阵!</text>
+      <rect x="496" y="162" width="198" height="38" rx="5" fill="var(--fig-surface)" stroke="var(--fig-good)"/>
+      <text x="595" y="179" text-anchor="middle" font-size="10.5" fill="var(--fig-good)" font-weight="600">256 KB 专用 TMEM + NVFP4</text>
+      <text x="595" y="194" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">累加器彻底迁出通用寄存器!</text>
+    </svg>
+    <figcaption>
+      <b>图 9-1</b> NVIDIA 三代 Tensor Core 架构范式对比（SM 8.x → SM 9.0 → SM 10.0）
+      <span class="fig-read">这张图在说：<b>Blackwell 的 256 KB TMEM（Tensor Memory）</b>解决了算子工程里最顽固的物理死结——一块 <code>128×256</code> FP32 累加器光自己就要 <b>128 KB</b>，在 Hopper 上直接吃掉半个 SM 的通用寄存器堆；Blackwell 专门焊了一块 256 KB 独立片上 TMEM 放累加器，把通用寄存器彻底解放出来！</span>
+    </figcaption>
+  </figure>
+
+  <h3 style="font-size:1.15rem;margin:1.7rem 0 .6rem">慢镜头拆解：Hopper Warp Specialization 一轮真实握手怎么跑？</h3>
+  <p>光听「Producer / Consumer 分工 + <code>mbarrier</code> + <code>setmaxnreg</code>」很容易云里雾里。把它写成下面 <b>35 行完整握手骨架</b>，你立刻能看透 <a class="concept" href="F-concepts.html#c-hopper-blackwell">Hopper</a> HGEMM（Aleksa Gordić 追平 cuBLAS 的终极内核<sup><a class="fn" href="#s-basis">[1]</a></sup>）到底是怎么运转的：</p>
+
+  <div class="code-file">Hopper Warp Specialization 正确握手骨架（3 个 WG = 384 线程：带单 Warp 选举、mbarrier 奇偶相位与 wgmma fence/commit）</div>
+  <pre><code class="lang-cuda">// 3 个 Warp Group（每组 4 Warp = 128 线程）：WG0 专职 TMA 搬运，WG1 &amp; WG2 各算半块输出（64×BN）
+int wg_id      = threadIdx.x / 128;          // 0 = Producer, 1..2 = Consumers
+int warp_in_wg = (threadIdx.x % 128) &gt;&gt; 5;   // 组内 Warp 号 0..3（注意 elect_one_sync 是 per-Warp！）
+
+if (wg_id == 0) {
+<span class="code-add">    // ── Producer（搬运工）：全 WG0 128 线程一起归还多余寄存器 ──</span>
+<span class="code-add">    warpgroup_reg_dealloc&lt;40&gt;(); // setmaxnreg.dec：让渡给计算组！</span>
+    if (warp_in_wg == 0 &amp;&amp; elect_one_sync()) { // 关键！先限定单个 Warp，否则 4 个 Warp 会连发 4 遍 TMA！
+        int empty_phase = 1; // 关键！初始相位设 1（mbarrier 初始相位为 0），使首轮 STAGES 槽直接通过不死锁！
+        for (int k = 0; k &lt; K_tiles; ++k) {
+            int slot = k % STAGES;
+            mbarrier_wait_parity(empty_bar[slot], empty_phase); // ① 首轮立即通过，绕环后等旧槽算完
+            mbarrier_arrive_and_expect_tx(full_bar[slot], TILE_BYTES); // 到达计数 + 宣告预期 TMA 字节数（防死锁!）
+            // TMA 2D 坐标为元素坐标 (列/快变维, 行/慢变维)，此处对应 TN 布局（A 行主序、B 列主序，K 均为快变维）
+            tma_load_2d(sA[slot], tensorMapA, k * BK, by * BM, full_bar[slot]);
+            tma_load_2d(sB[slot], tensorMapB, k * BK, bx * BN, full_bar[slot]);
+            if (slot == STAGES - 1) empty_phase ^= 1;           // 每绕完一圈翻转奇偶相位！
+        }
+    }
+} else {
+<span class="code-add">    // ── Consumer（算力工 WG1 &amp; WG2）：接过搬运工让出来的宝贵寄存器！──</span>
+<span class="code-add">    warpgroup_reg_alloc&lt;232&gt;();  // setmaxnreg.inc：每人独占 232 寄存器装下超大 FP32 累加器!</span>
+    int c_wg = wg_id - 1;        // 0 或 1：分别负责 sA 上半 64 行与下半 64 行
+    int full_phase = 0;          // Consumer 首轮等 phase=0 翻转（即首轮 TMA 到达）
+    for (int k = 0; k &lt; K_tiles; ++k) {
+        int slot = k % STAGES;
+        mbarrier_wait_parity(full_bar[slot], full_phase);       // ② 硬件通知 TMA 搬完！零轮询立刻开算
+        wgmma_fence();                                          // ③ 确保共享内存/寄存器对异步 WGMMA 可见
+        wgmma_mma_async(rC, sA_wg(sA[slot], c_wg), sB[slot]);   // ④ 128 线程直读各自那半块 sA（免 ldmatrix!）
+        wgmma_commit_group();                                   // ⑤ 必须 commit 后 wait_group 才会等待它！
+        wgmma_wait_group&lt;0&gt;();
+        mbarrier_arrive(empty_bar[slot]);                       // ⑥ 通知搬运工：槽 slot 已算完，可以覆写！
+        if (slot == STAGES - 1) full_phase ^= 1;
+    }
+}</code></pre>
+
+  <details class="self-check">
+    <summary>30 秒自测：为什么 Hopper 要用 setmaxnreg.dec 把搬运组的寄存器压缩到 40 个？</summary>
+    <div class="sc-body">
+      <p>每个 SM 的物理寄存器堆总额固定为 <b>65,536 个（256 KB）</b>，分给 4 个子分区（每区 16,384）。384 个线程 = 12 个 Warp（每子分区 3 个 Warp），按 256 regs/warp（8 regs/线程）分配粒度平均分，每人上限只有 <b><code>floor(16384 / (3×256)) × 8 = 168</code> 个寄存器</b>——装不下超大输出块的 FP32 累加器！</p>
+      <p>而搬运组只靠 1 个线程发 TMA，连 40 个寄存器都用不完！用 <code>setmaxnreg</code> 主动交出多余寄存器，正好让 256 个计算线程每人分到 <b>232 个寄存器</b>（<code>128×40 + 256×232 = 64,512 ≤ 65,536</code>），零溢出装下巨型 Tile！</p>
+    </div>
+  </details>
+
+  <aside class="decision">
+    <h3>Hopper 实战必知的三块关键硬件拼图（看懂 CUTLASS 3.x / FlashAttention-3 的最后一公里）</h3>
+    <ul>
+      <li><b>① Thread Block Cluster + DSMEM + TMA Multicast</b>：Hopper 允许把相邻 2/4/8 个 CTA 编成 <b>Cluster</b>，彼此可直接读写对方 SM 上的共享内存（Distributed Shared Memory, DSMEM）。更惊艳的是 <b>TMA Multicast</b>：例如 2×2 Cluster 里 2 个同列 CTA 都需要同一块 <code>B</code>，硬件只需从 HBM 读 1 次，直接在片上多播进多个 SM 的共享内存，把 HBM 带宽压力再砍 2×！</li>
+      <li><b>② WGMMA <code>m64nNk16</code> 与 <code>SS</code> / <code>RS</code> 两种模式</b>：一条 WGMMA 形状为 <code>M=64, K=16, N=8..256</code>（128 线程协同）。当 <i>A, B</i> 都从共享内存读时称 <b><code>SS</code>（SMEM×SMEM）模式</b>（典型 GEMM）；当 <i>A</i> 直接留在寄存器、<i>B</i> 读共享内存时称 <b><code>RS</code>（Register×SMEM）模式</b>——这正是 Ch10 <b>FlashAttention-3</b> 算完 <code>P = exp(S)</code> 后直接留在寄存器乘 <code>V</code> 的绝招！</li>
+      <li><b>③ 编译架构标志为何必须带后缀 <code>a</code>（<code>-arch=sm_90a</code> 而非 <code>sm_90</code>）？</b>因为 TMA、WGMMA、<code>setmaxnreg</code> 属于 Hopper 架构专属特性（不承诺跨代二进制前向兼容），只有加了 <code>a</code>（architecture-specific）的 <code>sm_90a</code>（以及 Blackwell 的 <code>sm_100a</code>），<code>ptxas</code> 才允许发射这些指令！</li>
+    </ul>
+  </aside>
+</section>
+
+<!-- ══ 03 宏调度机制：Wave Quantization 与 Persistent + Stream-K（含 W12 模拟器） ══ -->
+<section class="s-quant" id="s-quant" data-eyebrow="03 · 整卡宏调度：Wave Quantization 与 Stream-K">
+  <h2>单块跑满 100%，整卡却只剩 65%？亲手用 W12 看穿 Wave Quantization</h2>
+  <p>就算你的单个 Block 已经用 CuTe 或 Hopper WGMMA 优化到了物理极限，只要矩阵输出块总数<strong>不是 SM 数量的整数倍</strong>，整张显卡在最后一波就会陷入严重的<b>波次量化（Wave Quantization / Tail Effect）</b><sup><a class="fn" href="#s-basis">[3]</a></sup>。</p>
+  <p>具体算一笔账：本地 <b>RTX 4070 有 46 个 SM</b>（每 SM 驻留 1 块 128×128 Tile）。当大模型推理遇到中小 Batch（如 <i>M</i> = 512, <i>N</i> = 1920）时，总共切出 <code>4 × 15 = <b>60 个</b></code>输出块：第 1 波 46 个 SM 全部拉满；第 2 波只剩 <b>14 块</b>，整整 <b>32 个 SM 闲着喝茶</b>！两波耗时全算下来，平均利用率掉到 <code>60 / (2 × 46) = <b>65.2%</b></code>！</p>
+
+  <div data-widget="W12"></div>
+
+  <p><b>Persistent Kernel + Stream-K</b> 怎么治好这个病<sup><a class="fn" href="#s-basis">[3]</a></sup>？思路极其直白：</p>
+  <ol>
+    <li><b>Persistent Kernel（常驻内核）+ 软件 L2 Swizzle</b>：不管矩阵有多少个输出块，全卡只启动恰好 <b><code>num_SM</code> 个（如 46 个）长寿 Block</b>，用 <code>while</code> 循环通过任务编号 <code>tile_id</code> 自行换算成按 <code>GROUP_M</code> 竖条重排的 <code>(by, bx)</code>（软件版 L2 Swizzle！），既省掉反复创建销毁 Block 的开销，又能精准控制 L2 缓存复用；</li>
+    <li><b>Split-K vs Stream-K</b>：传统的 <b>Split-K</b> 把<b>每一块</b>输出都粗暴拆成固定 <i>S</i> 份，不仅在 <i>S</i> 很大时引入 <i>S×</i> 全局归约写回，仍可能整除不尽留下尾波；而 <b>Stream-K</b> 把全矩阵全部 <code>total_tiles × (K / BK)</code> 份基础 K-步工作排成一条连续工作流均匀切给 <code>num_SM</code> 个常驻 SM（例如 <code>60 × 128 = 7,680</code> 步分给 46 个 SM，每 SM 均匀领 <b>166–167 步</b>！）——所有 SM 几乎同一周期收工，且全矩阵最多只有 <code>num_SM</code> 个跨 SM 边界 Tile 需要做一次轻量的部分和累加（Fixup）！</li>
+  </ol>
+
+  <details class="self-check">
+    <summary>30 秒手算自测：H100 (132 SM) 算 M=1024, N=2560（Tile=128×128，每 SM 1 块），常规调度尾波浪费多少 SM？</summary>
+    <div class="sc-body">
+      <p>总输出块数 = <code>(1024/128) × (2560/128) = 8 × 20 = <b>160 块</b></code>。</p>
+      <p>第 1 波吃满 132 块，第 2 波只剩 <code>160 - 132 = <b>28 块</b></code> → 高达 <b>104 个 SM 空转</b>！常规调度利用率仅 <code>160 / (2 × 132) = <b>60.6%</b></code>。去上面的 W12 选 H100 + 1024×2560 立刻验证！</p>
+    </div>
+  </details>
+</section>
+
+<!-- ══ 04 权衡与失效边界 ══ -->
+<section class="s-limits" id="s-limits" data-eyebrow="04 · 硬件代际硬红线与 Stream-K 适用边界">
+  <h2>前沿架构与调度的三条工程边界</h2>
+  <ul>
+    <li><b>边界 1 · SM 代际硬红线（本地 RTX 4070 不能跑 SM 9.0 / 10.0 代码！）</b>：RTX 4070（Ada Lovelace SM 8.9）没有硬件 TMA、没有 WGMMA、没有 TMEM。编译时若强加 <code>-arch=sm_90a</code> 或 <code>-arch=sm_100a</code>，在本地运行会立刻报 <code>invalid device function</code>。学习路线应为：<strong>本地 4070 练穿 SM 8.x，把 Hopper/Blackwell 架构作为读懂现代库（CUTLASS 3.x / FlashAttention-3 / DeepGEMM）和云端 H100 调优的地图</strong>。</li>
+    <li><b>边界 2 · 大尺寸多波次矩阵不要盲目上 Stream-K</b>：打开 W12 把 <i>M, N</i> 拉到 <code>4096 × 4096</code>（1,024 块），常规调度已经跑到 96%+ 利用率——此时强上 Stream-K 引入的跨 SM 局部累加 Fixup 和全局锁开销反而会倒亏性能，直接用普通 Persistent Tile-Scheduled GEMM 更稳更快 <span class="mk mk-judge">[判断]</span>。</li>
+    <li><b>边界 3 · TMA 的 16 字节对齐约束</b>：TMA 描述符要求全局显存起始地址与行步幅满足 16 字节对齐；遇到不规则非对齐张量（如奇数维度切片）时仍需退回常规线程级拷贝或先做 Padding。</li>
+  </ul>
+</section>
+
+<!-- ══ 05 实战：对照 Aleksa Gordić & Colfax Research + 本地排波验证 ══ -->
+<section class="s-lab" id="s-lab">
+  <h2>进阶导读与本地排波量化实验</h2>
+  <div class="lab-meta">
+    <span class="plat">精读：Aleksa Gordić H100 Matmul &amp; Colfax CUTLASS</span>
+    <span class="plat">本地实跑实验：labs/ch09_persistent_streamk.cu</span>
+    <span>预估耗时：45 分钟</span>
+  </div>
+
+  <div class="track lg-track">
+    <h3>工业界神文伴读路线（现在读这两篇你会发现全都能看懂！）</h3>
+    <ol>
+      <li><b>Aleksa Gordić · <a href="https://www.aleksagordic.com/blog/matmul" target="_blank" rel="noopener">Anatomy of High Performance Matmul Kernels</a></b><sup><a class="fn" href="#s-basis">[1]</a></sup>：看作者如何从普通 H100 Kernel 一阶阶加上 TMA → WGMMA → Warp Specialization（<code>setmaxnreg</code>）→ Persistent + L2 Swizzle，最终在 H100 上打平甚至反超 cuBLAS！</li>
+      <li><b>Colfax Research · <a href="https://research.colfax-intl.com/cutlass-tutorial-persistent-kernels-and-stream-k/" target="_blank" rel="noopener">Persistent Kernels and Stream-K</a></b><sup><a class="fn" href="#s-basis">[3]</a></sup>：把本章的 W12 排波直觉与真实的 CUTLASS 3.x Stream-K Scheduler 对照，看懂 Fixup 阶段如何避免锁竞争。</li>
+    </ol>
+  </div>
+
+  <div class="track lc-track">
+    <h3>衔接到下一章 FlashAttention-3</h3>
+    <p>记住本章刚拆解的 <b>Hopper Producer–Consumer 握手循环</b>——下一章 Ch10（FlashAttention）的终极形态 <b>FlashAttention-3</b>，正是把同一套 TMA + WGMMA + Warp Specialization 搬进了注意力计算，让一组 Consumer 算 <code>WGMMA</code> 时另一组在慢速 SFU 单元上算 <code>exp2</code>！</p>
+  </div>
+
+  <div class="verify">
+    <b>本章验证点（独立实验 · 可直接在本地 RTX 4070 / A100 / H100 实跑真机 Persistent + Stream-K 内核！）：</b>编译运行 <a href="../labs/ch09_persistent_streamk.cu">labs/ch09_persistent_streamk.cu</a>，完成两项实测：① 打印与本章 W12 公式 100% 一致的 <b>Wave Quantization vs Stream-K 排波利用率表</b>；② 通过 <code>cudaOccupancyMaxActiveBlocksPerMultiprocessor</code> 自动按当前显卡的满波 CTA 数以简化 <code>32×32</code> Tile 等比例构造 <b>1.25× 满波（真实 2-Wave 尾波，如 RTX 4070 上约 60 块）</b>矩阵，真机对比普通 Data-Parallel GEMM 与带 <code>GROUP_M</code> 软件 L2 Swizzle 的 <b>Persistent Stream-K GEMM</b> 的正确性与耗时加速！
+    <pre><code class="lang-bash">nvcc -O3 -arch=sm_89 cuda-tutorial/labs/ch09_persistent_streamk.cu -o ch09_streamk
+./ch09_streamk</code></pre>
+  </div>
+</section>
+
+<!-- ══ 折叠考据抽屉 ══ -->
+<details class="ref-drawer">
+  <summary>展开本章参考资料与依据核查（4 份一手源 · 1 处 [判断]）</summary>
+  <div class="ref-inner">
+    <section class="s-basis" id="s-basis">
+      <ul>
+        <li>[1] Aleksa Gordić：<a href="https://www.aleksagordic.com/blog/matmul" target="_blank" rel="noopener">Inside NVIDIA GPUs: Anatomy of High Performance Matmul Kernels</a> —— H100 TMA / WGMMA / Warp Specialization 追平 cuBLAS 完整实录。</li>
+        <li>[2] Colfax Research：<a href="https://research.colfax-intl.com/cutlass-tutorial-fast-matrix-multiplication-with-wgmma-on-nvidia-hopper-gpus/" target="_blank" rel="noopener">CUTLASS Tutorial: Fast Matrix Multiplication with WGMMA on Hopper</a>。</li>
+        <li>[3] Colfax Research：<a href="https://research.colfax-intl.com/cutlass-tutorial-persistent-kernels-and-stream-k/" target="_blank" rel="noopener">CUTLASS Tutorial: Persistent Kernels and Stream-K</a> —— Wave Quantization 与跨 SM 均衡调度分析。</li>
+        <li>[4] NVIDIA PTX ISA：<a href="https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#tensorcore-5th-generation-family-instructions" target="_blank" rel="noopener">TensorCore 5th Generation (<code>tcgen05</code> / TMEM)</a> · <a href="../../books/free/NVIDIA-CUDA-C-Programming-Guide.pdf">本地《NVIDIA CUDA C++ Programming Guide》</a>（Thread Block Clusters 与 Asynchronous Barrier）。</li>
+      </ul>
+      <p class="basis-note">本章有 <b>1</b> 处 <code>[判断]</code>（大尺寸多波次矩阵下 Stream-K Fixup 开销反超普通 Persistent 调度的选型边界），已标出。</p>
+    </section>
+  </div>
+</details>
+
+<div class="ch-next">
+  <h2>Phase 2 收官 · 下一章：Ch10 从 Softmax Attention 到手写 FlashAttention</h2>
+  <p>恭喜打通整个 <b>Phase 2（Ch06–Ch09：SGEMM → Tensor Core → CuTe → Hopper/Blackwell &amp; Stream-K）</b>！下一章进入 <b>Phase 3</b>，把 Ch05 的 Online Softmax 与 Phase 2 的分块矩阵乘熔进同一个片上循环，彻底攻克 LeetGPU Hard 级 <b>Multi-Head Attention</b> 与 LeetCUDA <code>kernels/flash-attn/</code>！</p>
+</div>
+
+</main>
+<script src="../app/toc.js"></script>
+<script src="../app/widgets/w12.js"></script>
+<script src="../app/tutorial.js"></script>
+<script src="../app/code-hl.js"></script>
+</body>
+</html>

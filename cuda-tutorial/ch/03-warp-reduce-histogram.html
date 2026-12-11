@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ch03 · Warp 原语、归约与直方图</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<link rel="stylesheet" href="../app/tutorial.css">
+</head>
+<body>
+<nav id="site-nav"></nav>
+
+<main class="chapter wrap" data-ch="03">
+
+<header class="ch-head">
+  <p class="ch-kicker">Ch03 · Phase 1 · 通关 LeetGPU Reduction / Dot / Histogram 与 LeetCUDA reduction/ · sgemv/</p>
+  <h1>Warp 原语、归约（Reduction）与直方图</h1>
+  <p class="ch-question">1,600 万个数求和，为什么一句 <code>atomicAdd</code> 能把价值几千块的显卡跑成单核 CPU？又为什么把 Shared Memory 归约换成 5 行 Warp Shuffle 指令，带宽就能直冲 90% 硬件峰值？</p>
+  <div class="ch-targets">
+    <span class="pill mm">主模型：OSTEP 试错破案</span>
+    <span class="pill lg">LeetGPU：Reduction · Dot · Histogram · MSE</span>
+    <span class="pill lc">LeetCUDA：kernels/reduction/ · kernels/sgemv/</span>
+    <span class="pill">实验：labs/ch03_reduce_hist.cu</span>
+  </div>
+</header>
+
+<div class="scoreboard">
+  <h3>本章破案记分牌 · 16M FP32 求和（RTX 4070 · 理论读带宽 504 GB/s）</h3>
+  <div class="sb-grid">
+    <div class="sb-cell"><span class="lbl">v0 · 全员全局 atomicAdd</span><b>~18 GB/s（3.5% 峰值）</b> <span class="bad">16M 线程挤同一扇门!</span></div>
+    <div class="sb-cell"><span class="lbl">v1 · 朴素 SMEM 树归约</span><b>~160 GB/s（32% 峰值）</b> <span class="bad">发散 + 取模 + 9 次同步</span></div>
+    <div class="sb-cell"><span class="lbl">v2 · FLOAT4 + Warp Shuffle</span><b>~440 GB/s（87% 峰值）</b> <span class="delta">↑ 24×，逼近纯读极限!</span></div>
+    <div class="sb-cell"><span class="lbl">全白图 Histogram 私有化</span><b>SMEM 小账本 → 末尾 1 趟汇总</b> <span class="delta">热点崩溃彻底消失</span></div>
+  </div>
+</div>
+
+<!-- ══ 01 场景与撞墙（OSTEP 案发现场） ══ -->
+<section class="s-scene" id="s-scene">
+  <h2>案发现场：为什么把「逐元素」换成「多对一汇总」，GPU 立刻卡死？</h2>
+  <p>在 Ch01 的 <code>Vector Addition</code> 里，1,600 万个线程各写各的 <code>C[i]</code>，互不干涉。但一旦进入 LeetGPU 的 Medium 题库（<b>Reduction、Dot Product、Histogramming、MSE Loss</b>），几百万个线程必须把结果<strong>汇聚到同一个（或极少数几个）输出地址</strong>。</p>
+  <p>初学者最直觉的两份代码，每一份都会撞上一堵全新的硬件墙：</p>
+
+  <div class="code-file">案发现场 v0a（全局原子堵死）与 v0b（Mark Harris Kernel 1 朴素 SMEM 树：分支发散 + 取模 + 9 次同步）</div>
+  <pre><code class="lang-cuda">// 案发现场 v0a：1600 万个线程同时对全局显存 *out 喊 atomicAdd → 串行排队，仅 ~18 GB/s！
+__global__ void reduce_atomic_v0(const float* x, float* out, int N) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx &lt; N) atomicAdd(out, x[idx]);
+}
+
+// 案发现场 v0b（Mark Harris Kernel 1）：搬进 Shared Memory 做折半树，连踩 3 颗性能雷！
+__global__ void reduce_smem_naive_v1(const float* x, float* out, int N) {
+    __shared__ float sdata[256];
+    int tid = threadIdx.x, idx = blockIdx.x * blockDim.x + tid;
+    sdata[tid] = (idx &lt; N) ? x[idx] : 0.0f;
+    __syncthreads();
+    for (int s = 1; s &lt; blockDim.x; s *= 2) {
+        if (tid % (2 * s) == 0) {            // 雷 1：昂贵取模 + 同 Warp 内严重奇偶分支发散！
+            sdata[tid] += sdata[tid + s];    // （注：此写法同 Warp 线程 tid 连续，0 Bank 冲突）
+        }
+        __syncthreads();                     // 雷 2：加上初始载入共 9 次 __syncthreads()，且末尾 ≤32 线程仍在全块同步！
+    }
+    if (tid == 0) atomicAdd(out, sdata[0]);  // 雷 3：每 256 元素发 1 次原子加，16M 仍有 65,536 次全局原子！
+}</code></pre>
+
+  <div class="crux">
+    <span class="k">核心难题（The Crux）</span>
+    <p>多对一归约的本质矛盾是<strong>并发与争用的冲突</strong>：直接写全局地址会触发灾难性原子排队；退回 Shared Memory 又会遭遇分支发散、Bank Conflict 和频繁 <code>__syncthreads()</code>。怎样把 99.99% 的加法消化在<strong>寄存器内部</strong>，且在直方图这种热点场景下彻底消灭全局原子争用？</p>
+  </div>
+</section>
+
+<!-- ══ 02 硬件与机制（拆穿三颗雷 + Warp Shuffle） ══ -->
+<section class="s-mech" id="s-mech">
+  <h2>三级减速器：寄存器先吃满 → Warp Shuffle 零同步归约 → Block 级极简汇总</h2>
+  <p>拆掉 v0b 的三颗雷，不需要花哨的技巧，只需要把归约按硬件物理层级拆成三段<sup><a class="fn" href="#s-basis">[1]</a></sup><sup><a class="fn" href="#s-basis">[2]</a></sup>：</p>
+  <ol>
+    <li><b>第一级 · 线程寄存器（Grid-Stride + <code>FLOAT4</code>）</b>：如果总共有 1,600 万个数，别启动 1,600 万个线程每个只加 1 次！只启动 <code>512 × 256 = 131,072</code> 个线程（与本章 Lab 一致），每个线程先在自己的<strong>局部寄存器 <code>sum</code></strong> 里用 <code>FLOAT4</code> 猛吃 128 个数（32 次向量加载）——这一步 0 同步、0 共享内存、0 原子操作，直接把 1,600 万个数瞬间压成 13.1 万个局部和！</li>
+    <li><b>第二级 · Warp 内部（<a class="concept" href="F-concepts.html#c-warp-shuffle"><code>__shfl_down_sync</code></a> 寄存器直传）</b>：同一 Warp 的 32 个线程不用绕道 Shared Memory 写纸条，硬件专门提供了 <b>Warp Shuffle</b> 交叉开关，允许线程直接读取队友寄存器里的数<sup><a class="fn" href="#s-basis">[1]</a></sup>。仅 <b>5 条指令</b>（<code>offset = 16 → 8 → 4 → 2 → 1</code>），无需任何 <code>__syncthreads()</code>，32 个数汇聚到 Lane 0！</li>
+    <li><b>第三级 · Block 汇总 + 全局收尾</b>：一个 256 线程的 Block 只有 <code>256 / 32 = <b>8 个 Warp</b></code>！每个 Warp 的 Lane 0 把局部和写进仅 <b>8 个 float（32 字节！）</b>的 <code>__shared__ float smem[8]</code>，<code>__syncthreads()</code> 仅 1 次，然后让 <b>Warp 0 的前 8 条车道（<code>lane = 0..7</code>）</b>各自捞出 1 个 Warp 的总和（其余 <code>lane = 8..31</code> 填 <code>0.0f</code>），再做最后一次 5 步 Shuffle，整个 Block 只发 <b>1 次</b> <code>atomicAdd</code>（全卡仅 512 次）！</li>
+  </ol>
+  <p style="font-size:.9rem;color:var(--muted)"><b>硬件纠偏 · Bank Conflict 从哪来？</b>上面 v0b（Mark Harris Kernel 1）本身<strong>没有 Bank Conflict</strong>——同一 Warp 的 32 个线程 <code>tid</code> 连续，任何子集读 <code>sdata[tid]</code> 的 Bank 号两两互异，且<strong>不同 Warp 之间绝不会产生共享内存 Bank Conflict</strong>！只有当你按直觉把 Kernel 1 改写成 Kernel 2（<code>int index = 2 * s * tid; if (index &lt; blockDim.x) sdata[index] += sdata[index + s];</code>）来消除分支发散时，才会在 <b>Warp 0 内部</b>让 <code>tid = 0</code> 与 <code>tid = 16</code>（当 <code>s = 1</code> 时读 <code>sdata[0]</code> 与 <code>sdata[32]</code>）同撞 Bank 0，触发 2/4/8-way 冲突（在 <code>blockDim.x = 256</code> 时 <code>sdata[256]</code> 仅有 8 个槽落 Bank 0，最大为 8-way；到 512 线程块才达到 16-way）！现代写法直接跳到 Warp Shuffle，一举绕开这两种弯路。另注：下面代码中 <code>tid &amp; 31</code> 等价于 <code>tid % 32</code>，<code>tid &gt;&gt; 5</code> 等价于 <code>tid / 32</code>。</p>
+
+  <figure class="fig" id="fig-03-1">
+    <svg viewBox="0 0 720 226" role="img" aria-label="对比朴素 SMEM 交错寻址树与现代三级 Warp Shuffle 归约流程">
+      <!-- 左：朴素交错 -->
+      <rect x="16" y="16" width="214" height="192" rx="9" fill="var(--fig-bad)" opacity="0.09" stroke="var(--fig-bad)" stroke-width="1.4"/>
+      <text x="123" y="40" text-anchor="middle" font-size="12" fill="var(--fig-bad)" font-weight="600">v1 朴素 SMEM 交错树</text>
+      <text x="123" y="64" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">步 1：T0, T2, T4, T6 干活</text>
+      <text x="123" y="84" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">步 2：T0, T4 干活</text>
+      <text x="123" y="104" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">步 3：T0 干活</text>
+      <text x="123" y="136" text-anchor="middle" font-size="10.5" fill="var(--fig-bad)">✕ 同 Warp 内奇偶发散</text>
+      <text x="123" y="156" text-anchor="middle" font-size="10.5" fill="var(--fig-bad)">✕ 昂贵 % 取模 + 线程闲置</text>
+      <text x="123" y="176" text-anchor="middle" font-size="10.5" fill="var(--fig-bad)">✕ 9 次 __syncthreads()</text>
+
+      <!-- 中：三级流水 -->
+      <rect x="246" y="16" width="458" height="192" rx="9" fill="var(--fig-good)" opacity="0.08" stroke="var(--fig-good)" stroke-width="1.5"/>
+      <text x="475" y="40" text-anchor="middle" font-size="12" fill="var(--fig-good)" font-weight="600">v2 现代工业标准：三级减速器（仅需 1 次同步 + 32 字节 SMEM!）</text>
+
+      <rect x="262" y="56" width="128" height="84" rx="6" fill="var(--fig-a)" opacity="0.18" stroke="var(--fig-a)"/>
+      <text x="326" y="78" text-anchor="middle" font-size="11" fill="var(--fig-a)" font-weight="600">① 线程寄存器</text>
+      <text x="326" y="99" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">FLOAT4 网格步长</text>
+      <text x="326" y="119" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">16M → 131K</text>
+
+      <line x1="394" y1="98" x2="410" y2="98" stroke="var(--fig-a)" stroke-width="1.8"/>
+
+      <rect x="414" y="56" width="132" height="84" rx="6" fill="var(--fig-c)" opacity="0.18" stroke="var(--fig-c)"/>
+      <text x="480" y="78" text-anchor="middle" font-size="11" fill="var(--fig-c)" font-weight="600">② Warp Shuffle</text>
+      <text x="480" y="99" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">5 步寄存器直传</text>
+      <text x="480" y="119" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">0 同步 · 缩 32×</text>
+
+      <line x1="550" y1="98" x2="566" y2="98" stroke="var(--fig-a)" stroke-width="1.8"/>
+
+      <rect x="570" y="56" width="120" height="84" rx="6" fill="var(--fig-good)" opacity="0.22" stroke="var(--fig-good)"/>
+      <text x="630" y="78" text-anchor="middle" font-size="11" fill="var(--fig-good)" font-weight="600">③ 块汇总收尾</text>
+      <text x="630" y="99" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">smem[8] + Warp0</text>
+      <text x="630" y="119" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">每块 1 次原子加</text>
+
+      <text x="475" y="170" text-anchor="middle" font-size="11" fill="var(--fig-ink)">总全局 atomicAdd 次数：从 16,777,216 次骤降至 512 次（↓ 32,768×!）</text>
+      <text x="475" y="192" text-anchor="middle" font-size="10.5" fill="var(--fig-good)">全程零发散、零共享内存 Bank Conflict，仅需 1 次同步</text>
+    </svg>
+    <figcaption>
+      <b>图 3-1</b> 从朴素 Shared Memory 交错树到现代三级 Warp Shuffle 归约
+      <span class="fig-read">这张图在说：好的 GPU 归约把绝大部分工作压在寄存器和 Warp 内部，Shared Memory 只沦为各 Warp 汇报结果的 32 字节邮箱。</span>
+    </figcaption>
+  </figure>
+
+  <p>下面亲手步进操作 <b>W4 模拟器</b>，对比 <code>__shfl_down_sync</code>（汇聚到 Lane 0，适合 Reduction/Dot/SGEMV）与 <code>__shfl_xor_sync</code>（蝴蝶交换、全员同时拿到总和，Ch05 Softmax/RMSNorm 的灵魂原语）：</p>
+
+  <div data-widget="W4"></div>
+</section>
+
+<!-- ══ 03 逐阶演进与定量 ══ -->
+<section class="s-quant" id="s-quant">
+  <h2>演进 1：40 行工业级 <code>FLOAT4 + Warp Shuffle</code> 归约模板</h2>
+  <p>先把归约的理论带宽天花板算清楚：16M FP32 求和只需<strong>读 1 遍</strong>输入（67.1 MB），写回只有 4 字节！在 RTX 4070（504 GB/s）上理论极限耗时是：</p>
+  <div class="calc">
+    总搬运量 = 16,777,216 × 4 B = <b>67.11 MB</b> → 理论最快下限 = 67.11 MB ÷ 504 GB/s ≈ <b>0.133 ms</b> <span class="mk mk-calc">[算]</span><br>
+    只要你能把实测压到 <b>0.15–0.16 ms（420–450 GB/s）</b>，就几乎触碰到物理总线天花板了！
+  </div>
+
+  <p>下面这段代码直接就是 <b>LeetGPU Reduction / Dot Product</b> 的冲榜模板，也是 <b>LeetCUDA <code>kernels/reduction/</code></b> 的核心写法（绿色高亮为三级减速器的关键代码）：</p>
+
+  <div class="code-file">工业级 Block Reduction（FLOAT4 + Warp Shuffle + 仅 1 次 __syncthreads）</div>
+  <pre><code class="lang-cuda"><span class="code-add">__device__ __forceinline__ float warp_reduce_sum(float val) {</span>
+<span class="code-add">    #pragma unroll</span>
+<span class="code-add">    for (int offset = 16; offset &gt; 0; offset &gt;&gt;= 1) {</span>
+<span class="code-add">        val += __shfl_down_sync(0xffffffff, val, offset);</span>
+<span class="code-add">    }</span>
+<span class="code-add">    return val; // Lane 0 持有整束 32 线程之和</span>
+<span class="code-add">}</span>
+
+template&lt;int BLOCK = 256&gt;
+__global__ void reduce_sum_f32x4(const float* __restrict__ x,
+                                 float* __restrict__ out, int N) {
+    int tid = threadIdx.x;
+    int gid = blockIdx.x * BLOCK + tid;
+    int stride = gridDim.x * BLOCK;
+
+    // ① 第一级：线程寄存器内 Grid-Stride + FLOAT4 累加
+    float sum = 0.0f;
+    int vec_n = N / 4;
+    for (int i = gid; i &lt; vec_n; i += stride) {
+        float4 v = reinterpret_cast&lt;const float4*&gt;(x)[i];
+        sum += (v.x + v.y) + (v.z + v.w);
+    }
+    int tail = vec_n * 4 + gid;
+    if (tail &lt; N) sum += x[tail];
+
+<span class="code-add">    // ② 第二级：每个 Warp 内 5 步寄存器直传（无 SMEM、无同步！）</span>
+<span class="code-add">    sum = warp_reduce_sum(sum);</span>
+
+<span class="code-add">    // ③ 第三级：仅 8 个 Warp 的 Lane 0 交小纸条进 32B 共享内存</span>
+<span class="code-add">    __shared__ float warp_sums[BLOCK / 32];</span>
+<span class="code-add">    int lane = tid &amp; 31;</span>
+<span class="code-add">    int wid  = tid &gt;&gt; 5;</span>
+<span class="code-add">    if (lane == 0) warp_sums[wid] = sum;</span>
+<span class="code-add">    __syncthreads();</span>
+
+    if (wid == 0) {
+        sum = (lane &lt; BLOCK / 32) ? warp_sums[lane] : 0.0f;
+        sum = warp_reduce_sum(sum);
+        if (lane == 0) atomicAdd(out, sum); // 整个 Block 仅发 1 次全局原子！
+    }
+}</code></pre>
+
+  <details class="self-check">
+    <summary>30 秒自测：如果一个数组只有 N = 20 个元素（小于 1 个 Warp 的 32 线程），为什么不能写 if (gid &gt;= N) return; 再去调 warp_reduce_sum？</summary>
+    <div class="sc-body">
+      <p>因为 <code>__shfl_down_sync(0xffffffff, val, offset)</code> 中的掩码 <code>0xffffffff</code> 向硬件承诺：<strong>全部 32 条车道都会活着执行这条指令</strong>！</p>
+      <p>如果 <code>lane 20..31</code> 提前 <code>return</code> 了，Volta/Ada 独立线程调度下结果未定义甚至卡死。正确做法是让越界线程把局部值设为加法单位元 <code>0.0f</code>（或求最大值设为 <code>-INFINITY</code>），全员 32 线程齐刷刷一起进 Shuffle！</p>
+    </div>
+  </details>
+
+  <h3 style="font-size:1.18rem;margin:2rem 0 .75rem">演进 2：直方图（Histogramming）的共享内存私有化（Privatization）</h3>
+  <p>直方图和 Reduction 一样是“多对一汇总”，区别在于目标不止 1 个桶，而是 <i>B</i> 个桶（如 256 个灰度直方图或 1024 个分桶）。如果数据分布极端倾斜（例如一张纯黑或纯白图片），全局 <code>atomicAdd(&amp;hist[val], 1)</code> 会立刻退化回 v0 的 18 GB/s 灾难。</p>
+  <p>破案思路叫 <a class="concept" href="F-concepts.html#c-atomics-priv"><b>共享内存私有化（Privatization）</b></a><sup><a class="fn" href="#s-basis">[3]</a></sup>：每个 Block 在片上开一个私有直方图 <code>s_hist[num_bins]</code>，所有线程先把计数砸在延迟仅 ~25 周期的片上 SRAM 里，最后全块齐力把私有账本一次性 <code>atomicAdd</code> 回全局显存：</p>
+
+  <div class="code-file">Histogramming · 共享内存私有化（彻底免疫极端单值热点崩溃）</div>
+  <pre><code class="lang-cuda">__global__ void histogram_priv(const int* __restrict__ input,
+                               int* __restrict__ hist, int N, int num_bins) {
+<span class="code-add">    extern __shared__ int s_hist[];</span>
+<span class="code-add">    // 必做步骤 1：协作清零共享内存（残留着上一个 Block 的脏数据！）</span>
+<span class="code-add">    for (int b = threadIdx.x; b &lt; num_bins; b += blockDim.x) s_hist[b] = 0;</span>
+<span class="code-add">    __syncthreads();</span>
+
+    // 必做步骤 2：Grid-Stride 读输入，原子加全部打在片上 s_hist
+    int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    int stride = gridDim.x * blockDim.x;
+    for (int i = gid; i &lt; N; i += stride) {
+        int bin = input[i];
+        if (bin &gt;= 0 &amp;&amp; bin &lt; num_bins) {
+<span class="code-add">            atomicAdd(&amp;s_hist[bin], 1);</span>
+        }
+    }
+    __syncthreads();
+
+    // 必做步骤 3：每块只向全局显存交 1 次总账（跳过 0 桶还能再省原子写！）
+    for (int b = threadIdx.x; b &lt; num_bins; b += blockDim.x) {
+<span class="code-add">        if (s_hist[b] &gt; 0) atomicAdd(&amp;hist[b], s_hist[b]);</span>
+    }
+}</code></pre>
+</section>
+
+<!-- ══ 04 权衡与失效边界 ══ -->
+<section class="s-limits" id="s-limits">
+  <h2>Warp Shuffle 与私有化的三条失效边界</h2>
+
+  <figure class="fig" id="fig-03-2">
+    <svg viewBox="0 0 720 198" role="img" aria-label="直方图分桶数超过 Shared Memory 容量阈值与不同数据分布下的策略选择边界">
+      <rect x="18" y="18" width="218" height="160" rx="8" fill="var(--fig-good)" opacity="0.1" stroke="var(--fig-good)" stroke-width="1.4"/>
+      <text x="127" y="42" text-anchor="middle" font-size="11.5" fill="var(--fig-good)" font-weight="600">桶数 ≤ 4,096（≤ 16 KB）</text>
+      <text x="127" y="68" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">完整放进 SMEM 私有化</text>
+      <text x="127" y="90" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">每 SM 仍可驻留 4–6 块</text>
+      <text x="127" y="118" text-anchor="middle" font-size="11" fill="var(--fig-good)" font-weight="600">★ 最佳甜区</text>
+      <text x="127" y="146" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">全白热点图仍快全局 10×+</text>
+
+      <rect x="252" y="18" width="218" height="160" rx="8" fill="var(--fig-warn)" opacity="0.1" stroke="var(--fig-warn)" stroke-width="1.4"/>
+      <text x="361" y="42" text-anchor="middle" font-size="11.5" fill="var(--fig-warn)" font-weight="600">桶数 4K–12K（16–48 KB）</text>
+      <text x="361" y="68" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">单块吃掉大半 SMEM</text>
+      <text x="361" y="90" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">Occupancy 阶梯跌至 1–2 块</text>
+      <text x="361" y="118" text-anchor="middle" font-size="11" fill="var(--fig-warn)" font-weight="600">⚠ 视热点程度权衡</text>
+      <text x="361" y="146" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">均匀分布下未必比 L2 原子快</text>
+
+      <rect x="486" y="18" width="216" height="160" rx="8" fill="var(--fig-bad)" opacity="0.1" stroke="var(--fig-bad)" stroke-width="1.4"/>
+      <text x="594" y="42" text-anchor="middle" font-size="11.5" fill="var(--fig-bad)" font-weight="600">桶数 &gt; 12,288（&gt; 48 KB）</text>
+      <text x="594" y="68" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">直接超出默认 SMEM 上限!</text>
+      <text x="594" y="90" text-anchor="middle" font-size="10.5" fill="var(--fig-ink)">动态扩展也会炸掉并发</text>
+      <text x="594" y="118" text-anchor="middle" font-size="11" fill="var(--fig-bad)" font-weight="600">✕ 私有化彻底失效</text>
+      <text x="594" y="146" text-anchor="middle" font-size="10.5" fill="var(--fig-muted)">改用多趟分段桶或回退 L2 原子</text>
+    </svg>
+    <figcaption>
+      <b>图 3-2</b> 直方图共享内存私有化的容量边界（以 int 4 字节/桶计）
+      <span class="fig-read">这张图在说：私有化不是免费午餐——当桶数超过 ~12,000 个（48 KB）时必须自动回退全局 L2 原子或分批统计，LeetGPU 的大桶数测试会专门卡这点！</span>
+    </figcaption>
+  </figure>
+
+  <ul>
+    <li><b>边界 1 · <code>__shfl_down_sync(0xffffffff, ...)</code> 严禁部分线程提前 <code>return</code></b>：自 Volta（SM 7.0）独立线程调度起，传 <code>0xffffffff</code> 承诺全部 32 通道都会到达该指令<sup><a class="fn" href="#s-basis">[1]</a></sup>。若有越界线程提前 <code>return</code>，结果未定义甚至挂死！正确姿势是：越界线程把局部值设为单位元（求和设 <code>0.0f</code>、求最大值设 <code>-INFINITY</code>），全员一起进 Shuffle。</li>
+    <li><b>边界 2 · <code>atomicAdd(out, sum)</code> 之前忘了清零 <code>*out</code></b>：LeetGPU 的 <b>Reduction / Dot Product / Histogramming</b> 输出缓冲区未必保证初始全 0！在 <code>solve()</code> 里发归约 Kernel 前，务必先加一行 <code>cudaMemset(out, 0, ...)</code>。</li>
+    <li><b>边界 3 · 大数组浮点求和的舍入误差与非确定性</b>：由于不同 Block 的 <code>atomicAdd</code> 到达顺序随机，浮点加法不严格满足结合律，最后一位小数可能每次微抖；对精度要求极高（如 <b>Dot Product / MSE</b> 的大 <i>N</i> 测试）时，可在线程内用 <code>double</code> 累加再转回 <code>float</code>（或 <code>atomicAdd</code> 到 <code>double</code>，SM 6.0+ 原生支持）。</li>
+  </ul>
+</section>
+
+<!-- ══ 05 实战：LeetGPU + LeetCUDA ══ -->
+<section class="s-lab" id="s-lab">
+  <h2>双轨实战：拿下 LeetGPU 4 道 Medium + 读懂 LeetCUDA <code>reduction/</code> 与 <code>sgemv/</code></h2>
+  <div class="lab-meta">
+    <span class="plat">主轨：LeetGPU（4 题）</span>
+    <span class="plat">本地验证：RTX 4070 / Colab</span>
+    <span>预估耗时：50 分钟</span>
+  </div>
+
+  <div class="track lg-track">
+    <h3>LeetGPU 本章通关清单（去 <a href="B-leetgpu-map.html">附录 B</a> 打勾）</h3>
+    <ol>
+      <li><b><a href="https://leetgpu.com/challenges/reduction" target="_blank" rel="noopener">Reduction（Medium）</a></b>：直接套用本章 <code>reduce_sum_f32x4</code> + <code>solve()</code> 开头 <code>cudaMemset(output, 0, sizeof(float))</code>（若 <code>N == 0</code> 提前返回）；网格数务必写 <code>std::max(1, std::min(div_ceil(div_ceil(N, 4), 256), 1024))</code>（防止 <code>N = 1, 2, 3</code> 时 <code>N / 4 == 0</code> 触发 <code>grid == 0</code> 启动崩溃！）。</li>
+      <li><b>Dot Product（Medium）</b>：把 Reduction 循环里的 <code>sum += v.x + ...</code> 改成 <code>sum += a.x*b.x + a.y*b.y + a.z*b.z + a.w*b.w</code>（编译器自动生成 FMA 指令），一行不动即可 90% 带宽通关！</li>
+      <li><b>Histogramming（Medium）</b>：在 <code>solve()</code> 里判断 <code>if (num_bins &lt;= 8192)</code> 走共享内存私有化（传动态共享内存字节数 <code>num_bins * sizeof(int)</code>），否则自动回退全局原子——大小桶数通杀！</li>
+      <li><b>Mean Squared Error / Cross-Entropy Loss（Medium）</b>：MSE 就是把 Dot Product 里的乘积换成 <code>(a - b) * (a - b)</code> 再除以 <i>N</i>；Cross-Entropy 结合 Ch05 的 Online Softmax 就能单趟融完。</li>
+    </ol>
+  </div>
+
+  <div class="track lc-track">
+    <h3>LeetCUDA 源码精读指路 · <code>kernels/reduction/</code> &amp; <code>kernels/sgemv/</code></h3>
+    <ul>
+      <li><b><a href="https://github.com/xlite-dev/LeetCUDA/tree/main/kernels/reduction" target="_blank" rel="noopener"><code>kernels/reduction/</code></a></b>：重点看它的模板封装 <code>warp_reduce_sum&lt;WARP_SIZE&gt;</code> 和 <code>block_all_reduce_sum_f32x4_kernel</code>——和本章的写法几乎逐行对应，额外多了 FP16/BF16（<code>half2</code> 读入但 <b>FP32 寄存器累加防溢出</b>）的模板变体！</li>
+      <li><b><a href="https://github.com/xlite-dev/LeetCUDA/blob/main/kernels/sgemv/sgemv.cu" target="_blank" rel="noopener"><code>kernels/sgemv/sgemv.cu</code></a>（顿悟时刻！）</b>：大模型 <b>Decode 阶段（batch = 1）</b>本质上做的是矩阵乘向量 <code>y = A · x</code>（SGEMV）！每一行 <code>y[row] = dot(A[row, :], x)</code> 就是一次 <b>Dot Product Reduction</b>！去看 LeetCUDA 的 <code>sgemv_k32_f32_kernel</code>（<b>1 个 Warp 负责矩阵 1 行</b>，32 线程沿 K 维步进 32 累加再用 <code>warp_reduce_sum</code> 合并）和 <code>sgemv_k128_f32x4_kernel</code>（1 个 Warp 配 <code>FLOAT4</code> 一次扫 128 列！）——你会发现刚才学的归约直接秒懂了 LLM Decode 算子！</li>
+    </ul>
+  </div>
+
+  <div class="verify">
+    <b>本章验证点：</b>编译运行 <a href="../labs/ch03_reduce_hist.cu">labs/ch03_reduce_hist.cu</a>：
+    <pre><code class="lang-bash">nvcc -O3 -arch=sm_89 --ptxas-options=-v cuda-tutorial/labs/ch03_reduce_hist.cu -o ch03_lab
+./ch03_lab</code></pre>
+    预期观察：① Reduction <code>v2 (FLOAT4 + Warp Shuffle)</code> 相比 <code>v0 (全局原子)</code> 提速 <b>15×–30×</b>、相比 <code>v1 (朴素 SMEM 树)</code> 提速 <b>2×–3×</b> <span class="mk mk-judge">[判断]</span>；② 在全白单一热点分布下，Histogram 私有化版本比全局原子快 <b>10× 以上</b>，且所有结果与 CPU 精确一致。
+  </div>
+</section>
+
+<!-- ══ 折叠考据抽屉 ══ -->
+<details class="ref-drawer">
+  <summary>展开本章参考资料与依据核查（4 份一手源 · 1 处 [判断]）</summary>
+  <div class="ref-inner">
+    <section class="s-basis" id="s-basis">
+      <ul>
+        <li>[1] NVIDIA Warp 原语官方直达：<a href="https://docs.nvidia.com/cuda/cuda-programming-guide/2-programming-gpus-in-cuda.html" target="_blank" rel="noopener">CUDA Programming Guide (13.5) · Warp Execution &amp; Primitives</a> &amp; <a href="https://developer.nvidia.com/blog/using-cuda-warp-level-primitives/" target="_blank" rel="noopener">Using CUDA Warp-Level Primitives（掩码与独立线程调度契约）</a>。</li>
+        <li>[2] NVIDIA 归约优化经典两篇：<a href="https://developer.download.nvidia.com/assets/cuda/files/reduction.pdf" target="_blank" rel="noopener">Mark Harris · Optimizing Parallel Reduction in CUDA (PDF)</a> &amp; <a href="https://developer.nvidia.com/blog/faster-parallel-reductions-kepler/" target="_blank" rel="noopener">Faster Parallel Reductions on Kepler（Warp Shuffle 演进）</a>。</li>
+        <li>[3] <a href="https://hpcwiki.io/docs/gpu" target="_blank" rel="noopener">HPC-Wiki · GPU 编程文档</a> —— Reduction 访存分析与 Histogram 共享内存私有化。</li>
+        <li>[4] LeetCUDA 源码直达：<a href="https://github.com/xlite-dev/LeetCUDA/tree/main/kernels/reduction" target="_blank" rel="noopener"><code>kernels/reduction/</code></a> &amp; <a href="https://github.com/xlite-dev/LeetCUDA/blob/main/kernels/sgemv/sgemv.cu" target="_blank" rel="noopener"><code>kernels/sgemv/sgemv.cu</code></a>（<code>k32</code> / <code>k128</code> Warp-per-Row 实现）。</li>
+      </ul>
+      <p class="basis-note">本章有 <b>1</b> 处 <code>[判断]</code>（不同代际 NVIDIA GPU 在 Reduction 三版本间的实测加速倍率范围），已标出。</p>
+    </section>
+  </div>
+</details>
+
+<div class="ch-next">
+  <h2>下一章预告 · Ch04：前缀和（Scan）、排序与 Top-K / SpMV</h2>
+  <p>归约只留 1 个总和，但如果每个位置都要“前面所有元素之和”呢？下一章我们切入 <b>3Blue1Brown 直觉推导模式</b>：拿 8 个数字折出并行前缀和（Hillis-Steele vs Blelloch），再看它如何一键解锁 GPU 基数排序、Top-K 与稀疏矩阵乘向量（SpMV）。</p>
+</div>
+
+</main>
+<script src="../app/toc.js"></script>
+<script src="../app/widgets/w4.js"></script>
+<script src="../app/tutorial.js"></script>
+<script src="../app/code-hl.js"></script>
+</body>
+</html>
